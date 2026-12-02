@@ -7,7 +7,7 @@ if not exist ".venv\Scripts\python.exe" (
   python -m venv .venv || goto :python_error
 )
 ".venv\Scripts\python" -m pip install --disable-pip-version-check -q -r requirements.txt || goto :install_error
-echo 서버를 켭니다. 이 창을 닫으면 서버도 꺼집니다.
+echo 서버를 켭니다. 이미 켜져 있으면 브라우저만 열고 이 창은 닫힙니다.
 ".venv\Scripts\python" -m src.main --open || goto :server_error
 goto :eof
 
@@ -22,5 +22,5 @@ pause
 goto :eof
 
 :server_error
-echo 서버를 켜지 못했습니다. 위 메시지를 확인하세요. 8010 포트를 다른 프로그램이 쓰고 있으면 PORT 환경변수로 바꿉니다.
+echo 서버를 켜지 못했습니다. 위 메시지를 확인하세요.
 pause
