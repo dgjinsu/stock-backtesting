@@ -1,19 +1,29 @@
-// web/strategydata.js 전략 비교 탭(F-15)의 DOM 없는 부분 (#65). node --test로 돈다.
-// 함수 이름·인자·반환 모양·규칙은 이슈 #65의 설계 메모(architect)를 따른다.
+// web/strategydata.js 전략 비교 탭(F-15)의 DOM 없는 부분 (#65, #66). node --test로 돈다.
+// 함수 이름·인자·반환 모양·규칙은 이슈 #65·#66의 설계 메모(architect)를 따른다.
 // 카드 모델 모양 (이 테스트가 정한다):
 //   { key, name, rule, base, value, cells: [{ key, label, text, best }], foot, error }
 //   value는 평가금 글(크게), cells는 수익률·XIRR·평단가·최저 수익률·남은 현금 순서, foot는 바닥 한 줄.
 //   계산하지 못한 카드는 error { title, detail }, value null, cells []이고, 성공한 카드는 error null.
+// 평가금 추이 그래프 모델 모양 (#66 설계 메모, 선 모양은 댓글 끝 "구현할 때 정한 것"):
+//   { labels, currency, lines: [{ key, label, values, color, dash, width }],
+//     legend: [{ key, label, value, color, dash, hidden }],
+//     invested: { label, values, value } | null, aria, note }
+//   lines는 STRATEGY_KEYS 순서 중 series에 있고 숨기지 않은 전략, legend는 series에 있는 전략 전부.
 // 응답 묶음(strategyRequests)의 reply 모양: 연결 실패면 null, 아니면 { status, json }.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { sampledNote } from "../../web/chartdata.js";
 import { BUY_RULES, backtestBody } from "../../web/conditions.js";
+import { money } from "../../web/format.js";
 import { basisText, refStaleAlert } from "../../web/results.js";
 import {
+  INVESTED_LABEL,
   MA_CHOICES,
+  STRATEGY_CHART_TITLE,
   STRATEGY_KEYS,
+  STRATEGY_LINES,
   STRATEGY_LOADING,
   STRATEGY_NOTES,
   STRATEGY_TITLE,
@@ -25,6 +35,8 @@ import {
   refFetchedNote,
   strategyBody,
   strategyCards,
+  strategyChart,
+  strategyChartSubtitle,
   strategyIntro,
   strategyKey,
   strategyName,
@@ -78,12 +90,34 @@ const PARAMS = {
 const SWITCH_REF = { symbol: "QQQ", basis: "same_day", stale: false, data_through: "2026-11-23" };
 
 /**
+ * 응답의 chart.series (상세 설계 4절): 계산한 전략만 키가 있고(계산하지 못한 null 전략은 키가 없다, 4절 오류),
+ * 첫 매수일과 마지막 날 두 점이다. 마지막 value는 그 전략의 평가금(카드 값)이다 (test_api.py가 보는
+ * series[rule].value[-1] ≈ strategies[rule].value). invested는 적립이면 한 번 몫에서 총액까지 오르고,
+ * 일시금은 첫날 총액을 다 넣는다 (9-6). return_pct는 첫날 0에서 그 전략의 수익률까지.
+ */
+function chartSeries(strategies, amount) {
+  return Object.fromEntries(
+    Object.entries(strategies)
+      .filter(([, s]) => s !== null)
+      .map(([key, s]) => {
+        const first = key === "lump_sum" ? INVESTED : amount;
+        return [
+          key,
+          { value: [first, s.value], invested: [first, INVESTED], return_pct: [0, s.return_pct] },
+        ];
+      }),
+  );
+}
+
+/**
  * /api/strategy 응답 (상세 설계 4절 모양). 기본은 9-8 응답이고 strategies는 expected.json v2.strategies.
- * 그래프(#66)와 바꿔 보기(#67)는 이 조각에서 읽지 않지만 응답 모양대로 채운다.
+ * chart.series는 strategies로 채운다 (chartSeries). 바꿔 보기(#67)는 이 조각에서 읽지 않지만 응답 모양대로 채운다.
  */
 function response({ params = {}, result = {}, strategies = {}, errors = [] } = {}) {
+  const merged = { ...V2.strategies, ...strategies };
+  const p = { ...PARAMS, ...params };
   return {
-    params: { ...PARAMS, ...params },
+    params: p,
     result: {
       symbol: "QLD",
       name: "ProShares Ultra QQQ",
@@ -93,8 +127,12 @@ function response({ params = {}, result = {}, strategies = {}, errors = [] } = {
       stale: false,
       listed_from: null,
       switch_ref: SWITCH_REF,
-      strategies: withInvested({ ...V2.strategies, ...strategies }),
-      chart: { dates: [FIRST_BUY, "2026-11-23"], series: {}, total_days: 1250 },
+      strategies: withInvested(merged),
+      chart: {
+        dates: [FIRST_BUY, "2026-11-23"],
+        series: chartSeries(merged, p.amount),
+        total_days: 1250,
+      },
       anchor_sweep: V2.anchor_sweep,
       start_sweep: V2.start_sweep,
       ...result,
@@ -543,6 +581,284 @@ test("strategyCards: 화면 자리로 같아 보이면 모두 굵게 (평단가 
   const best = bestKeys(strategyCards(response({ strategies: { ma_hot: hot } }), BUYS));
   assert.deepEqual(best.avg_cost_asset, ["ma_dip", "ma_hot"]);
   assert.deepEqual(best.worst_return_pct, ["ma_hot", "switch"]);
+});
+
+// ---------- 평가금 추이 그래프 (#66) ----------
+
+/** 전략 선 색·모양·굵기: #66 설계 메모 댓글 "구현할 때 정한 것" (시안 v2 전략 비교, B 토큰). */
+const LOOKS = {
+  none: { color: "--text", dash: [], width: 2.5 },
+  ma_dip: { color: "--c1", dash: [7, 4], width: 1.8 },
+  ma_hot: { color: "--c3", dash: [2, 3], width: 1.8 },
+  switch: { color: "--c2", dash: [], width: 1.8 },
+  lump_sum: { color: "--c7", dash: [10, 3, 2, 3], width: 1.8 },
+};
+
+/** 9-8 범례 마지막 값: v2.strategies 평가금을 투자 통화(원) 글로 (카드 평가금과 같다). */
+const LAST_98 = Object.fromEntries(
+  Object.entries(V2.strategies).map(([key, s]) => [key, money(s.value, PARAMS.currency)]),
+);
+
+/** 9-8 aria 앞부분과 투자금 끝. 범례 항목은 "이름 마지막 값"을 ", "로 잇는다. */
+const ARIA_HEAD = "QLD 전략별 평가금 추이 그래프. ";
+const ARIA_INVESTED = ", 누적 투자금 (적립) 마지막 1억 2,000만원.";
+
+/** key 범례 항목. */
+function legendOf(chart, key) {
+  const item = chart.legend.find((i) => i.key === key);
+  assert.ok(item, `${key} 범례가 없다`);
+  return item;
+}
+
+test("STRATEGY_CHART_TITLE·INVESTED_LABEL: 그래프 제목 '평가금 추이'와 투자금 선 이름 (시안 v2)", () => {
+  assert.equal(STRATEGY_CHART_TITLE, "평가금 추이");
+  assert.equal(INVESTED_LABEL, "누적 투자금 (적립)");
+});
+
+test("STRATEGY_LINES: 전략 선 모양은 #66 '구현할 때 정한 것' 그대로", () => {
+  assert.deepEqual(STRATEGY_LINES, LOOKS);
+});
+
+test("STRATEGY_LINES: 키는 STRATEGY_KEYS와 같은 순서", () => {
+  assert.deepEqual(Object.keys(STRATEGY_LINES), STRATEGY_KEYS);
+});
+
+test("STRATEGY_LINES: 기본 적립만 글자색(--text) 실선이고 가장 굵다", () => {
+  const { none, ...others } = STRATEGY_LINES;
+  assert.equal(none.color, "--text");
+  assert.deepEqual(none.dash, []);
+  for (const [key, look] of Object.entries(others)) {
+    assert.notEqual(look.color, "--text", key);
+    assert.ok(look.width < none.width, `${key} 굵기 ${look.width}`);
+  }
+});
+
+test("STRATEGY_LINES: 기본 적립 밖의 넷은 (색, 선 모양) 쌍이 서로 다르다", () => {
+  const pairs = STRATEGY_KEYS.filter((k) => k !== "none").map((k) => {
+    const look = STRATEGY_LINES[k];
+    return `${look.color}|${look.dash.join(" ")}`;
+  });
+  assert.equal(new Set(pairs).size, 4, pairs.join(", "));
+});
+
+test("strategyChart: 9-8은 선 5개가 STRATEGY_KEYS 순서이고 이름은 strategyName", () => {
+  const { lines } = strategyChart(R98);
+  assert.deepEqual(
+    lines.map((l) => l.key),
+    ["none", "ma_dip", "ma_hot", "switch", "lump_sum"],
+  );
+  assert.deepEqual(
+    lines.map((l) => l.label),
+    ["기본 적립", ruleName("ma_dip"), ruleName("ma_hot"), ruleName("switch"), "일시금"],
+  );
+});
+
+test("strategyChart: 선 값은 series[전략].value, 색·모양·굵기는 STRATEGY_LINES", () => {
+  const { series } = R98.result.chart;
+  assert.deepEqual(
+    strategyChart(R98).lines,
+    Object.entries(LOOKS).map(([key, look]) => ({
+      key,
+      label: strategyName(key),
+      values: series[key].value,
+      ...look,
+    })),
+  );
+});
+
+test("strategyChart: series 키 순서와 상관없이 선·범례는 STRATEGY_KEYS 순서", () => {
+  const { series } = R98.result.chart;
+  const reversed = Object.fromEntries(Object.entries(series).reverse());
+  const reply = response({ result: { chart: { ...R98.result.chart, series: reversed } } });
+  const chart = strategyChart(reply);
+  assert.deepEqual(
+    chart.lines.map((l) => l.key),
+    STRATEGY_KEYS,
+  );
+  assert.deepEqual(
+    chart.legend.map((i) => i.key),
+    STRATEGY_KEYS,
+  );
+});
+
+test("strategyChart: 날짜축은 chart.dates, 통화는 종목 통화가 아니라 투자 통화 params.currency", () => {
+  const chart = strategyChart(R98);
+  assert.deepEqual(chart.labels, R98.result.chart.dates);
+  assert.equal(chart.currency, "KRW");
+});
+
+test("strategyChart: 9-8 범례 마지막 값은 카드 평가금과 같다 (기본 적립 2억 2,582만원, v2.strategies)", () => {
+  const chart = strategyChart(R98);
+  const cards = strategyCards(R98, BUYS);
+  for (const item of chart.legend) {
+    assert.equal(item.value, cardOf(cards, item.key).value, item.key);
+  }
+  assert.equal(legendOf(chart, "none").value, "2억 2,582만원");
+  assert.deepEqual(Object.fromEntries(chart.legend.map((i) => [i.key, i.value])), LAST_98);
+});
+
+test("strategyChart: 숨김이 없으면 범례 5개 모두 hidden false, 색·모양은 STRATEGY_LINES", () => {
+  assert.deepEqual(
+    strategyChart(R98).legend,
+    Object.entries(LOOKS).map(([key, look]) => ({
+      key,
+      label: strategyName(key),
+      value: LAST_98[key],
+      color: look.color,
+      dash: look.dash,
+      hidden: false,
+    })),
+  );
+});
+
+test("strategyChart: 일시금을 숨기면 선 4개, 범례는 5개 그대로이고 일시금만 hidden", () => {
+  const chart = strategyChart(R98, new Set(["lump_sum"]));
+  assert.deepEqual(
+    chart.lines.map((l) => l.key),
+    ["none", "ma_dip", "ma_hot", "switch"],
+  );
+  assert.deepEqual(
+    chart.legend.map((i) => [i.key, i.hidden]),
+    [
+      ["none", false],
+      ["ma_dip", false],
+      ["ma_hot", false],
+      ["switch", false],
+      ["lump_sum", true],
+    ],
+  );
+  assert.equal(legendOf(chart, "lump_sum").value, LAST_98.lump_sum); // 숨겨도 마지막 값은 적는다
+});
+
+test("strategyChart: 일시금을 숨겨도 투자금 선은 그대로", () => {
+  assert.deepEqual(
+    strategyChart(R98, new Set(["lump_sum"])).invested,
+    strategyChart(R98).invested,
+  );
+});
+
+test("strategyChart: 다섯 전략을 모두 숨기면 선 0개, 범례는 모두 hidden, 투자금 선은 남는다", () => {
+  const chart = strategyChart(R98, new Set(STRATEGY_KEYS));
+  assert.deepEqual(chart.lines, []);
+  assert.deepEqual(
+    chart.legend.map((i) => i.hidden),
+    [true, true, true, true, true],
+  );
+  assert.notEqual(chart.invested, null);
+});
+
+test("strategyChart: 넘긴 hidden Set을 바꾸지 않는다", () => {
+  const hidden = new Set(["lump_sum"]);
+  strategyChart(R98, hidden);
+  assert.deepEqual([...hidden], ["lump_sum"]);
+});
+
+test("strategyChart: 기준 종목만 실패하면 레버리지 전환은 선·범례·aria에 없다 (결정 d31)", () => {
+  assert.equal(Object.hasOwn(REF_FAILED.result.chart.series, "switch"), false); // 상세 설계 4절 오류
+  const chart = strategyChart(REF_FAILED);
+  const four = ["none", "ma_dip", "ma_hot", "lump_sum"];
+  assert.deepEqual(
+    chart.lines.map((l) => l.key),
+    four,
+  );
+  assert.deepEqual(
+    chart.legend.map((i) => i.key),
+    four,
+  );
+  assert.equal(chart.aria.includes(strategyName("switch")), false, chart.aria);
+});
+
+test("strategyChart: 기준 종목만 실패해도 나머지 네 범례 마지막 값과 투자금 선은 9-8 그대로", () => {
+  const chart = strategyChart(REF_FAILED);
+  for (const item of chart.legend) assert.equal(item.value, LAST_98[item.key], item.key);
+  assert.deepEqual(chart.invested, strategyChart(R98).invested);
+});
+
+test("strategyChart: 투자금 선은 series.none.invested, 이름 '누적 투자금 (적립)', 마지막 1억 2,000만원", () => {
+  assert.deepEqual(strategyChart(R98).invested, {
+    label: "누적 투자금 (적립)",
+    values: R98.result.chart.series.none.invested,
+    value: "1억 2,000만원",
+  });
+});
+
+test("strategyChart: series에 기본 적립이 없으면 투자금 선은 null", () => {
+  const { none, ...rest } = R98.result.chart.series;
+  assert.ok(none);
+  const reply = response({ result: { chart: { ...R98.result.chart, series: rest } } });
+  assert.equal(strategyChart(reply).invested, null);
+});
+
+test("strategyChart: aria는 종목, 전략별 마지막 평가금, 투자금 마지막 값 (9-8 숨김 없음)", () => {
+  assert.equal(
+    strategyChart(R98).aria,
+    `${ARIA_HEAD}기본 적립 마지막 2억 2,582만원, 이평선 아래 2배·위 절반 마지막 2억 919만원, ` +
+      "과열 때 절반 마지막 2억 1,720만원, 레버리지 전환 마지막 2억 3,139만원, " +
+      `일시금 마지막 2억 3,171만원${ARIA_INVESTED}`,
+  );
+});
+
+test("strategyChart: aria에서 숨긴 전략은 값 뒤에 ' (숨김)' (9-8 일시금 숨김)", () => {
+  assert.equal(
+    strategyChart(R98, new Set(["lump_sum"])).aria,
+    `${ARIA_HEAD}기본 적립 마지막 2억 2,582만원, 이평선 아래 2배·위 절반 마지막 2억 919만원, ` +
+      "과열 때 절반 마지막 2억 1,720만원, 레버리지 전환 마지막 2억 3,139만원, " +
+      `일시금 마지막 2억 3,171만원 (숨김)${ARIA_INVESTED}`,
+  );
+});
+
+test("strategyChart: total_days 1,250이 점 수보다 많으면 note는 sampledNote 글 (F-07)", () => {
+  const want = sampledNote(R98.result.chart);
+  assert.equal(typeof want, "string");
+  assert.equal(strategyChart(R98).note, want);
+});
+
+test("strategyChart: 점을 줄이지 않았으면(total_days = dates 길이) note는 null", () => {
+  const { dates } = R98.result.chart;
+  const reply = response({ result: { chart: { ...R98.result.chart, total_days: dates.length } } });
+  assert.equal(strategyChart(reply).note, null);
+});
+
+test("strategyChartSubtitle: 9-8은 종목 · 투자 통화 · 일시금 총액 (원은 '을')", () => {
+  assert.equal(
+    strategyChartSubtitle(R98, BUYS),
+    "QLD · 원화 · 일시금은 첫 매수일에 1억 2,000만원을 한 번에 넣은 경우",
+  );
+});
+
+test("strategyChartSubtitle: 달러 투자는 '달러'와 달러 총액 (금액 뒤 '를'), 일시금 카드 규칙과 같은 금액", () => {
+  const total = 90_000; // 매번 $1,500 × 60번
+  const reply = response({
+    params: { currency: "USD", amount: 1500 },
+    result: {
+      strategies: {
+        ...R98.result.strategies,
+        lump_sum: { ...V2.strategies.lump_sum, invested: total },
+      },
+    },
+  });
+  assert.equal(
+    strategyChartSubtitle(reply, BUYS),
+    `QLD · 달러 · 일시금은 첫 매수일에 ${money(total, "USD")}를 한 번에 넣은 경우`,
+  );
+  assert.equal(
+    cardOf(strategyCards(reply, BUYS), "lump_sum").rule,
+    `${FIRST_BUY}에 ${money(total, "USD")}를 한 번에`,
+  );
+});
+
+test("strategyChartSubtitle: 일시금 invested가 없으면 amount × buys (strategyCards 일시금 총액과 같다)", () => {
+  const reply = response({
+    result: { strategies: { ...R98.result.strategies, lump_sum: V2.strategies.lump_sum } },
+  });
+  assert.equal(
+    strategyChartSubtitle(reply, 59),
+    "QLD · 원화 · 일시금은 첫 매수일에 1억 1,800만원을 한 번에 넣은 경우",
+  );
+  assert.equal(
+    cardOf(strategyCards(reply, 59), "lump_sum").rule,
+    `${FIRST_BUY}에 1억 1,800만원을 한 번에`,
+  );
 });
 
 // ---------- 계산 방법 세 칸 (시안) ----------

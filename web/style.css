@@ -2201,6 +2201,13 @@ select.field,
   font-size: 13px;
   color: var(--muted);
 }
+/* 평가금 추이 (#66): 제목 아래 부제. 판·범례는 요약 탭 그래프(.chart-wrap, .legend)와 같다 */
+.st-chart-title {
+  margin-right: auto;
+}
+.st-chart-title .sub {
+  margin: 2px 0 0;
+}
 /* 다시 시도 뒤 포커스를 옮기는 본문 (tabindex -1). 마우스로 눌렀을 때는 테두리를 두지 않는다 */
 .st-body:focus:not(:focus-visible) {
   outline: none;
