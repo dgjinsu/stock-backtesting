@@ -87,7 +87,7 @@ def test_settings_with_empty_local_appdata_env_reads_none() -> None:
 
 @pytest.mark.usefixtures("from_source")
 def test_settings_resolved_data_dir_when_run_from_source_is_repo_data() -> None:
-    assert Settings().resolved_data_dir() == main_module.bundle_dir() / "data"
+    assert Settings().resolved_data_dir() == REPO / "data"
 
 
 def test_settings_resolved_data_dir_when_frozen_uses_local_appdata(
@@ -681,3 +681,51 @@ def test_main_module_run_as_script_exits_with_code_main_returns(
         runpy.run_path(str(REPO / "src" / "main.py"), run_name="__main__")
     assert exited.value.code == 0
     assert machine.plain_runs == [("127.0.0.1", 8010)]
+
+
+# ---------- 실제 소켓 (루프백만): 포트 잡기, 잡은 소켓으로 켜기 ----------
+
+
+def test_bind_on_port_already_listening_returns_none() -> None:
+    # Windows에서 SO_REUSEADDR를 켜면 쓰고 있는 포트에도 잡혀 버린다. 그러지 않는지 본다
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        port = other.getsockname()[1]
+        assert main_module._bind("127.0.0.1", port) is None
+
+
+def test_serve_on_bound_socket_answers_and_returns_0_when_stopped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    servers: list[uvicorn.Server] = []
+
+    class RecordedServer(uvicorn.Server):
+        def __init__(self, config: uvicorn.Config) -> None:
+            super().__init__(config)
+            servers.append(self)
+
+    monkeypatch.setattr(uvicorn, "Server", RecordedServer)
+    sock = main_module._bind("127.0.0.1", 0)
+    assert sock is not None
+    port = sock.getsockname()[1]
+    app = main_module.create_app(Settings(data_dir=tmp_path))
+    codes: list[int] = []
+    thread = threading.Thread(
+        target=lambda: codes.append(main_module._serve(app, sock, "127.0.0.1", port))
+    )
+    thread.start()
+    try:
+        # 바로 listen한 소켓이라 서버가 뜨기 전에 보낸 요청도 줄을 서다 답을 받는다
+        body = main_module._http_get(f"http://127.0.0.1:{port}/healthz", 10.0)
+        assert body is not None
+        assert json.loads(body) == {"status": "ok"}
+        assert main_module._is_this_app(f"http://127.0.0.1:{port}/") is True
+    finally:
+        for _ in range(100):
+            if servers:
+                break
+            threading.Event().wait(0.05)
+        servers[0].should_exit = True
+        thread.join(timeout=10)
+    assert codes == [0]

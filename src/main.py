@@ -935,7 +935,10 @@ def _open_browser_when_ready(url: str, timeout_s: float = 30.0) -> None:
 
 
 def _serve(app: FastAPI, sock: socket.socket, host: str, port: int) -> int:
-    """잡아 둔 소켓으로 서버를 켠다. 끄면 종료 코드를 돌려준다 (0: 정상, 3: 켜지 못함)."""
+    """잡아 둔 소켓으로 서버를 켠다. 끄면 종료 코드를 돌려준다 (0: 정상, 3: 켜지 못함).
+
+    uvicorn은 시작(lifespan)에 실패하면 돌려주지 않고 SystemExit(3)을 낸다. exe 진입 파일(#83)은 그것도 받는다.
+    """
     import uvicorn
 
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
