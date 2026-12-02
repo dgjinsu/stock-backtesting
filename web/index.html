@@ -24,13 +24,15 @@
         document.documentElement.classList.toggle("dark", saved !== "light");
       })();
     </script>
-    <!-- Chart.js 4.5.1 (버전 고정 + SRI). async라 늦거나 막혀도 화면은 먼저 뜨고, 그래프 자리에만 안내가 나온다 -->
+    <!--
+      Chart.js 4.5.1. 받은 파일 그대로 web/vendor에 두고 같은 서버에서 불러와 인터넷이 없어도 그려진다.
+      integrity는 그 파일의 SHA-512다. 판을 올리면 파일·integrity·LICENSE-chartjs.md를 같이 바꾼다.
+      async라 늦거나 못 받아도 화면은 먼저 뜨고, 그래프 자리에만 안내가 나온다
+    -->
     <script
       id="chartjs"
-      src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.5.1/chart.umd.min.js"
+      src="vendor/chart.umd.min.js"
       integrity="sha512-WoViKhKD4qI2WruSZqv9+kvM4WfFhUMQCLN4QlDTt5aU56fLQy2gYoxWIqlEnXqJy/+Ac5q/hk1oWfqnMDhwMA=="
-      crossorigin="anonymous"
-      referrerpolicy="no-referrer"
       async
       onload="if (!window.Chart) this.dataset.failed = '1'"
       onerror="this.dataset.failed = '1'"

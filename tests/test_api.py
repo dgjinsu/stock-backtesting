@@ -111,6 +111,15 @@ def test_root_serves_web_index_html() -> None:
     assert "적립식 백테스트" in response.text
 
 
+def test_vendor_chartjs_serves_javascript_v4_5_1() -> None:
+    with TestClient(app) as client:
+        response = client.get("/vendor/chart.umd.min.js")
+    assert response.status_code == 200
+    # Windows는 레지스트리에 따라 application/javascript, Linux는 text/javascript다
+    assert "javascript" in response.headers["content-type"]
+    assert b"Chart.js v4.5.1" in response.content[:200]
+
+
 def test_unknown_api_path_returns_404() -> None:
     with TestClient(app) as client:
         assert client.get("/api/does-not-exist").status_code == 404
