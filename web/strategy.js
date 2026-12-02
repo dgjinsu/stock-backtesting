@@ -6,7 +6,16 @@
 
 import { sampledNote } from "./chartdata.js";
 import { RULE_MA_DAYS } from "./conditions.js";
-import { alertBox, h, keepFocus, segButtons, svgEl } from "./dom.js";
+import {
+  alertBox,
+  h,
+  keepFocus,
+  plotFigure,
+  ratioPct,
+  segButtons,
+  svgEl,
+  withTitle,
+} from "./dom.js";
 import { money } from "./format.js";
 import {
   INVEST_LOOK,
@@ -419,55 +428,6 @@ function boxHead(id, title, subtitle) {
 
 // ---------- 며칠에 사면 좋았을까·언제 시작했어도 (#67) ----------
 
-/** 0~1 비율 → SVG·CSS 퍼센트. */
-const at = (ratio) => `${(ratio * 100).toFixed(2)}%`;
-
-/** SVG 툴팁: title 속성으로는 뜨지 않아 <title> 자식 요소로 단다. */
-function withTitle(el, text) {
-  const title = svgEl("title");
-  title.textContent = text;
-  el.append(title);
-  return el;
-}
-
-/**
- * 두 바꿔 보기 그래프의 틀 (낙폭 그래프와 같은 모양): 세로 눈금 글, 점 격자 판과 가로 눈금선(0%는
- * 진하게), viewBox 없는 SVG(퍼센트 좌표라 점이 원으로 남고 폭이 바뀌어도 다시 그리지 않는다), 가로
- * 눈금 글. 눈금 글은 HTML이고 읽는 값은 SVG aria-label에 있다. marks(svg)가 점·막대를 그린다.
- */
-function sweepFigure(chart, marks) {
-  const svg = svgEl("svg", { class: "st-sw-svg", role: "img", "aria-label": chart.aria });
-  marks(svg);
-  const zero = (t) => chart.zeroTop !== undefined && t.top === chart.zeroTop;
-  return [
-    h(
-      "div",
-      { class: "st-sw-chart" },
-      h(
-        "div",
-        { class: "st-sw-y", "aria-hidden": "true" },
-        ...chart.yTicks.map((t) => h("span", { style: `top: ${at(t.top)}`, text: t.label })),
-      ),
-      h(
-        "div",
-        { class: "st-sw-plot" },
-        ...chart.yTicks.map((t) =>
-          h("div", {
-            class: zero(t) ? "st-sw-grid zero" : "st-sw-grid",
-            style: `top: ${at(t.top)}`,
-          }),
-        ),
-        svg,
-      ),
-    ),
-    h(
-      "div",
-      { class: "st-sw-x", "aria-hidden": "true" },
-      ...chart.xTicks.map((t) => h("span", { style: `left: ${at(t.left)}`, text: t.label })),
-    ),
-  ];
-}
-
 /** 점: 보통 점 → 가장 낮은·높은 점 → 지금 조건 큰 점 순서로 그려 큰 점이 맨 위다. */
 function anchorDots(chart) {
   return (svg) => {
@@ -475,7 +435,12 @@ function anchorDots(chart) {
     for (const p of [...chart.points].sort((a, b) => rank(a) - rank(b))) {
       const cls = ["st-dot", p.current ? "now" : "", p.kind].filter(Boolean).join(" ");
       const r = p.current ? 8 : p.kind ? 5 : 4.25;
-      const dot = svgEl("circle", { class: cls, cx: at(p.left), cy: at(p.top), r });
+      const dot = svgEl("circle", {
+        class: cls,
+        cx: ratioPct(p.left),
+        cy: ratioPct(p.top),
+        r,
+      });
       svg.append(withTitle(dot, p.title));
     }
   };
@@ -489,17 +454,23 @@ function startBars(chart) {
     chart.bars.forEach((bar, i) => {
       const g = withTitle(svgEl("g"), bar.title);
       g.append(
-        svgEl("rect", { class: "st-hit", x: at(i / n), y: "0%", width: at(1 / n), height: "100%" }),
+        svgEl("rect", {
+          class: "st-hit",
+          x: ratioPct(i / n),
+          y: "0%",
+          width: ratioPct(1 / n),
+          height: "100%",
+        }),
       );
       const height = Math.max(bar.height, MIN);
       const y = bar.tone === "pos" ? bar.top + bar.height - height : bar.top;
       g.append(
         svgEl("rect", {
           class: `st-bar ${bar.tone}`,
-          x: at(bar.left),
-          y: at(y),
-          width: at(bar.width),
-          height: at(height),
+          x: ratioPct(bar.left),
+          y: ratioPct(y),
+          width: ratioPct(bar.width),
+          height: ratioPct(height),
         }),
       );
       svg.append(g);
@@ -517,7 +488,7 @@ function sweepBox(id, title, subtitle, chart, marks, text, empty) {
       "div",
       { class: "box-body" },
       ...(chart
-        ? [...sweepFigure(chart, marks(chart)), h("p", { class: "st-sw-text", text })]
+        ? [...plotFigure(chart, marks(chart)), h("p", { class: "st-sw-text", text })]
         : [h("p", { class: "st-sw-text st-sw-empty", text: empty })]),
     ),
   );

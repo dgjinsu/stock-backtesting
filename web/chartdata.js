@@ -50,7 +50,10 @@ function investName(currency) {
   return currency === "KRW" ? "원화" : currency === "USD" ? "달러" : currency;
 }
 
-/** 매수 내역 열. 화면 표와 CSV가 같이 쓴다. key는 API buys의 필드. */
+/**
+ * 매수 내역 열. 화면 표와 CSV가 같이 쓴다. key는 API buys의 필드. invest는 투자 통화로 적는 두 열이고
+ * CSV 옵션 "원화 평단가 · 누적 투자금"을 끄면 뺀다 (F-16).
+ */
 export const BUY_COLUMNS = [
   { key: "date", title: () => "날짜", csv: () => "날짜" },
   { key: "price", title: () => "종가", csv: () => "종가" },
@@ -62,8 +65,14 @@ export const BUY_COLUMNS = [
     key: "avg_cost_invest",
     title: (cur) => `${investName(cur)} 평단가`,
     csv: (cur) => `${investName(cur)} 평단가`,
+    invest: true,
   },
-  { key: "invested", title: () => "누적 투자금", csv: (cur) => `누적 투자금(${cur})` },
+  {
+    key: "invested",
+    title: () => "누적 투자금",
+    csv: (cur) => `누적 투자금(${cur})`,
+    invest: true,
+  },
 ];
 
 /** 산 수량이 0인 회차(쉰 매수일)의 표시. 매수 내역 표의 산 수량 칸에 쓴다 (#41). */
@@ -116,18 +125,40 @@ function csvCell(value) {
 }
 
 /**
- * 모든 종목의 매수 내역 CSV. 엑셀에서 한글이 깨지지 않게 UTF-8 BOM을 붙이고 줄 끝은 CRLF.
- * 숫자는 API가 보낸 값 그대로 (반올림은 서버가 계산 규칙 자리수로 이미 했다).
+ * 준 종목들의 매수 내역 CSV. 엑셀에서 한글이 깨지지 않게 UTF-8 BOM을 붙이고 줄 끝은 CRLF.
+ * 숫자는 API가 보낸 값 그대로 (반올림은 서버가 계산 규칙 자리수로 이미 했다). 옵션(F-16)을 주지
+ * 않으면 v1 파일 그대로다.
+ * - invest: false면 투자 통화 두 열(평단가·누적 투자금)을 머리와 줄에서 뺀다.
+ * - head: 맨 위 조건 한 줄 (한 칸. 쉼표가 있으면 따옴표로 싼다).
+ * - daily: { [종목]: { dates, value, invested, return_pct } }. 매수 줄 뒤 빈 줄 하나 다음에 날마다
+ *   평가금 블록을 붙인다 (결과 순서, 상세 설계 4절 daily). 없는 종목은 건너뛴다.
  */
-export function buysCsv(results, investCurrency) {
+export function buysCsv(
+  results,
+  investCurrency,
+  { invest = true, head = null, daily = null } = {},
+) {
+  const columns = BUY_COLUMNS.filter((c) => invest || !c.invest);
   // "통화"(종목 통화: 종가·평단가의 단위)와 "회차"는 BUY_COLUMNS에 없다 (화면은 줄 번호로 보인다)
-  const head = ["종목", "통화", "회차", ...BUY_COLUMNS.map((c) => c.csv(investCurrency))];
-  const lines = [head.join(",")];
+  const title = ["종목", "통화", "회차", ...columns.map((c) => c.csv(investCurrency))];
+  const lines = [...(head === null ? [] : [csvCell(head)]), title.join(",")];
   for (const result of results) {
     result.buys.forEach((row, i) => {
-      const cells = [result.symbol, result.currency, i + 1, ...BUY_COLUMNS.map((c) => row[c.key])];
+      const cells = [result.symbol, result.currency, i + 1, ...columns.map((c) => row[c.key])];
       lines.push(cells.map(csvCell).join(","));
     });
+  }
+  if (daily) {
+    const cur = investCurrency;
+    lines.push("", ["날짜", "종목", `평가금(${cur})`, `투자금(${cur})`, "수익률(%)"].join(","));
+    for (const result of results) {
+      const d = daily[result.symbol];
+      if (!d) continue;
+      d.dates.forEach((date, i) => {
+        const cells = [date, result.symbol, d.value[i], d.invested[i], d.return_pct[i]];
+        lines.push(cells.map(csvCell).join(","));
+      });
+    }
   }
   return `${BOM}${lines.join("\r\n")}\r\n`;
 }
@@ -232,6 +263,29 @@ export function splitMarks(notes, dates, from = dates[0]) {
     const index = dates.findIndex((d) => d >= split.date);
     return [{ index, ...split, label: `${split.ratio} 분할` }];
   });
+}
+
+// ---------- 가격 눈금 (전략 비교 며칠에, 매수 내역 평단가 그래프) ----------
+
+/**
+ * 가격 눈금: [lo, hi] 안의 step 배수를 위에서 아래로. step은 steps × 10^k 가운데 배수가 max개 이하가
+ * 되는 가장 작은 값이고 unit(가격 글의 최소 자리)보다 작지 않다.
+ */
+export function priceTicks(lo, hi, unit, { steps = [1, 2, 5], max = 4 } = {}) {
+  const count = (step) => Math.floor(hi / step + 1e-9) - Math.ceil(lo / step - 1e-9) + 1;
+  let step = unit;
+  for (let k = Math.round(Math.log10(unit)); k < 20; k += 1) {
+    const found = steps.map((m) => m * 10 ** k).find((s) => s >= unit && count(s) <= max);
+    if (found) {
+      step = found;
+      break;
+    }
+  }
+  const ticks = [];
+  for (let i = Math.floor(hi / step + 1e-9); i * step >= lo - 1e-9; i -= 1) {
+    ticks.push(Number((i * step).toFixed(10)));
+  }
+  return ticks;
 }
 
 // ---------- 카드의 작은 수익률 그래프 (F-12) ----------
