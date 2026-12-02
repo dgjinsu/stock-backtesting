@@ -1243,6 +1243,10 @@ const ANCHOR_63 = { ...ANCHOR_98, 25: null, 26: null };
 const ANCHOR_TIES = { ...ANCHOR_98, 2: 38.2651, 5: 37.5749 };
 /** 29개 기준일 모두 1일 값. */
 const ANCHOR_SAME = Object.fromEntries(Object.keys(ANCHOR_98).map((k) => [k, ANCHOR_98["1"]]));
+/** 화면 값은 모두 $37.97이고 원래 값은 37.9712 ~ 37.9742로 조금씩 다르다 (PR #86 리뷰). */
+const ANCHOR_NEAR_SAME = Object.fromEntries(
+  Object.keys(ANCHOR_98).map((k, i) => [k, 37.9712 + (i % 4) * 0.001]),
+);
 /** 24일만 값이 있다. */
 const ANCHOR_ONLY_24 = Object.fromEntries(
   Object.keys(ANCHOR_98).map((k) => [k, k === "24" ? ANCHOR_98["24"] : null]),
@@ -1650,9 +1654,8 @@ test("anchorChart: 29개 모두 같은 값이면 kind는 모두 ''이고 top은 
   assert.deepEqual(currentDays(chart), [1]);
 });
 
-test("anchorChart: 화면 값만 같고 원래 값이 조금씩 달라도 점 높이는 하나, 세로 눈금이 있다 (PR #86)", () => {
-  const sweep = Object.fromEntries(ANCHOR_DAYS.map((d, i) => [String(d), 37.9712 + (i % 4) * 0.001]));
-  const chart = anchorChart(anchorOf(sweep));
+test("anchorChart: 화면 값만 같고 원래 값이 조금씩 달라도 점 높이는 하나, 눈금이 있다 (PR #86)", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_NEAR_SAME));
   assert.deepEqual(kindsOf(chart), {});
   assert.equal(new Set(chart.points.map((p) => p.top)).size, 1);
   assert.ok(chart.yTicks.length > 0, "세로 눈금이 비었다");
@@ -1750,7 +1753,7 @@ const ANCHOR_TEXT_CASES = [
   },
   {
     id: "화면 값만 모두 같음 (37.9712 ~ 37.9743)",
-    sweep: Object.fromEntries(ANCHOR_DAYS.map((d, i) => [String(d), 37.9712 + (i % 4) * 0.001])),
+    sweep: ANCHOR_NEAR_SAME,
     params: {},
     want: "29개 기준일의 평단가가 모두 $37.97로 같습니다. 큰 점이 지금 조건(1일)입니다.",
   },
