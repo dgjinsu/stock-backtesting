@@ -301,10 +301,16 @@ const MAX_X_TICKS = 10;
 /** 좌표는 판 안 0~1 비율이고 소수 4자리로 둔다 (그리는 쪽이 퍼센트로 바꾼다). */
 const round4 = (value) => Number(value.toFixed(4));
 
-/** 세로 눈금 글: 간격이 1 이상이면 정수("$25", "50,000원"), 아니면 price 글. */
+/**
+ * 세로 눈금 글: 간격이 정수면 정수("$25", "50,000원"), 아니면(2.5, 0.5) 모든 눈금을 같은 자리수로
+ * ("$7.50", "$0.00". 간격이 0.01보다 작으면 4자리). 0도 다른 눈금과 같은 자리수다 (price는 1 미만을 4자리로 쓴다).
+ */
 function tickText(value, currency, step) {
-  if (step < 1) return price(value, currency);
-  const text = value.toLocaleString("ko-KR", { maximumFractionDigits: 0 });
+  const digits = Number.isInteger(step) ? 0 : step >= 0.01 ? 2 : 4;
+  const text = value.toLocaleString("ko-KR", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
   if (currency === "KRW") return `${text}원`;
   return currency === "USD" ? `$${text}` : `${text} ${currency}`;
 }
@@ -442,11 +448,12 @@ export function csvCondition(results, params) {
 export function csvChoices(data, symbol) {
   const { results, params } = data;
   const rows = (list) => n(list.reduce((sum, r) => sum + r.buys.length, 0));
-  const one = results.filter((r) => r.symbol === symbol);
+  // 지금 종목만 글은 파일에 실제로 담는 종목(csvResults: 결과에 없으면 첫 종목)으로 쓴다
+  const one = csvResults(data, { scope: "one", symbol });
   const days = Math.max(...results.map((r) => r.summary.trading_days ?? 0));
   return {
     all: `모든 종목 (${n(results.length)}개, ${rows(results)}줄)`,
-    one: `지금 보는 종목만 (${symbol}, ${rows(one)}줄)`,
+    one: `지금 보는 종목만 (${one[0].symbol}, ${rows(one)}줄)`,
     invest: `${investLabel(params.currency)} 평단가 · 누적 투자금`,
     daily: `날마다 평가금 (약 ${n(days)}줄 × 종목)`,
     header: "맨 위에 조건 한 줄",

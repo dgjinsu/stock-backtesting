@@ -1387,7 +1387,7 @@ test("avgCostChart: 원화 종목은 글이 원 단위 ('200,000원', 눈금 '50
   );
 });
 
-test("avgCostChart: 세로 눈금 간격이 1보다 작으면 글은 price() 그대로", () => {
+test("avgCostChart: 세로 눈금 간격이 1보다 작으면 모든 눈금을 소수 2자리로 (PR #90 리뷰)", () => {
   // 가장 큰 값 1.5 → 0 ~ 1.65, 눈금은 0.5 간격 (1.5, 1, 0.5, 0)
   const rows = [
     { date: "2024-01-02", price: 1.2, avg_cost_asset: 1.2, lot_return_pct: 0 },
@@ -1396,9 +1396,8 @@ test("avgCostChart: 세로 눈금 간격이 1보다 작으면 글은 price() 그
   const chart = avgCostChart(hand(rows, { summary: { eval_price: 1.2 } }));
   assert.deepEqual(
     chart.yTicks.map((t) => t.label),
-    [1.5, 1, 0.5, 0].map((v) => price(v, "USD")),
+    ["$1.50", "$1.00", "$0.50", "$0.00"],
   );
-  assert.equal(chart.yTicks[0].label, "$1.50");
   assert.deepEqual(
     chart.yTicks.map((t) => t.top),
     [0.0909, 0.3939, 0.697, 1],
@@ -2255,4 +2254,27 @@ test("dailyOf: 한 종목만 다시 받을 때도 같은 확인을 한다 (지�
   assert.deepEqual(ok, { daily: { QLD: smallDaily("QLD") }, error: null });
   const stale = replyOf([dailyRow("QLD", { data_through: "2026-11-24" })]);
   assert.deepEqual(dailyOf(DATA_98, stale, ["QLD"]), { daily: null, error: DAILY_STALE });
+});
+
+// ---------- PR #90 리뷰 반영 ----------
+
+test("avgCostChart: 눈금 간격이 2.5면 세로 눈금 글은 가격 글 ($7.50, $2.50), 정수로 줄이지 않는다", () => {
+  const row = (date, price) => ({ date, price, fx: 1, qty: 1, cum_qty: 1, avg_cost_asset: price,
+    avg_cost_invest: price, invested: 1, return_pct: 0, lot_return_pct: 0 });
+  const result = {
+    symbol: "ABC",
+    currency: "USD",
+    notes: [],
+    buys: [row("2025-01-02", 9.5), row("2025-02-03", 8)],
+    summary: { eval_price: 9 },
+  };
+  assert.deepEqual(
+    avgCostChart(result).yTicks.map((t) => t.label),
+    ["$10.00", "$7.50", "$5.00", "$2.50", "$0.00"],
+  );
+});
+
+test("csvChoices: 지금 보는 종목이 결과에 없으면 파일처럼 첫 종목 글 (PR #90 리뷰)", () => {
+  const data = { results: [QLD_98], params: PARAMS };
+  assert.match(csvChoices(data, "NONE").one, /^지금 보는 종목만 \(QLD, 60줄\)$/);
 });
