@@ -1538,6 +1538,14 @@ test("anchorText: 9-8은 이슈 글 그대로 (가장 낮은 24일·가장 높�
   );
 });
 
+test("anchorText: 차이는 가장 높은 평단가 ÷ 가장 낮은 평단가 − 1 (100과 110.5면 10.5%, PR #86 리뷰)", () => {
+  // 가장 높은 값으로 나누면 9.5%라 분모가 바뀌면 갈린다
+  const sweep = Object.fromEntries(ANCHOR_DAYS.map((d) => [String(d), 105]));
+  sweep["5"] = 100;
+  sweep["15"] = 110.5;
+  assert.match(anchorText(anchorOf(sweep)), /차이는 10\.5%입니다\./);
+});
+
 // ----- 며칠에 사면 좋았을까: 지금 조건 -----
 
 /** 지금 조건이 매월 1~28일·말일이 아닌 요청 (결정 d67). 매주 화요일은 anchor 1이지만 매월 1일이 아니다. */
@@ -1930,6 +1938,34 @@ test("startChart: 1월이 10번 넘으면 가로 눈금을 10개 이하로 솎�
   for (const label of labels) assert.match(label, /^20[01]\d$/);
   assert.deepEqual(labels, [...labels].sort());
   assert.equal(new Set(labels).size, labels.length);
+});
+
+/** from부터 n개월 start_sweep (값은 9-8 값을 돌려 쓴다). */
+function monthsFrom(year, month, n) {
+  return Object.fromEntries(
+    Array.from({ length: n }, (_, i) => {
+      const m = month - 1 + i;
+      const key = `${year + Math.floor(m / 12)}-${String((m % 12) + 1).padStart(2, "0")}`;
+      return [key, START_VALUES[i % START_VALUES.length]];
+    }),
+  );
+}
+
+test("startChart: 1월 막대가 없으면 달마다 YY-MM 눈금 (2025-03 ~ 2025-09, PR #86 리뷰)", () => {
+  const chart = startChart(startOf(monthsFrom(2025, 3, 7)));
+  assert.deepEqual(
+    chart.xTicks.map((t) => t.label),
+    ["25-03", "25-04", "25-05", "25-06", "25-07", "25-08", "25-09"],
+  );
+  assert.equal(chart.xTicks[0].left, round4(0.5 / 7));
+});
+
+test("startChart: 1월 막대가 하나면 달마다 YY-MM, 10개 넘으면 첫 것부터 솎는다 (12개월)", () => {
+  const chart = startChart(startOf(monthsFrom(2025, 6, 12)));
+  assert.deepEqual(
+    chart.xTicks.map((t) => t.label),
+    ["25-06", "25-08", "25-10", "25-12", "26-02", "26-04"],
+  );
 });
 
 test("startChart·startText: start_sweep이 {}(짧은 기간)이면 그래프 null, 글은 START_EMPTY", () => {
