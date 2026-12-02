@@ -32,8 +32,9 @@ import {
   advancedText,
   amountPreview,
   condLine,
-  fx,
+  fxIncluded,
   headTitle,
+  headerFxText,
   investLabel,
   money,
   pct,
@@ -54,6 +55,7 @@ import {
   compareColumns,
   costNotice,
   fxNote,
+  fxOffNotice,
   nextSort,
   sortRows,
   staleAlerts,
@@ -79,6 +81,7 @@ const state = {
   fractional: true,
   fee: 0,
   tax: false, // 해외주식 양도세 어림 (F-20)
+  includeFx: true, // 환율 변동 포함 (F-24). 끄면 주소 fx=0, 계산하기를 눌러야 결과에 들어간다
   rule: DEFAULT_RULE, // 매수 규칙 (F-17). 이평선 기간·기준 종목은 늘 200일·QQQ (결정 d43)
   loading: false,
   serverErrors: {},
@@ -234,6 +237,7 @@ function renderForm() {
     $("fee").value = String(state.fee);
   }
   $("tax").setAttribute("aria-checked", String(state.tax));
+  $("include-fx").setAttribute("aria-checked", String(state.includeFx));
   renderRule();
   renderAdvancedSummary();
   renderSymbols();
@@ -634,10 +638,8 @@ function header(data) {
     .map((r) => r.data_through)
     .sort()
     .at(-1);
-  const foreign = results.find((r) => r.currency !== params.currency);
-  const fxText = foreign
-    ? `, 환율 ${fx(foreign.summary.eval_fx)}${params.currency === "KRW" ? "원" : ""}`
-    : "";
+  // 종목 통화가 다른 결과의 평가 환율, 환율 변동을 뺐으면 평균 매수 환율로 평가 (F-24)
+  const fxText = headerFxText(results, params);
   const from = params.start <= ALL_START ? "상장일" : params.start;
   const title = headTitle(params, results.length); // 기본이 아닌 매수 규칙은 끝에 이름 (F-17)
   const copy = h(
@@ -816,7 +818,8 @@ function card(result, params, chart) {
   const invest = params.currency;
   const s = result.summary;
   const cur = result.currency;
-  const taxCell = afterTax(result, invest); // 양도세 어림(F-20)을 켰을 때만
+  // 양도세 어림(F-20)을 켰을 때만. 환율 변동을 뺀 해외 종목은 그 손익으로 어림했다고 적는다 (F-24)
+  const taxCell = afterTax(result, invest, { includeFx: fxIncluded(params) });
   const foreign = cur !== invest;
   const notes = result.notes.join(" · ");
   // 투자 통화 평단가: 값이 없으면 "—"와 이유(매수 규칙 d39, 정수 주만 d52 ⑥), 있으면 환율 설명
@@ -1035,6 +1038,7 @@ function notice(data) {
   // 종목 통화가 다른 쌍과, 양도세를 켠 달러 투자면 양도세용 USDKRW=X (#39)
   const fxText = fxNote(data.results, data.params);
   const basis = basisNote(data.results, data.params); // 레버리지 전환을 전날 종가로 판단한 종목 (결정 d29)
+  const fxOff = fxOffNotice(data.params); // 환율 변동을 뺀 결과 (F-24, 결정 보드 d75)
   const splits = data.results.flatMap((r) =>
     r.notes.length
       ? [`${r.symbol} ${r.notes.map((n) => n.replace(" 분할 반영", "")).join("·")}`]
@@ -1051,6 +1055,7 @@ function notice(data) {
         text: `데이터: Yahoo Finance 일별 종가(비공식), ${latest} 종가 기준.${fxText ? ` ${fxText}` : ""}`,
       }),
       basis ? h("li", { text: basis }) : null,
+      fxOff ? h("li", { text: fxOff }) : null,
       h("li", {
         text: `${splits.length ? `주식 분할은 반영했습니다 (${splits.join(", ")}). ` : ""}배당은 반영하지 않았습니다.`,
       }),
@@ -1334,6 +1339,10 @@ function wireForm() {
     state.tax = !state.tax;
     changed();
   });
+  $("include-fx").addEventListener("click", () => {
+    state.includeFx = !state.includeFx;
+    changed();
+  });
   $("rule").replaceChildren(...BUY_RULES.map((r) => h("option", { value: r.key, text: r.name })));
   $("rule").addEventListener("change", (e) => {
     state.rule = e.target.value;
@@ -1391,6 +1400,7 @@ function init() {
     "fractional",
     "fee",
     "tax",
+    "includeFx",
   ];
   for (const key of keys) {
     if (key in fromUrl) state[key] = fromUrl[key];

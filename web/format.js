@@ -172,10 +172,21 @@ export function ruleTag(params) {
   return `${rule.name} (${basis})`;
 }
 
+/** 환율 변동 포함(F-24)을 끈 결과에 붙이는 조건 글 (결정 보드 d75). */
+export const FX_OFF_TAG = "환율 제외";
+
+/**
+ * 환율 변동을 넣어 계산한 응답인지 (F-24). params는 API 응답의 params다. include_fx가 없는 옛 응답은
+ * 켬으로 본다. format.js가 아래 층이라 여기 둔다 (analysisdata.js가 다시 내보낸다).
+ */
+export function fxIncluded(params) {
+  return params?.include_fx !== false;
+}
+
 /**
  * 접힌 조건 줄의 글 (F-11, 시안 v2): "기간 · 주기 · 종목마다 금액 · 통화".
  * params는 API 응답의 params(요청 그대로)다. "전체"는 상장일부터이고, 매수 규칙(F-17),
- * 정수 주, 수수료, 양도세 어림(F-20)은 기본값이 아닐 때만 조건 패널 순서로 붙인다.
+ * 정수 주, 수수료, 양도세 어림(F-20), 환율 변동 제외(F-24)는 기본값이 아닐 때만 조건 패널 순서로 붙인다.
  * 매수 규칙은 정수 주만을 골라도 소수점 매수로 계산하므로(9-6) 그때는 "정수 주만"을 적지 않는다.
  */
 export function condLine(params) {
@@ -190,6 +201,7 @@ export function condLine(params) {
     params.fractional === false && !rule ? "정수 주만" : null,
     params.fee_pct > 0 ? `수수료 ${params.fee_pct}%` : null,
     params.tax ? "양도세 반영" : null,
+    fxIncluded(params) ? null : FX_OFF_TAG,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -197,21 +209,37 @@ export function condLine(params) {
 
 /**
  * 결과 머리 줄 제목: "2개 종목 · 매월 1일 200만원 · 5년". 기본이 아닌 매수 규칙(F-17)이면 끝에
- * " · 이평선 아래 2배·위 절반 (200일선)"을 붙인다. count는 결과가 나온 종목 수다.
+ * " · 이평선 아래 2배·위 절반 (200일선)"을, 환율 변동을 뺐으면(F-24) 그 뒤에 " · 환율 제외"를 붙인다.
+ * count는 결과가 나온 종목 수다.
  */
 export function headTitle(params, count) {
   const span = params.start <= ALL_START ? "상장 이후 전체" : period(params.start, params.end);
   const each = `${freqText(params.freq, params.anchor)} ${money(params.amount, params.currency)}`;
-  return [`${count}개 종목`, each, span, ruleTag(params)].filter(Boolean).join(" · ");
+  const fxOff = fxIncluded(params) ? null : FX_OFF_TAG;
+  return [`${count}개 종목`, each, span, ruleTag(params), fxOff].filter(Boolean).join(" · ");
+}
+
+/**
+ * 결과 머리 둘째 줄 끝의 환율 글 (F-06, F-24). 종목 통화가 투자 통화와 다른 결과가 없으면 빈 글,
+ * 환율 변동을 뺐으면 ", 평균 매수 환율로 평가", 아니면 그 종목의 평가 환율 ", 환율 1,344.16원".
+ * results는 응답의 results, params는 응답의 params다 (폼 값이 아니다).
+ */
+export function headerFxText(results, params) {
+  const foreign = results.find((r) => r.currency !== params.currency);
+  if (!foreign) return "";
+  if (!fxIncluded(params)) return ", 평균 매수 환율로 평가";
+  return `, 환율 ${fx(foreign.summary.eval_fx)}${params.currency === "KRW" ? "원" : ""}`;
 }
 
 /**
  * 접힌 고급 설정 제목 옆에 쓰는 지금 값 (F-05, 시안 v2): "· 소수점 · 수수료 0% · 양도세".
- * cond는 conditions.js의 조건 모양이다. 양도세 어림(F-20)은 켰을 때만 붙인다.
+ * cond는 conditions.js의 조건 모양이다. 양도세 어림(F-20)은 켰을 때만, 환율 변동 제외(F-24)는
+ * 껐을 때만 붙인다.
  */
-export function advancedText({ fractional, fee, tax }) {
+export function advancedText({ fractional, fee, tax, includeFx }) {
   const feeText = Number.isFinite(fee) ? `${fee}%` : "확인 필요";
-  return `· ${fractional ? "소수점" : "정수 주"} · 수수료 ${feeText}${tax ? " · 양도세" : ""}`;
+  const fxOff = includeFx === false ? ` · ${FX_OFF_TAG}` : "";
+  return `· ${fractional ? "소수점" : "정수 주"} · 수수료 ${feeText}${tax ? " · 양도세" : ""}${fxOff}`;
 }
 
 /**
