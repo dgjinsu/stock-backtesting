@@ -6,8 +6,8 @@
 //   계산하지 못한 카드는 error { title, detail }, value null, cells []이고, 성공한 카드는 error null.
 // 평가금 추이 그래프 모델 모양 (#66 설계 메모, 선 모양은 댓글 끝 "구현할 때 정한 것"):
 //   { labels, currency, lines: [{ key, label, values, color, dash, width }],
-//     legend: [{ key, label, value, color, dash, hidden }], invested: { label, values, value } | null,
-//     aria, note }
+//     legend: [{ key, label, value, color, dash, hidden }],
+//     invested: { label, values, value } | null, aria, note }
 //   lines는 STRATEGY_KEYS 순서 중 series에 있고 숨기지 않은 전략, legend는 series에 있는 전략 전부.
 // 응답 묶음(strategyRequests)의 reply 모양: 연결 실패면 null, 아니면 { status, json }.
 import assert from "node:assert/strict";
