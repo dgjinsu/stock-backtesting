@@ -184,6 +184,19 @@ export function fxIncluded(params) {
 }
 
 /**
+ * 기본값이 아닌 고급 조건 글들 (조건 패널 순서): "정수 주만", "수수료 0.25%", "양도세 반영". 접힌 조건
+ * 줄과 CSV 맨 위 조건 한 줄(결정 보드 d82)이 같이 쓴다. 매수 규칙은 정수 주만을 골라도 소수점 매수로
+ * 계산하므로(9-6) 그때는 "정수 주만"을 적지 않는다.
+ */
+export function advancedTags(params) {
+  return [
+    params.fractional === false && !ruleTag(params) ? "정수 주만" : null,
+    params.fee_pct > 0 ? `수수료 ${params.fee_pct}%` : null,
+    params.tax ? "양도세 반영" : null,
+  ].filter(Boolean);
+}
+
+/**
  * 접힌 조건 줄의 글 (F-11, 시안 v2): "기간 · 주기 · 종목마다 금액 · 통화".
  * params는 API 응답의 params(요청 그대로)다. "전체"는 상장일부터이고, 매수 규칙(F-17),
  * 정수 주, 수수료, 양도세 어림(F-20), 환율 변동 제외(F-24)는 기본값이 아닐 때만 조건 패널 순서로 붙인다.
@@ -191,16 +204,13 @@ export function fxIncluded(params) {
  */
 export function condLine(params) {
   const from = params.start <= ALL_START ? "상장일" : params.start;
-  const rule = ruleTag(params);
   return [
     `${from} ~ ${params.end}`,
     freqText(params.freq, params.anchor),
     `종목마다 ${money(params.amount, params.currency)}`,
     investLabel(params.currency),
-    rule,
-    params.fractional === false && !rule ? "정수 주만" : null,
-    params.fee_pct > 0 ? `수수료 ${params.fee_pct}%` : null,
-    params.tax ? "양도세 반영" : null,
+    ruleTag(params),
+    ...advancedTags(params),
     fxIncluded(params) ? null : FX_OFF_TAG,
   ]
     .filter(Boolean)
