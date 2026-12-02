@@ -2092,6 +2092,9 @@ def test_backtest_include_daily_true_returns_every_trading_day_from_first_buy_to
     assert daily["value"][-1] == pytest.approx(summary["value"], abs=1)
     assert daily["invested"][-1] == pytest.approx(summary["invested"], abs=1)
     assert daily["return_pct"][-1] == pytest.approx(summary["return_pct"], abs=0.01)
+    # 화면 CSV(web/buysdata.js dailyOf)는 다시 받은 마지막 평가금이 화면 평가금과 같은지 ===로 본다
+    # (PR #90 리뷰). 같은 자리수로 반올림해 보내므로 정확히 같아야 한다
+    assert daily["value"][-1] == summary["value"]
 
 
 @pytest.mark.parametrize("rule", ["none", "switch"], ids=["none", "switch"])

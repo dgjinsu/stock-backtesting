@@ -18,6 +18,7 @@ import {
   logFirst,
   logFirstNote,
   logSafe,
+  priceTicks,
   rangeFrom,
   rangeStart,
   restCount,
@@ -561,4 +562,276 @@ test("sparkline: 여러 선에 같은 domain을 주면 같은 값은 같은 y (�
 test("sparkline: domain null은 주지 않은 것과 같다 (카드 그래프)", () => {
   const values = [null, 0, 10, -5];
   assert.deepEqual(sparkline(values, { ...BOX, domain: null }), sparkline(values, BOX));
+});
+
+// ---------- CSV 옵션 (F-16, 이슈 #69): 투자 통화 두 열 빼기, 조건 한 줄, 날마다 평가금 블록 ----------
+// buysCsv(results, investCurrency, { invest = true, head = null, daily = null } = {})
+// 옵션을 풀어 부르는 일(종목 고르기, 조건 한 줄 글, 파일 이름)은 buysdata.js csvFile이 한다.
+
+const BOM = "﻿";
+const CSV_TITLE =
+  "종목,통화,회차,날짜,종가,환율,산 수량,누적 수량,누적 평단가,원화 평단가,누적 투자금(KRW)";
+const CSV_TITLE_ASSET = "종목,통화,회차,날짜,종가,환율,산 수량,누적 수량,누적 평단가";
+/** RESULTS(QQQ 두 줄, 005930.KS 한 줄)의 매수 줄. */
+const CSV_ROWS = [
+  "QQQ,USD,1,2026-01-01,11,1300.5,1.5,1.5,10.25,13330,20000",
+  "QQQ,USD,2,2026-01-02,12,1300.5,1.5,3,10.25,13330,40000",
+  "005930.KS,KRW,1,2026-01-01,76325,1,1.5,1.5,10.25,13330,20000",
+];
+/** 같은 줄에서 투자 통화 두 열(원화 평단가, 누적 투자금)을 뺀 것. */
+const CSV_ROWS_ASSET = [
+  "QQQ,USD,1,2026-01-01,11,1300.5,1.5,1.5,10.25",
+  "QQQ,USD,2,2026-01-02,12,1300.5,1.5,3,10.25",
+  "005930.KS,KRW,1,2026-01-01,76325,1,1.5,1.5,10.25",
+];
+
+/** 날마다 평가금 (상세 설계 4절 daily 모양). 값은 칸 모양을 보려고 손으로 정했다. */
+const DAILY = {
+  QQQ: {
+    dates: ["2026-01-01", "2026-01-02", "2026-01-05"],
+    value: [20000, 41000, 39500.5],
+    invested: [20000, 40000, 40000],
+    return_pct: [0, 2.5, -1.25],
+  },
+  "005930.KS": {
+    dates: ["2026-01-01", "2026-01-02"],
+    value: [20000, 20400],
+    invested: [20000, 20000],
+    return_pct: [0, 2],
+  },
+};
+const DAILY_TITLE = "날짜,종목,평가금(KRW),투자금(KRW),수익률(%)";
+const DAILY_QQQ = [
+  "2026-01-01,QQQ,20000,20000,0",
+  "2026-01-02,QQQ,41000,40000,2.5",
+  "2026-01-05,QQQ,39500.5,40000,-1.25",
+];
+const DAILY_KS = ["2026-01-01,005930.KS,20000,20000,0", "2026-01-02,005930.KS,20400,20000,2"];
+
+/** 줄들을 CSV 파일 글로: BOM, CRLF로 잇고 끝에도 CRLF. */
+const csvText = (lines) => `${BOM}${lines.join("\r\n")}\r\n`;
+
+test("BUY_COLUMNS: 투자 통화로 적는 두 열(avg_cost_invest·invested)만 invest: true", () => {
+  assert.deepEqual(
+    BUY_COLUMNS.filter((column) => column.invest === true).map((column) => column.key),
+    ["avg_cost_invest", "invested"],
+  );
+  for (const column of BUY_COLUMNS.filter((c) => c.invest !== true)) {
+    assert.equal("invest" in column, false, `${column.key} 열에는 invest가 없다`);
+  }
+});
+
+test("buysCsv: 셋째 인자 없이 부르면 지금 파일과 글자 그대로 (BOM, 머리, 줄, CRLF)", () => {
+  assert.equal(buysCsv(RESULTS, "KRW"), csvText([CSV_TITLE, ...CSV_ROWS]));
+});
+
+const CSV_SAME_AS_DEFAULT = [
+  { id: "빈 옵션", options: {} },
+  { id: "기본값을 그대로 적은 옵션", options: { invest: true, head: null, daily: null } },
+  { id: "head·daily만 null인 옵션", options: { head: null, daily: null } },
+];
+
+for (const { id, options } of CSV_SAME_AS_DEFAULT) {
+  test(`buysCsv: ${id}은 옵션 없이 부른 것과 같다`, () => {
+    assert.equal(buysCsv(RESULTS, "KRW", options), buysCsv(RESULTS, "KRW"));
+  });
+}
+
+test("buysCsv: invest false면 머리와 줄에서 투자 통화 두 열이 빠진다", () => {
+  assert.equal(
+    buysCsv(RESULTS, "KRW", { invest: false }),
+    csvText([CSV_TITLE_ASSET, ...CSV_ROWS_ASSET]),
+  );
+});
+
+test("buysCsv: invest false면 달러 투자의 '달러 평단가'·'누적 투자금(USD)'도 없다", () => {
+  const text = buysCsv(RESULTS, "USD", { invest: false });
+  assert.equal(text, csvText([CSV_TITLE_ASSET, ...CSV_ROWS_ASSET]));
+  assert.equal(text.includes("달러 평단가"), false);
+  assert.equal(text.includes("누적 투자금"), false);
+});
+
+test("buysCsv: head를 주면 BOM 바로 뒤 첫 줄이 그 글 한 칸, 둘째 줄이 머리", () => {
+  const head = "2개 종목 · 매월 1일 200만원 · 5년";
+  const text = buysCsv(RESULTS, "KRW", { head });
+  assert.ok(text.startsWith(`${BOM}${head}\r\n${CSV_TITLE}\r\n`));
+  assert.equal(text, csvText([head, CSV_TITLE, ...CSV_ROWS]));
+});
+
+test("buysCsv: head에 쉼표가 있으면 따옴표로 싸고, 안의 따옴표는 두 번 쓴다", () => {
+  const comma = "평가 2026-11-23 종가, 환율 1,344.16원";
+  assert.equal(
+    buysCsv(RESULTS, "KRW", { head: comma }),
+    csvText([`"${comma}"`, CSV_TITLE, ...CSV_ROWS]),
+  );
+  const quoted = buysCsv(RESULTS, "KRW", { head: '조건 "QLD", 5년' });
+  assert.ok(quoted.startsWith(`${BOM}"조건 ""QLD"", 5년"\r\n${CSV_TITLE}\r\n`));
+});
+
+test("buysCsv: daily를 주면 매수 줄 뒤 빈 줄 하나, 날마다 머리, 결과 순서로 종목마다 줄", () => {
+  assert.equal(
+    buysCsv(RESULTS, "KRW", { daily: DAILY }),
+    csvText([CSV_TITLE, ...CSV_ROWS, "", DAILY_TITLE, ...DAILY_QQQ, ...DAILY_KS]),
+  );
+});
+
+test("buysCsv: 날마다 블록 앞 빈 줄은 CRLF만이고 하나뿐, 파일은 CRLF 하나로 끝난다", () => {
+  const text = buysCsv(RESULTS, "KRW", { daily: DAILY });
+  assert.ok(text.includes(`${CSV_ROWS.at(-1)}\r\n\r\n${DAILY_TITLE}\r\n`));
+  assert.equal(text.includes("\r\n\r\n\r\n"), false);
+  assert.ok(text.endsWith(`${DAILY_KS.at(-1)}\r\n`));
+  assert.equal(text.endsWith("\r\n\r\n"), false);
+  assert.equal(text.replaceAll("\r\n", "").includes("\n"), false);
+});
+
+test("buysCsv: 날마다 머리의 통화는 investCurrency", () => {
+  const lines = buysCsv(RESULTS, "USD", { daily: DAILY }).slice(1).split("\r\n");
+  const gap = lines.indexOf("");
+  assert.ok(gap > 0, "빈 줄이 없다");
+  assert.equal(lines[gap + 1], "날짜,종목,평가금(USD),투자금(USD),수익률(%)");
+});
+
+test("buysCsv: 날마다 줄은 daily 키 순서가 아니라 results 순서", () => {
+  const reversed = { "005930.KS": DAILY["005930.KS"], QQQ: DAILY.QQQ };
+  assert.equal(
+    buysCsv(RESULTS, "KRW", { daily: reversed }),
+    csvText([CSV_TITLE, ...CSV_ROWS, "", DAILY_TITLE, ...DAILY_QQQ, ...DAILY_KS]),
+  );
+  const flipped = [RESULTS[1], RESULTS[0]];
+  assert.ok(
+    buysCsv(flipped, "KRW", { daily: DAILY }).endsWith(
+      `${["", DAILY_TITLE, ...DAILY_KS, ...DAILY_QQQ].join("\r\n")}\r\n`,
+    ),
+  );
+});
+
+test("buysCsv: daily에 없는 종목은 건너뛰고, results에 없는 종목의 daily는 쓰지 않는다", () => {
+  assert.equal(
+    buysCsv(RESULTS, "KRW", { daily: { "005930.KS": DAILY["005930.KS"] } }),
+    csvText([CSV_TITLE, ...CSV_ROWS, "", DAILY_TITLE, ...DAILY_KS]),
+  );
+  assert.equal(
+    buysCsv([RESULTS[0]], "KRW", { daily: DAILY }),
+    csvText([CSV_TITLE, ...CSV_ROWS.slice(0, 2), "", DAILY_TITLE, ...DAILY_QQQ]),
+  );
+});
+
+test("buysCsv: head·invest false·daily를 같이 주면 조건 줄, 줄인 머리, 매수 줄, 빈 줄, 날마다", () => {
+  const head = "2개 종목 · 매월 1일 200만원 · 5년, 환율 1,344.16원";
+  assert.equal(
+    buysCsv(RESULTS, "KRW", { invest: false, head, daily: DAILY }),
+    csvText([
+      `"${head}"`,
+      CSV_TITLE_ASSET,
+      ...CSV_ROWS_ASSET,
+      "",
+      DAILY_TITLE,
+      ...DAILY_QQQ,
+      ...DAILY_KS,
+    ]),
+  );
+});
+
+test("buysCsv: 옵션을 줘도 UTF-8 BOM(EF BB BF)은 맨 앞 하나뿐이다", () => {
+  const text = buysCsv(RESULTS, "KRW", { invest: false, head: "조건", daily: DAILY });
+  assert.ok(text.startsWith(`${BOM}조건\r\n`));
+  const bytes = new TextEncoder().encode(text);
+  assert.deepEqual([...bytes.slice(0, 3)], [0xef, 0xbb, 0xbf]);
+  assert.equal(text.indexOf(BOM, 1), -1);
+});
+
+// ---------- 가격 눈금 (strategydata.js에서 옮겨 내보냄, 이슈 #69) ----------
+// priceTicks(lo, hi, unit, { steps = [1, 2, 5], max = 4 } = {}): [lo, hi] 안의 step 배수를 큰 값부터.
+// step은 steps × 10^k 가운데 배수 개수가 max 이하가 되는 가장 작은 값이고 unit보다 작지 않다.
+
+const TICK_DEFAULT_CASES = [
+  {
+    // 9-8 매수일 바꿔 보기 값 범위 37.5742 ~ 38.2687에 위아래 10% 여백 (strategydata.js anchorChart)
+    id: "9-8 며칠에 그래프 범위는 0.2 간격 4개 ($38.20 … $37.60)",
+    args: [37.5047, 38.3382, 0.01],
+    want: [38.2, 38, 37.8, 37.6],
+  },
+  {
+    id: "원 단위(unit 1) 76,000 ~ 77,000은 500 간격 3개",
+    args: [76_000, 77_000, 1],
+    want: [77_000, 76_500, 76_000],
+  },
+  {
+    id: "간격은 unit보다 작아지지 않는다 (0.01)",
+    args: [37.97, 37.98, 0.01],
+    want: [37.98, 37.97],
+  },
+  {
+    id: "1보다 작은 가격(unit 0.0001)은 0.005 간격",
+    args: [0.4512, 0.463, 0.0001],
+    want: [0.46, 0.455],
+  },
+  { id: "0 ~ 817은 500 간격 2개", args: [0, 817, 0.01], want: [500, 0] },
+];
+
+for (const { id, args, want } of TICK_DEFAULT_CASES) {
+  test(`priceTicks 기본값({1, 2, 5} × 10^k, 4개 이하): ${id}`, () => {
+    assert.deepEqual(priceTicks(...args), want);
+    assert.deepEqual(priceTicks(...args, {}), want);
+    assert.deepEqual(priceTicks(...args, { steps: [1, 2, 5], max: 4 }), want);
+  });
+}
+
+/** 매수 내역 평단가 그래프의 세로 눈금 옵션 (buysdata.js avgCostChart). */
+const TICK_WIDE = { steps: [1, 2, 2.5, 5], max: 5 };
+
+const TICK_WIDE_CASES = [
+  { id: "0 ~ 817은 200 간격 5개", args: [0, 817, 0.01], want: [800, 600, 400, 200, 0] },
+  {
+    id: "9-8 QLD 평단가 그래프 범위 0 ~ 109.593(99.63 × 1.1)은 25 간격 5개",
+    args: [0, 109.593, 0.01],
+    want: [100, 75, 50, 25, 0],
+  },
+  {
+    // 이슈 #69 명세의 예는 [75, 50, 25, 0]인데, 같은 명세의 규칙(배수가 5개 이하인 가장 작은 간격)으로는
+    // 25보다 작은 20이 먼저 맞는다 (0·20·40·60 네 개). 규칙을 따랐다. 예가 맞다면 규칙을 다시 정해야 한다
+    id: "0 ~ 79.1은 20 간격 4개 (25보다 작은 20이 먼저 맞는다)",
+    args: [0, 79.1, 0.01],
+    want: [60, 40, 20, 0],
+  },
+  {
+    id: "원 단위 0 ~ 220,000은 50,000 간격 5개",
+    args: [0, 220_000, 1],
+    want: [200_000, 150_000, 100_000, 50_000, 0],
+  },
+  { id: "0 ~ 12.1은 2.5 간격 5개", args: [0, 12.1, 0.01], want: [10, 7.5, 5, 2.5, 0] },
+  { id: "0 ~ 1.65는 0.5 간격 4개", args: [0, 1.65, 0.01], want: [1.5, 1, 0.5, 0] },
+];
+
+for (const { id, args, want } of TICK_WIDE_CASES) {
+  test(`priceTicks steps [1, 2, 2.5, 5]·max 5: ${id}`, () => {
+    assert.deepEqual(priceTicks(...args, TICK_WIDE), want);
+  });
+}
+
+test("priceTicks: max만 5로 늘리면 {1, 2, 5} 가운데서 고른다 (0 ~ 109.593은 50 간격)", () => {
+  assert.deepEqual(priceTicks(0, 109.593, 0.01, { max: 5 }), [100, 50, 0]);
+});
+
+test("priceTicks: steps만 바꾸면 4개 이하로 고른다 (0 ~ 109.593은 50 간격)", () => {
+  assert.deepEqual(priceTicks(0, 109.593, 0.01, { steps: [1, 2, 2.5, 5] }), [100, 50, 0]);
+});
+
+test("priceTicks: 값은 큰 것부터이고 모두 [lo, hi] 안, 개수는 max 이하", () => {
+  const ranges = [
+    [37.5047, 38.3382, 0.01],
+    [0, 109.593, 0.01],
+    [76_000, 77_000, 1],
+  ];
+  for (const [lo, hi, unit] of ranges) {
+    for (const options of [undefined, TICK_WIDE]) {
+      const ticks = priceTicks(lo, hi, unit, options);
+      assert.ok(ticks.length >= 1 && ticks.length <= (options?.max ?? 4), `${ticks}`);
+      assert.deepEqual(
+        ticks,
+        [...ticks].sort((a, b) => b - a),
+      );
+      assert.ok(ticks.every((v) => v >= lo && v <= hi));
+    }
+  }
 });

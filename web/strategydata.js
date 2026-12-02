@@ -3,7 +3,7 @@
 // 계산 방법 세 칸, 평가금 추이 그래프 모델(#66), 며칠에 사면 좋았을까·언제 시작했어도 모델과 글(#67).
 // 글의 이평선 기간·금액·주기는 늘 그 응답의 params로 만든다 (계산 중 흐린 앞 응답 옆에 새 값이 붙지 않게).
 
-import { lastValue, sampledNote } from "./chartdata.js";
+import { lastValue, priceTicks, sampledNote } from "./chartdata.js";
 import { BUY_RULES, RULE_MA_DAYS, RULE_SWITCH_REF, backtestBody } from "./conditions.js";
 import { freqText, investLabel, money, pct, price, qty, rate, shownPrice } from "./format.js";
 import { josa } from "./insights.js";
@@ -294,27 +294,6 @@ function withRo(text) {
   const last = text.at(-1);
   const final = last === "원" || "036".includes(last);
   return `${text}${final ? "으로" : "로"}`;
-}
-
-/**
- * 가격 눈금: [lo, hi] 안의 step 배수를 위에서 아래로. step은 {1, 2, 5} × 10^k 가운데 배수가
- * 4개 이하가 되는 가장 작은 값이고 unit(가격 글의 최소 자리)보다 작지 않다.
- */
-function priceTicks(lo, hi, unit) {
-  const count = (step) => Math.floor(hi / step + 1e-9) - Math.ceil(lo / step - 1e-9) + 1;
-  let step = unit;
-  for (let k = Math.round(Math.log10(unit)); k < 20; k += 1) {
-    const found = [1, 2, 5].map((m) => m * 10 ** k).find((s) => s >= unit && count(s) <= 4);
-    if (found) {
-      step = found;
-      break;
-    }
-  }
-  const ticks = [];
-  for (let i = Math.floor(hi / step + 1e-9); i * step >= lo - 1e-9; i -= 1) {
-    ticks.push(Number((i * step).toFixed(10)));
-  }
-  return ticks;
 }
 
 /** "24일 $37.57", 같은 화면 값이 여럿이면 "5일·24일 $37.57". */

@@ -157,6 +157,14 @@ export function backtestBody(cond) {
 }
 
 /**
+ * CSV "날마다 평가금"(F-16)을 받을 때의 /api/backtest 요청 본문 (결정 d60): 보이는 결과를 계산한 조건
+ * 그대로에 결과가 나온 종목만 싣고 include_daily를 켠다.
+ */
+export function dailyBody(cond, symbols) {
+  return { ...backtestBody(cond), symbols, include_daily: true };
+}
+
+/**
  * 탭 목록에서 키를 눌렀을 때 옮겨 갈 탭 (WAI-ARIA 탭 패턴, F-11).
  * →는 다음, ←는 앞 탭이고 끝에서는 반대쪽 끝으로 넘어간다. Home은 처음, End는 마지막.
  * 다른 키이거나 모르는 탭이면 null (그 키는 브라우저 기본 동작에 맡긴다).

@@ -11,6 +11,7 @@ import {
   RESULT_TABS,
   SYMBOL_PATTERN,
   backtestBody,
+  dailyBody,
   nextTab,
   panelFold,
   readQuery,
@@ -24,7 +25,7 @@ import {
 } from "./conditions.js";
 import { analysisPanel } from "./analysis.js";
 import { buysSection, csvButton } from "./buys.js";
-import { cardBuysText, headerBuysText } from "./buysdata.js";
+import { cardBuysText, headLines } from "./buysdata.js";
 import { sparkline } from "./chartdata.js";
 import { chartSection, clearCharts } from "./charts.js";
 import { h, icon, keepFocus, svgEl, swatch } from "./dom.js";
@@ -33,8 +34,6 @@ import {
   amountPreview,
   condLine,
   fxIncluded,
-  headTitle,
-  headerFxText,
   investLabel,
   money,
   pct,
@@ -521,6 +520,21 @@ function setLoading(on) {
   }
 }
 
+/**
+ * CSV "날마다 평가금"(F-16)을 받는 함수를 만든다. cond는 그 결과를 계산한 조건이다 (폼에서 바꾸고 아직
+ * 계산하지 않은 값은 쓰지 않는다). 돌려주는 함수는 { status, json }을, 연결 실패면 null을 준다.
+ */
+function loadDailyFor(cond) {
+  return async (symbols) => {
+    try {
+      const { response, json } = await post(dailyBody(cond, symbols));
+      return { status: response.status, json };
+    } catch {
+      return null;
+    }
+  };
+}
+
 async function post(body) {
   const response = await fetch("/api/backtest", {
     method: "POST",
@@ -633,15 +647,8 @@ function renderFailure(message, retry = true) {
 function header(data) {
   const results = data.results;
   const params = data.params;
-  const buyText = headerBuysText(results); // 쉰 매수일이 있으면 "종목마다 매수일 60회 (…)" (#68)
-  const latest = results
-    .map((r) => r.data_through)
-    .sort()
-    .at(-1);
-  // 종목 통화가 다른 결과의 평가 환율, 환율 변동을 뺐으면 평균 매수 환율로 평가 (F-24)
-  const fxText = headerFxText(results, params);
-  const from = params.start <= ALL_START ? "상장일" : params.start;
-  const title = headTitle(params, results.length); // 기본이 아닌 매수 규칙은 끝에 이름 (F-17)
+  // 제목(매수 규칙·환율 제외는 끝에)과 둘째 줄(기간 · 매수 횟수 · 평가 기준일, 환율). CSV 조건 한 줄과 같은 글
+  const { title, sub } = headLines(results, params);
   const copy = h(
     "button",
     { type: "button", class: "ghost" },
@@ -667,9 +674,7 @@ function header(data) {
       "div",
       {},
       h("h2", { text: title }),
-      h("p", {
-        text: `${from} ~ ${params.end} · ${buyText} · 평가 ${latest} 종가${fxText}`,
-      }),
+      h("p", { text: sub }),
     ),
     h("div", { class: "actions" }, copy, csvButton(data)),
   );
@@ -1102,7 +1107,7 @@ function renderResult(data) {
     ),
     tabPanel("analysis", ...analysisPanel(data, slotOf)),
     tabPanel("strategy", ...strategyPanel(data, slotOf, resultView.shown)),
-    tabPanel("buys", buysSection(data, slotOf)),
+    tabPanel("buys", buysSection(data, slotOf, loadDailyFor(resultView.shown))),
     notice(data),
   );
   renderCondBar(data);

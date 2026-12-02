@@ -7,6 +7,7 @@ import {
   FX_OFF_TAG,
   MINUS,
   amountPreview,
+  advancedTags,
   advancedText,
   condLine,
   freqText,
@@ -643,3 +644,70 @@ for (const { id, iso, date, month } of SHORT_DATES) {
     assert.equal(shortMonth(iso), month);
   });
 }
+
+// ---------- 기본값이 아닌 고급 조건 글 (이슈 #69, 결정 보드 d82) ----------
+// advancedTags(params) → ["정수 주만", "수수료 0.25%", "양도세 반영"] 가운데 기본값이 아닌 것만, 이 순서로.
+// CSV 맨 위 조건 한 줄(buysdata.js csvCondition)이 결과 머리 글 뒤에 붙인다. 매수 규칙 이름과 "환율 제외"는
+// 결과 머리 제목에 이미 있어 넣지 않는다. 접힌 조건 줄(condLine)의 글은 그대로다 (위 condLine 테스트).
+
+const ADVANCED_TAG_CASES = [
+  { id: "모두 기본이면 빈 배열", params: PARAMS, want: [] },
+  {
+    id: "수수료 0, 양도세 끔, 소수점 매수를 적어 보내도 빈 배열",
+    params: { ...PARAMS, fractional: true, fee_pct: 0, tax: false },
+    want: [],
+  },
+  { id: "정수 주만", params: { ...PARAMS, fractional: false }, want: ["정수 주만"] },
+  { id: "수수료 0.25%", params: { ...PARAMS, fee_pct: 0.25 }, want: ["수수료 0.25%"] },
+  { id: "수수료 0.1%", params: { ...PARAMS, fee_pct: 0.1 }, want: ["수수료 0.1%"] },
+  { id: "양도세 반영", params: { ...PARAMS, tax: true }, want: ["양도세 반영"] },
+  {
+    id: "셋 다면 정수 주만 · 수수료 · 양도세 순서",
+    params: { ...PARAMS, fractional: false, fee_pct: 0.25, tax: true },
+    want: ["정수 주만", "수수료 0.25%", "양도세 반영"],
+  },
+  {
+    id: "정수 주만과 양도세만",
+    params: { ...PARAMS, fractional: false, tax: true },
+    want: ["정수 주만", "양도세 반영"],
+  },
+  {
+    id: "기본 규칙(rule none)을 적어 보낸 정수 주만",
+    params: { ...PARAMS, ...RULE, rule: "none", fractional: false },
+    want: ["정수 주만"],
+  },
+  {
+    id: "매수 규칙이면 정수 주만을 골라도 적지 않는다 (9-6)",
+    params: { ...PARAMS, ...RULE, rule: "ma_dip", fractional: false, fee_pct: 0.1 },
+    want: ["수수료 0.1%"],
+  },
+  {
+    id: "매수 규칙 이름은 넣지 않는다 (제목에 있다)",
+    params: { ...PARAMS, ...RULE, rule: "switch", tax: true },
+    want: ["양도세 반영"],
+  },
+  {
+    id: "환율 제외는 넣지 않는다 (제목에 있다)",
+    params: { ...PARAMS, include_fx: false },
+    want: [],
+  },
+];
+
+for (const { id, params, want } of ADVANCED_TAG_CASES) {
+  test(`advancedTags: ${id}`, () => {
+    assert.deepEqual(advancedTags(params), want);
+  });
+}
+
+test("advancedTags: 접힌 조건 줄(condLine)이 붙이는 고급 조건 글과 같다", () => {
+  const params = { ...PARAMS, fractional: false, fee_pct: 0.25, tax: true };
+  assert.equal(condLine(params), `${LINE} · ${advancedTags(params).join(" · ")}`);
+  assert.equal(condLine(params), `${LINE} · 정수 주만 · 수수료 0.25% · 양도세 반영`);
+  // 매수 규칙과 환율 제외가 같이 있으면 접힌 줄은 규칙 이름 · 고급 조건 · 환율 제외 순서다
+  const all = { ...params, ...RULE, rule: "switch", include_fx: false };
+  assert.deepEqual(advancedTags(all), ["수수료 0.25%", "양도세 반영"]);
+  assert.equal(
+    condLine(all),
+    `${LINE} · ${SWITCH_TAG} · 수수료 0.25% · 양도세 반영 · ${FX_OFF_TAG}`,
+  );
+});

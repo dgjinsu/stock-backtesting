@@ -30,6 +30,59 @@ export function svgEl(tag, attrs = {}) {
   return el;
 }
 
+/** 0~1 비율 → SVG·CSS 퍼센트. */
+export const ratioPct = (ratio) => `${(ratio * 100).toFixed(2)}%`;
+
+/** SVG 툴팁: title 속성으로는 뜨지 않아 <title> 자식 요소로 단다. */
+export function withTitle(el, text) {
+  const title = svgEl("title");
+  title.textContent = text;
+  el.append(title);
+  return el;
+}
+
+/**
+ * 작은 SVG 그래프의 틀 (전략 비교 며칠에·언제 시작, 매수 내역 평단가 변화. 낙폭 그래프와 같은 모양):
+ * 세로 눈금 글, 점 격자 판과 가로 눈금선(chart.zeroTop 자리는 진하게), viewBox 없는 SVG(퍼센트 좌표라
+ * 점이 원으로 남고 폭이 바뀌어도 다시 그리지 않는다), 가로 눈금 글. 눈금 글은 HTML이고 읽는 값은 SVG
+ * aria-label에 있다. marks(svg)가 점·막대를 그린다. under·over는 판 안에서 그 SVG 아래·위에 놓는
+ * 요소들이다 (계단선, 분할 글).
+ */
+export function plotFigure(chart, marks, { under = [], over = [] } = {}) {
+  const svg = svgEl("svg", { class: "st-sw-svg", role: "img", "aria-label": chart.aria });
+  marks(svg);
+  const zero = (t) => chart.zeroTop !== undefined && t.top === chart.zeroTop;
+  return [
+    h(
+      "div",
+      { class: "st-sw-chart" },
+      h(
+        "div",
+        { class: "st-sw-y", "aria-hidden": "true" },
+        ...chart.yTicks.map((t) => h("span", { style: `top: ${ratioPct(t.top)}`, text: t.label })),
+      ),
+      h(
+        "div",
+        { class: "st-sw-plot" },
+        ...chart.yTicks.map((t) =>
+          h("div", {
+            class: zero(t) ? "st-sw-grid zero" : "st-sw-grid",
+            style: `top: ${ratioPct(t.top)}`,
+          }),
+        ),
+        ...under,
+        svg,
+        ...over,
+      ),
+    ),
+    h(
+      "div",
+      { class: "st-sw-x", "aria-hidden": "true" },
+      ...chart.xTicks.map((t) => h("span", { style: `left: ${ratioPct(t.left)}`, text: t.label })),
+    ),
+  ];
+}
+
 /**
  * 다시 그려도 누르던 버튼에 포커스를 둔다. container 안에서 포커스가 있던 요소의
  * data-focus 이름으로 다시 찾는다 (그래프 도구, 범례, 매수 내역, 비교 표 정렬).

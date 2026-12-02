@@ -13,6 +13,7 @@ import {
   RULE_SWITCH_REF,
   anchorOf,
   backtestBody,
+  dailyBody,
   estimateBuys,
   isDate,
   nextTab,
@@ -664,4 +665,93 @@ test("staleSymbols → symbolStatus: 환율만 저장본인 종목 줄은 기본
   const stale = staleSymbols([staleResult("QQQ", ["fx"]), staleResult("QLD", ["price"])], LISTED);
   assert.equal(symbolStatus("QQQ", { ...IDLE, stale }), null);
   assert.equal(symbolStatus("QLD", { ...IDLE, stale }).text, "저장본 11-23");
+});
+
+// ---------- CSV 날마다 평가금 요청 본문 (F-16, 이슈 #69, 결정 d60) ----------
+// dailyBody(cond, symbols) = { ...backtestBody(cond), symbols, include_daily: true }
+// cond는 보이는 결과를 계산한 조건, symbols는 결과가 나온 종목이다 (실패한 종목은 다시 부르지 않는다).
+
+test("dailyBody: backtestBody에 결과가 나온 종목과 include_daily true를 얹는다", () => {
+  assert.deepEqual(dailyBody(BASE, ["QLD"]), {
+    symbols: ["QLD"],
+    start: "2021-11-25",
+    end: "2026-11-24",
+    freq: "monthly",
+    anchor: 1,
+    amount: 2_000_000,
+    currency: "KRW",
+    fractional: true,
+    fee_pct: 0,
+    tax: false,
+    rule: "none",
+    ma_days: 200,
+    switch_ref: "QQQ",
+    include_fx: true,
+    include_daily: true,
+  });
+});
+
+test("dailyBody: symbols와 include_daily 말고는 backtestBody 그대로 (규칙·환율 제외·양도세 등)", () => {
+  const cond = {
+    ...BASE,
+    rule: "switch",
+    fractional: false,
+    fee: 0.25,
+    tax: true,
+    includeFx: false,
+    tab: "buys",
+  };
+  const { symbols, include_daily: daily, ...rest } = dailyBody(cond, ["QQQ"]);
+  const { symbols: codes, ...same } = backtestBody(cond);
+  assert.deepEqual(symbols, ["QQQ"]);
+  assert.equal(daily, true);
+  assert.deepEqual(rest, same);
+  assert.deepEqual(codes, ["QQQ", "QLD"]); // backtestBody는 조건의 종목 그대로다
+  assert.equal(rest.rule, "switch");
+  assert.equal(rest.include_fx, false);
+  assert.equal(rest.tax, true);
+  assert.equal(rest.fee_pct, 0.25);
+  assert.equal(rest.fractional, false);
+  assert.equal("tab" in rest, false);
+});
+
+const DAILY_BODY_CASES = [
+  { id: "기본 조건", change: {} },
+  { id: "이평선 아래 2배·위 절반", change: { rule: "ma_dip" } },
+  { id: "모르는 규칙 값은 기본 규칙으로", change: { rule: "lump_sum" } },
+  { id: "환율 변동 제외", change: { includeFx: false } },
+  { id: "양도세 켬", change: { tax: true } },
+  { id: "매주 금요일 달러", change: { freq: "weekly", weekDay: 4, amount: 500, currency: "USD" } },
+  { id: "매일", change: { freq: "daily" } },
+];
+
+for (const { id, change } of DAILY_BODY_CASES) {
+  test(`dailyBody: backtestBody의 칸이 그대로 따라온다 - ${id}`, () => {
+    const cond = { ...BASE, ...change };
+    assert.deepEqual(dailyBody(cond, ["QLD"]), {
+      ...backtestBody(cond),
+      symbols: ["QLD"],
+      include_daily: true,
+    });
+  });
+}
+
+test("dailyBody: 종목은 조건의 codes가 아니라 준 symbols, 준 순서 그대로", () => {
+  const cond = { ...BASE, codes: ["QQQ", "XXXX", "QLD", "TQQQ"] };
+  assert.deepEqual(dailyBody(cond, ["TQQQ", "QQQ"]).symbols, ["TQQQ", "QQQ"]);
+  assert.deepEqual(dailyBody(cond, ["QLD"]).symbols, ["QLD"]);
+});
+
+test("dailyBody: 받은 조건과 종목 배열을 바꾸지 않는다", () => {
+  const cond = { ...BASE, codes: ["QQQ", "QLD"] };
+  const symbols = ["QLD"];
+  const body = dailyBody(cond, symbols);
+  assert.equal(body.include_daily, true);
+  assert.deepEqual(cond, { ...BASE, codes: ["QQQ", "QLD"] });
+  assert.deepEqual(symbols, ["QLD"]);
+});
+
+test("backtestBody: 평소 요청에는 include_daily를 싣지 않는다 (dailyBody만 켠다)", () => {
+  assert.equal("include_daily" in backtestBody(BASE), false);
+  assert.equal(dailyBody(BASE, ["QLD"]).include_daily, true);
 });
