@@ -4,6 +4,7 @@
 import { RULE_MA_DAYS, RULE_SWITCH_REF } from "./conditions.js";
 import {
   fx,
+  fxIncluded,
   investLabel,
   money,
   pct,
@@ -207,18 +208,21 @@ function toneOf(value) {
  * 카드의 세후 손익 칸 (F-20). 양도세 어림을 끄면(profit_after_tax가 null) null.
  * { label, text, tone, note }이고 note는 값 아래 작은 글이다. 한국 종목(종목 통화 원화)은
  * 양도세가 0이라 그렇다고 적고(계산 규칙 9-5), 해외 종목은 뺀 양도세를 적는다. 금액은 투자 통화.
+ * 환율 변동을 뺐고(includeFx false, F-24) 종목 통화가 투자 통화와 다르면 그 손익으로 어림했다고 적는다
+ * (결정 보드 d75). 달러로 산 QQQ처럼 통화가 같으면 끔이어도 손익이 같아 지금 글이다.
  */
-export function afterTax(result, invest) {
+export function afterTax(result, invest, { includeFx = true } = {}) {
   const s = result.summary;
   if (s.profit_after_tax === null || s.profit_after_tax === undefined) return null;
+  const tax = `양도세 ${money(s.tax, invest)}`;
+  let note = tax;
+  if (result.currency === "KRW") note = "한국 종목은 양도세 0으로 둡니다";
+  else if (!includeFx && result.currency !== invest) note = `${tax} · 환율 변동을 뺀 손익으로 어림`;
   return {
     label: "세후 손익 · 어림값",
     text: afterTaxText(s.profit_after_tax, invest),
     tone: toneOf(s.profit_after_tax),
-    note:
-      result.currency === "KRW"
-        ? "한국 종목은 양도세 0으로 둡니다"
-        : `양도세 ${money(s.tax, invest)}`,
+    note,
   };
 }
 
@@ -253,6 +257,7 @@ export const NO_WHOLE_SHARE_REASON =
  * 카드 투자 통화 평단가 ⓘ 글 (F-06, 결정 d39·d52 ⑥). params는 API 응답의 params, summary는 결과 summary.
  * - 값이 없고 매수 규칙 결과면 규칙 이유 (avgInvestNote와 같은 글)
  * - 값이 없고 기본 규칙에 정수 주만이면 한 주도 못 산 이유
+ * - 환율 변동을 뺀 결과(F-24)면 이 평단가는 그대로라는 설명 (결정 보드 d75)
  * - 그 밖에는 매수할 때마다 그날 환율로 계산했다는 설명과 지금 환율. 뒤 문장의 평단가는 종목 통화
  *   이름이다 (원화로 달러 종목이면 "달러 평단가", 달러로 한국 종목이면 "원화 평단가")
  * asset은 종목 통화 코드(결과의 currency)다.
@@ -262,10 +267,9 @@ export function avgInvestTip(params, summary, asset) {
   if (ruleNote !== null) return ruleNote;
   const missing = summary.avg_cost_invest === null || summary.avg_cost_invest === undefined;
   if (missing && params.fractional === false) return NO_WHOLE_SHARE_REASON;
-  return (
-    `매수할 때마다 그날 환율로 계산한 ${investLabel(params.currency)} 평단가입니다. ` +
-    `${investLabel(asset)} 평단가 × 지금 환율(${fx(summary.eval_fx)})과 다릅니다.`
-  );
+  const head = `매수할 때마다 그날 환율로 계산한 ${investLabel(params.currency)} 평단가입니다. `;
+  if (!fxIncluded(params)) return `${head}환율 변동을 빼고 평가해도 이 값은 그대로입니다.`;
+  return `${head}${investLabel(asset)} 평단가 × 지금 환율(${fx(summary.eval_fx)})과 다릅니다.`;
 }
 
 /**
@@ -285,6 +289,18 @@ export function refStaleAlert(results, params) {
 
 const NOT_FETCHED = "Yahoo Finance에서 새로 받지 못했습니다.";
 
+/** 결과 아래 고정 안내(F-10)의 환율 변동 제외 줄 (F-24, 결정 보드 d75). */
+export const FX_OFF_NOTICE =
+  "환율 변동은 뺐습니다. 통화가 다른 종목은 지금 환율 대신 그날까지의 평균 매수 환율로 평가했습니다.";
+
+/**
+ * 고정 안내의 환율 변동 제외 줄. 끈 결과에만 있고(통화가 모두 같아도 조건을 적는 글이라 붙인다, d75·d80),
+ * 켬이거나 include_fx가 없는 옛 응답은 null. params는 API 응답의 params다.
+ */
+export function fxOffNotice(params) {
+  return fxIncluded(params) ? null : FX_OFF_NOTICE;
+}
+
 /** 저장본 환율 알림의 앞말과 뒤 문장 (F-10). 양도세 환율은 손익을 원화로 바꿀 때만 쓴다 (9-5). */
 const FX_STALE_TEXT = {
   fx: { label: "환율", used: "평가 환율도" },
@@ -295,6 +311,8 @@ const FX_STALE_TEXT = {
  * 저장본으로 계산했다는 F-10 노랑 알림들 [{ title, detail }]. results[].stale_sources를 본다.
  * 순서: 종목 주가 알림(결과 순서) → 환율·양도세 환율 알림(처음 나온 순서, 같은 코드는 하나) →
  * 기준 종목 알림(refStaleAlert). 환율만 저장본이면 종목 알림은 없다. params는 API 응답의 params다.
+ * 환율 변동을 뺀 결과(F-24)는 평가 환율이 평균 매수 환율이라 환율 알림의 "평가 환율도 …" 문장을 뺀다
+ * (결정 보드 d80). 양도세 환율 문장은 그대로다.
  */
 export function staleAlerts(results, params) {
   const prices = [];
@@ -311,9 +329,11 @@ export function staleAlerts(results, params) {
       const key = `${s.kind} ${s.symbol}`;
       const text = FX_STALE_TEXT[s.kind];
       if (!text || fxs.has(key)) continue;
+      const evalOff = s.kind === "fx" && !fxIncluded(params);
+      const used = evalOff ? "" : ` ${text.used} ${s.data_through} 값입니다.`;
       fxs.set(key, {
         title: `${text.label} ${s.symbol}는 ${s.data_through}까지 저장된 데이터로 계산했습니다.`,
-        detail: `${NOT_FETCHED} ${text.used} ${s.data_through} 값입니다.`,
+        detail: `${NOT_FETCHED}${used}`,
       });
     }
   }

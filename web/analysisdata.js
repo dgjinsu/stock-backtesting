@@ -5,6 +5,7 @@ import { sparkline } from "./chartdata.js";
 import {
   MINUS,
   fx,
+  fxIncluded,
   investLabel,
   money,
   pct,
@@ -301,11 +302,17 @@ export const NO_MONTHS = "끝난 달이 없어 월별 수익률이 없습니다"
 
 /**
  * 히트맵 위 글. 괄호는 투자 통화다. 고른 종목 통화가 투자 통화와 같으면 환율을 곱하지 않으므로
- * "× 환율"을 뺀다 (공식은 9-3 그대로).
+ * "× 환율"을 뺀다 (공식은 9-3 그대로). 환율 변동을 뺀 결과(F-24)이고 통화가 다르면 월 수익률이 종목
+ * 통화 기준이라 괄호를 종목 통화로 쓰고 "환율 변동 제외"를 붙인다 (결정 보드 d75).
  */
 export function monthsIntro(result, params) {
-  const fx = result.currency === params.currency ? "" : " × 환율";
-  return `월말 종가${fx} 기준 월 수익률 (${investLabel(params.currency)})`;
+  if (result.currency === params.currency) {
+    return `월말 종가 기준 월 수익률 (${investLabel(params.currency)})`;
+  }
+  if (!fxIncluded(params)) {
+    return `월말 종가 기준 월 수익률 (${investLabel(result.currency)}) · 환율 변동 제외`;
+  }
+  return `월말 종가 × 환율 기준 월 수익률 (${investLabel(params.currency)})`;
 }
 
 /** 히트맵 칸: 글(1자리, 기호), 손익 색, 진하기(0~1, 25%에서 1). 화면에 0.0%면 색과 진하기가 없다. */
@@ -424,10 +431,8 @@ export function profitRows(results, currency) {
   });
 }
 
-/** 응답이 환율 변동을 넣어 계산했는지 (F-24). include_fx가 false일 때만 끔이고, 없으면(#74 전) 켬이다. */
-export function fxIncluded(params) {
-  return params?.include_fx !== false;
-}
+/** 응답이 환율 변동을 넣어 계산했는지 (F-24). 판정은 format.js 한 곳이고 analysis.js가 여기서 가져간다. */
+export { fxIncluded };
 
 /**
  * 평균 매수 환율 문장. 횟수는 매수일 수(summary.buys, 쉰 날도 그날 환전한다, 9-4)이고 가장 쌀 때·비쌀

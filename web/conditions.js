@@ -1,6 +1,7 @@
 // 조건(종목·기간·주기·금액)을 다루는 순수 함수. DOM을 쓰지 않아 node --test로 시험한다.
 // cond 모양: { codes, start, end, freq, monthDay, weekDay, amount, currency, fractional, fee, tax,
-// rule }. tax는 해외주식 양도세 어림(F-20) 스위치, rule은 매수 규칙(F-17)이다.
+// includeFx, rule }. tax는 해외주식 양도세 어림(F-20) 스위치, includeFx는 환율 변동 포함(F-24) 스위치
+// (없으면 켬), rule은 매수 규칙(F-17)이다.
 // 주소에는 보고 있는 결과 탭(tab)도 같이 담는다 (F-11). 조건이 아니라 계산에는 쓰지 않는다.
 
 export const MAX_SYMBOLS = 8;
@@ -79,7 +80,7 @@ export function anchorOf(cond) {
 }
 
 /** 조건을 주소 쿼리로 (F-09). 기본값인 항목(기본 규칙, 정수 주가 아님, 수수료 0, 양도세 꺼짐,
- * 요약 탭)은 뺀다. 순서는 조건 패널 순서(…통화, 매수 규칙, 고급 설정)이고 tab은 맨 뒤다 (F-11).
+ * 환율 변동 포함 켬, 요약 탭)은 뺀다. 순서는 조건 패널 순서(…통화, 매수 규칙, 고급 설정)이고 tab은 맨 뒤다 (F-11).
  * 모르는 규칙·탭 값은 넣지 않는다. 이평선 기간·기준 종목은 늘 같아 키가 없다 (결정 d43).
  * 종목 사이 쉼표는 읽기 쉽게 그대로 둔다 (s=QQQ,QLD). 쿼리 키는 상세 설계 5절 표. */
 export function toQuery(cond) {
@@ -95,6 +96,7 @@ export function toQuery(cond) {
   if (!cond.fractional) params.set("frac", "0");
   if (cond.fee) params.set("fee", String(cond.fee));
   if (cond.tax) params.set("tax", "1");
+  if (cond.includeFx === false) params.set("fx", "0"); // 켬(기본)이거나 없으면 키가 없다
   if (RESULT_TABS.includes(cond.tab) && cond.tab !== DEFAULT_TAB) params.set("tab", cond.tab);
   return params.toString().replaceAll("%2C", ",");
 }
@@ -126,6 +128,7 @@ export function readQuery(search) {
   const fee = Number(feeText);
   if (feeText !== null && feeText !== "" && fee >= 0 && fee <= 10) found.fee = fee;
   if (params.get("tax") === "1") found.tax = true; // 그 밖의 값은 버리고 꺼짐(기본)으로 둔다
+  if (params.get("fx") === "0") found.includeFx = false; // 그 밖의 값은 버리고 켬(기본)으로 둔다
   if (RESULT_TABS.includes(params.get("tab"))) found.tab = params.get("tab");
   return found;
 }
@@ -146,6 +149,7 @@ export function backtestBody(cond) {
     fractional: cond.fractional,
     fee_pct: cond.fee,
     tax: cond.tax === true,
+    include_fx: cond.includeFx !== false,
     rule: ruleKey(cond.rule),
     ma_days: RULE_MA_DAYS,
     switch_ref: RULE_SWITCH_REF,

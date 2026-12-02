@@ -3,7 +3,7 @@
 // (lot_return_pct가 null이면 쉼, 상세 설계 4절, 결정 d76).
 
 import { boughtFractional, isRest, restCount, splitsOf } from "./chartdata.js";
-import { fx, investLabel, money, pct, price, qty } from "./format.js";
+import { fx, fxIncluded, investLabel, money, pct, price, qty } from "./format.js";
 import { NO_WHOLE_SHARE_REASON, avgInvestNote } from "./results.js";
 
 /** 한 쪽에 보이는 회차 수 (F-16). */
@@ -214,7 +214,7 @@ export function returnCell(value) {
  * include_fx가 없는 응답은 켬으로 본다.
  */
 export function columnsNote(params, result) {
-  const fxOff = params.include_fx === false && result.currency !== params.currency;
+  const fxOff = !fxIncluded(params) && result.currency !== params.currency;
   const unit = fxOff
     ? `${investLabel(result.currency)}, 환율 변동 제외`
     : investLabel(params.currency);

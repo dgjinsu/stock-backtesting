@@ -1001,6 +1001,50 @@ for (const { id, row, params, want } of MONTHS_INTRO_CASES) {
   });
 }
 
+// 환율 변동 빼고 보기 (F-24, 이슈 #75): 끔이고 종목 통화가 투자 통화와 다르면 월 수익률은 월말 종가만으로
+// 잰 종목 통화 수익률이다 (결정 d73). 괄호는 종목 통화 이름이고 끝에 "· 환율 변동 제외". 같으면 지금 글.
+const FX_ON_PARAMS = { ...PARAMS, include_fx: true };
+const FX_OFF_PARAMS = { ...PARAMS, include_fx: false };
+const FX_OFF_USD_PARAMS = { ...USD_PARAMS, include_fx: false };
+const MONTHS_INTRO_FX_CASES = [
+  {
+    id: "환율 켬, 달러 종목을 원화로 사면 지금 글 (원화)",
+    row: EX_QLD,
+    params: FX_ON_PARAMS,
+    want: "월말 종가 × 환율 기준 월 수익률 (원화)",
+  },
+  {
+    id: "환율 끔, 달러 종목을 원화로 사면 환율 없이 (달러) · 환율 변동 제외",
+    row: EX_QLD,
+    params: FX_OFF_PARAMS,
+    want: "월말 종가 기준 월 수익률 (달러) · 환율 변동 제외",
+  },
+  {
+    id: "환율 끔, 원화 종목을 달러로 사면 환율 없이 (원화) · 환율 변동 제외",
+    row: KS,
+    params: FX_OFF_USD_PARAMS,
+    want: "월말 종가 기준 월 수익률 (원화) · 환율 변동 제외",
+  },
+  {
+    id: "환율 끔, 달러 종목을 달러로 사면(같은 통화) 지금 글 (달러)",
+    row: EX_QQQ,
+    params: FX_OFF_USD_PARAMS,
+    want: "월말 종가 기준 월 수익률 (달러)",
+  },
+  {
+    id: "환율 끔, 원화 종목을 원화로 사면(같은 통화) 지금 글 (원화)",
+    row: KS,
+    params: FX_OFF_PARAMS,
+    want: "월말 종가 기준 월 수익률 (원화)",
+  },
+];
+
+for (const { id, row, params, want } of MONTHS_INTRO_FX_CASES) {
+  test(`monthsIntro: ${id}`, () => {
+    assert.equal(monthsIntro(row, params), want);
+  });
+}
+
 test("monthsGrid: QLD 59달은 2021~2026 여섯 줄, 줄마다 1~12월 열두 칸", () => {
   const grid = monthsGrid(QLD_MONTHS);
   assert.deepEqual(

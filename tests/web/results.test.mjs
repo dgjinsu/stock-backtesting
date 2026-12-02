@@ -1,8 +1,10 @@
 // web/results.js 카드·비교 표·안내의 DOM 없는 부분 (F-12, F-20, F-10). node --test로 돈다.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
+  FX_OFF_NOTICE,
   SORT_HINT,
   afterTax,
   avgInvestNote,
@@ -14,6 +16,7 @@ import {
   compareColumns,
   costNotice,
   fxNote,
+  fxOffNotice,
   nextSort,
   refStaleAlert,
   sortRows,
@@ -21,6 +24,12 @@ import {
   underwaterText,
 } from "../../web/results.js";
 const MINUS = "−"; // U+2212
+
+const EXPECTED = JSON.parse(
+  readFileSync(new URL("../fixtures/expected.json", import.meta.url), "utf8"),
+);
+/** 9-8 조건(QLD, 매월 1일 200만원, 원화)을 include_fx false로 계산한 값 (계산 규칙 9-9). */
+const FX_OFF = EXPECTED.v2.fx_off;
 
 /**
  * /api/backtest 응답의 results 한 줄. 표와 카드가 읽는 summary 필드만 채운다.
@@ -482,6 +491,95 @@ test("afterTax: 손실이면 빼기와 손실 색", () => {
   assert.equal(cell.tone, "neg");
 });
 
+// ---------- 세후 손익 칸: 환율 변동 빼고 보기 (F-24, 이슈 #75) ----------
+// 셋째 인자 { includeFx }. 끔이고 종목 통화가 투자 통화와 다르면 아래 글 끝에 "환율 변동을 뺀 손익으로 어림".
+
+/** 9-8 조건 QLD를 환율 끔으로 계산한 결과 (손익·양도세·세후 손익은 expected.json v2.fx_off.metrics). */
+const QLD_FX_OFF = {
+  ...QLD,
+  summary: {
+    ...QLD.summary,
+    value: FX_OFF.strategies.none.value,
+    profit: FX_OFF.metrics.profit,
+    return_pct: FX_OFF.strategies.none.return_pct,
+    xirr_pct: FX_OFF.strategies.none.xirr_pct,
+    tax: FX_OFF.metrics.tax,
+    profit_after_tax: FX_OFF.metrics.profit_after_tax,
+  },
+};
+/** 원화로 산 삼성전자 (양도세 0, 위 "한국 종목" 시험과 같은 값). */
+const SAMSUNG_TAX = result("005930.KS", {
+  ret: 30,
+  xirr: 10,
+  worst: -10,
+  peak: -5,
+  under: [100, 8],
+  profit: 36_000_000,
+  tax: [0, 36_000_000],
+  currency: "KRW",
+});
+/** 달러로 산 QQQ (같은 통화, 위 "달러 투자" 시험과 같은 값, 계산 규칙 9-5). */
+const QQQ_USD_TAX = result("QQQ", {
+  ret: 53.52,
+  xirr: 17.3,
+  worst: -19,
+  peak: -18,
+  under: [285, 22.8],
+  profit: 48_171,
+  tax: [10_188, 37_982],
+});
+
+test("afterTax: 환율 끔, 해외 종목은 양도세 뒤에 환율 변동을 뺀 손익으로 어림 (이슈 #75 완료 기준)", () => {
+  assert.deepEqual(afterTax(QLD_FX_OFF, "KRW", { includeFx: false }), {
+    label: "세후 손익 · 어림값",
+    text: "+8,420만원",
+    tone: "pos",
+    note: "양도세 2,304만원 · 환율 변동을 뺀 손익으로 어림",
+  });
+});
+
+test("afterTax: 환율 끔이어도 칸 이름·값·색은 켬과 같고 아래 글만 다르다", () => {
+  const { note: off, ...offRest } = afterTax(QLD_FX_OFF, "KRW", { includeFx: false });
+  const { note: on, ...onRest } = afterTax(QLD_FX_OFF, "KRW");
+  assert.deepEqual(offRest, onRest);
+  assert.equal(on, "양도세 2,304만원");
+  assert.notEqual(off, on);
+});
+
+test("afterTax: 셋째 인자가 없거나 includeFx true면 지금 글", () => {
+  assert.equal(afterTax(QLD_FX_OFF, "KRW").note, "양도세 2,304만원");
+  assert.equal(afterTax(QLD_FX_OFF, "KRW", { includeFx: true }).note, "양도세 2,304만원");
+  assert.deepEqual(afterTax(QLD, "KRW", { includeFx: true }), afterTax(QLD, "KRW"));
+});
+
+const AFTER_TAX_SAME_CASES = [
+  {
+    id: "원화로 산 한국 종목",
+    row: SAMSUNG_TAX,
+    invest: "KRW",
+    note: "한국 종목은 양도세 0으로 둡니다",
+  },
+  {
+    id: "달러로 산 한국 종목 (통화는 달라도 양도세 0)",
+    row: SAMSUNG_TAX,
+    invest: "USD",
+    note: "한국 종목은 양도세 0으로 둡니다",
+  },
+  { id: "달러로 산 QQQ (같은 통화)", row: QQQ_USD_TAX, invest: "USD", note: "양도세 $10,188" },
+];
+
+for (const { id, row, invest, note } of AFTER_TAX_SAME_CASES) {
+  test(`afterTax: 환율 끔이어도 지금 글 그대로, ${id}`, () => {
+    const off = afterTax(row, invest, { includeFx: false });
+    assert.equal(off.note, note);
+    assert.deepEqual(off, afterTax(row, invest));
+  });
+}
+
+test("afterTax: 환율 끔이어도 양도세를 끄면(null) 칸이 없다", () => {
+  assert.equal(afterTax(QQQ, "KRW", { includeFx: false }), null);
+});
+
 // ---------- 매수 규칙 결과 (F-17) ----------
 
 test("compareColumns: 원화 평단가가 없으면(매수 규칙, 결정 d39) 칸은 —", () => {
@@ -728,6 +826,61 @@ test("staleAlerts: 기준 종목만 저장본이면 기준 종목 알림 하나"
   assert.deepEqual(staleAlerts(results, RULE_PARAMS), [REF_ALERT]);
 });
 
+// 환율 변동 빼고 보기(F-24)면 평가 환율이 평균 매수 환율이라 "평가 환율도 {날짜} 값입니다."가 틀린 말이다.
+// 끔이면 환율(fx) 알림은 그 문장을 빼고, 양도세 환율(tax_fx) 문장은 그대로 둔다 (결정 보드 d80, 이슈 #75).
+
+const FX_OFF_KRW_PARAMS = { ...KRW_PARAMS, include_fx: false };
+const FX_OFF_USD_TAX_PARAMS = { ...USD_TAX_PARAMS, include_fx: false };
+const FX_ALERT_OFF = { title: FX_ALERT.title, detail: "Yahoo Finance에서 새로 받지 못했습니다." };
+const KRWUSD_FX_ALERT_OFF = {
+  title: KRWUSD_FX_ALERT.title,
+  detail: "Yahoo Finance에서 새로 받지 못했습니다.",
+};
+
+test("staleAlerts: 환율 끔이면 환율(fx) 알림은 새로 받지 못했다는 말뿐 (결정 d80)", () => {
+  const results = [
+    withSources(QQQ, [source("USDKRW=X", "fx")]),
+    withSources(QLD, [source("USDKRW=X", "fx")]),
+  ];
+  assert.deepEqual(staleAlerts(results, FX_OFF_KRW_PARAMS), [FX_ALERT_OFF]);
+});
+
+test("staleAlerts: 환율 끔이면 평가 환율 문장이 없다", () => {
+  const results = [withSources(QLD, [source("USDKRW=X", "fx")])];
+  for (const alert of staleAlerts(results, FX_OFF_KRW_PARAMS)) {
+    assert.ok(!alert.detail.includes("평가 환율도"), alert.detail);
+  }
+});
+
+test("staleAlerts: include_fx true면 환율 알림은 지금 글", () => {
+  const results = [withSources(QLD, [source("USDKRW=X", "fx")])];
+  assert.deepEqual(staleAlerts(results, { ...KRW_PARAMS, include_fx: true }), [FX_ALERT]);
+});
+
+test("staleAlerts: 환율 끔이어도 양도세 환율(tax_fx) 알림은 지금 글 (결정 d80)", () => {
+  const results = [withSources(QQQ, [source("USDKRW=X", "tax_fx")])];
+  assert.deepEqual(staleAlerts(results, FX_OFF_USD_TAX_PARAMS), [TAX_FX_ALERT]);
+});
+
+test("staleAlerts: 환율 끔, 달러로 산 한국 종목의 KRWUSD=X는 짧게, 양도세 환율은 그대로", () => {
+  const results = [
+    withSources(SAMSUNG, [source("KRWUSD=X", "fx")]),
+    withSources(QQQ, [source("USDKRW=X", "tax_fx")]),
+  ];
+  assert.deepEqual(staleAlerts(results, FX_OFF_USD_TAX_PARAMS), [
+    KRWUSD_FX_ALERT_OFF,
+    TAX_FX_ALERT,
+  ]);
+});
+
+test("staleAlerts: 환율 끔이어도 종목 주가 알림은 지금 글이고 순서도 같다", () => {
+  const results = [
+    withSources(QQQ, [source("USDKRW=X", "fx")]),
+    withSources(QLD, [source("QLD", "price"), source("USDKRW=X", "fx")]),
+  ];
+  assert.deepEqual(staleAlerts(results, FX_OFF_KRW_PARAMS), [QLD_PRICE_ALERT, FX_ALERT_OFF]);
+});
+
 // ---------- 결과 아래 안내 (F-10) ----------
 
 const PARAMS = { currency: "KRW", tax: false };
@@ -768,6 +921,33 @@ test("costNotice: 양도세를 켜면 어림값이라고 적고 환전 비용 �
   assert.ok(text.endsWith("환전 비용은 고급 설정의 수수료에 합쳐 넣으세요."), text);
   assert.ok(!text.includes("세금과"), text);
 });
+
+// 결과 아래 고정 안내의 환율 끔 줄 (F-24, 이슈 #75). 조건을 적는 줄이라 통화가 모두 같아도 붙인다 (d75·d80).
+
+const FX_OFF_LINE =
+  "환율 변동은 뺐습니다. " +
+  "통화가 다른 종목은 지금 환율 대신 그날까지의 평균 매수 환율로 평가했습니다.";
+
+test("FX_OFF_NOTICE: 고정 안내 끔 줄 (이슈 #75)", () => {
+  assert.equal(FX_OFF_NOTICE, FX_OFF_LINE);
+});
+
+const FX_OFF_NOTICE_CASES = [
+  { id: "원화 투자 끔이면 그 줄", params: { ...PARAMS, include_fx: false }, want: FX_OFF_LINE },
+  {
+    id: "달러 투자 끔도 그 줄 (종목 통화가 모두 같아도)",
+    params: { currency: "USD", tax: false, include_fx: false },
+    want: FX_OFF_LINE,
+  },
+  { id: "켬이면 null", params: { ...PARAMS, include_fx: true }, want: null },
+  { id: "include_fx가 없는 옛 응답은 켬이라 null", params: PARAMS, want: null },
+];
+
+for (const { id, params, want } of FX_OFF_NOTICE_CASES) {
+  test(`fxOffNotice: ${id}`, () => {
+    assert.equal(fxOffNotice(params), want);
+  });
+}
 
 test("avgInvestNote: 매수 규칙 결과에서 값이 없을 때만 이유를 단다 (결정 d39)", () => {
   const ruled = { currency: "KRW", rule: "ma_dip" };
@@ -876,3 +1056,57 @@ for (const { label, invest, asset, evalFx, want } of TIP_PAIRS) {
     assert.equal(avgInvestTip(params, { ...BOUGHT, eval_fx: evalFx }, asset), want);
   });
 }
+
+// ---------- 카드 투자 통화 평단가 ⓘ: 환율 변동 빼고 보기 (F-24, 이슈 #75) ----------
+// 끔(params.include_fx false)이면 지금 환율과 견주는 둘째 문장 대신 이 값은 그대로라는 문장이다.
+// 값이 없을 때의 매수 규칙 이유와 한 주도 못 산 이유는 끔이어도 그대로다.
+
+const FX_OFF_TIP_PARAMS = { ...TIP_PARAMS, include_fx: false };
+/** 환율 끔이면 평가 환율이 평균 매수 환율이다 (expected.json v2.fx_off). 원화 평단가는 켬과 같다. */
+const BOUGHT_FX_OFF = { ...BOUGHT, eval_fx: FX_OFF.metrics.avg_buy_fx };
+const FX_OFF_TIP =
+  "매수할 때마다 그날 환율로 계산한 원화 평단가입니다. " +
+  "환율 변동을 빼고 평가해도 이 값은 그대로입니다.";
+
+test("avgInvestTip: 환율 끔, 원화로 QLD면 그날 환율 평단가이고 환율 변동을 빼도 그대로 (이슈 #75)", () => {
+  assert.equal(avgInvestTip(FX_OFF_TIP_PARAMS, BOUGHT_FX_OFF, "USD"), FX_OFF_TIP);
+});
+
+test("avgInvestTip: 환율 끔이면 지금 환율 문장이 없다", () => {
+  const tip = avgInvestTip(FX_OFF_TIP_PARAMS, BOUGHT_FX_OFF, "USD");
+  assert.ok(!tip.includes("지금 환율"), tip);
+});
+
+test("avgInvestTip: 환율 끔, 달러로 005930.KS면 앞 문장은 달러 평단가", () => {
+  const params = { ...FX_OFF_TIP_PARAMS, currency: "USD" };
+  assert.equal(
+    avgInvestTip(params, { ...BOUGHT, eval_fx: 0.000743959 }, "KRW"),
+    "매수할 때마다 그날 환율로 계산한 달러 평단가입니다. " +
+      "환율 변동을 빼고 평가해도 이 값은 그대로입니다.",
+  );
+});
+
+test("avgInvestTip: include_fx true면 지금 글 그대로 (…달러 평단가 × 지금 환율(1,344.16)과 다릅니다.)", () => {
+  assert.equal(avgInvestTip({ ...TIP_PARAMS, include_fx: true }, BOUGHT, "USD"), FX_TIP);
+});
+
+test("avgInvestTip: include_fx가 없는 옛 응답은 켬이라 지금 글 그대로", () => {
+  assert.equal(avgInvestTip(TIP_PARAMS, BOUGHT, "USD"), FX_TIP);
+});
+
+test("avgInvestTip: 환율 끔이어도 매수 규칙 결과라 값이 없으면 규칙 이유 (결정 d39)", () => {
+  for (const rule of ["ma_dip", "ma_hot", "switch"]) {
+    const tip = avgInvestTip({ ...FX_OFF_TIP_PARAMS, rule }, NOT_BOUGHT, "USD");
+    assert.equal(tip, avgInvestReason("KRW"), rule);
+  }
+});
+
+test("avgInvestTip: 환율 끔이어도 정수 주로 한 주도 못 산 이유는 그대로 (결정 d52 ⑥)", () => {
+  const whole = { ...FX_OFF_TIP_PARAMS, fractional: false };
+  assert.equal(avgInvestTip(whole, NOT_BOUGHT, "USD"), WHOLE_SHARE_TIP);
+});
+
+test("avgInvestTip: 환율 끔, 매수 규칙 결과라도 값이 있으면 끔 설명", () => {
+  const ruled = { ...FX_OFF_TIP_PARAMS, rule: "ma_dip" };
+  assert.equal(avgInvestTip(ruled, BOUGHT_FX_OFF, "USD"), FX_OFF_TIP);
+});

@@ -321,6 +321,7 @@ test("backtestBody: 요청에 rule·ma_days·switch_ref를 싣는다 (기본 200
     rule: "none",
     ma_days: 200,
     switch_ref: "QQQ",
+    include_fx: true,
   });
 });
 
@@ -340,6 +341,99 @@ test("backtestBody: 매주는 요일, 매일은 anchor null", () => {
 
 test("backtestBody: 모르는 규칙 값이면 기본으로 보낸다", () => {
   assert.equal(backtestBody({ ...BASE, rule: "lump_sum" }).rule, "none");
+});
+
+// ---------- 환율 변동 포함 (F-24, 이슈 #75) ----------
+// cond.includeFx는 없으면 켬이다. 끔(false)일 때만 주소에 fx=0을 넣고, 순서는 …tax·fx·tab이다.
+
+/** 이슈 #75 완료 기준의 주소: QLD, 9-8 조건, 양도세 켬, 환율 끔, 분석 탭. */
+const FX_OFF_QUERY =
+  "s=QLD&from=2021-11-25&to=2026-11-24&freq=monthly&day=1&amt=2000000&cur=KRW" +
+  "&tax=1&fx=0&tab=analysis";
+const FX_OFF_COND = { ...BASE, codes: ["QLD"], tax: true, includeFx: false, tab: "analysis" };
+
+test("toQuery: 환율 끔이면 fx=0을 tax 뒤·tab 앞에 둔다 (이슈 #75 완료 기준 주소)", () => {
+  assert.equal(toQuery(FX_OFF_COND), FX_OFF_QUERY);
+});
+
+test("toQuery: 환율 끔만 바꾸면 v1 주소 끝에 fx=0", () => {
+  assert.equal(toQuery({ ...BASE, includeFx: false }), `${V1_QUERY}&fx=0`);
+});
+
+test("toQuery: fx는 규칙·정수 주·수수료·양도세 뒤, 탭 앞 (조건 패널 순서)", () => {
+  const cond = {
+    ...BASE,
+    rule: "switch",
+    fractional: false,
+    fee: 0.1,
+    tax: true,
+    includeFx: false,
+    tab: "buys",
+  };
+  assert.equal(toQuery(cond), `${V1_QUERY}&rule=switch&frac=0&fee=0.1&tax=1&fx=0&tab=buys`);
+});
+
+test("toQuery: 환율 켬이거나 includeFx가 없으면 fx 키가 없고 지금 주소와 같다", () => {
+  assert.equal(toQuery({ ...BASE, includeFx: true }), V1_QUERY);
+  assert.equal(toQuery(BASE), V1_QUERY);
+  const on = { ...FX_OFF_COND, includeFx: true };
+  assert.equal(toQuery(on), FX_OFF_QUERY.replace("&fx=0", ""));
+  assert.equal(new URLSearchParams(toQuery(on)).get("fx"), null);
+});
+
+test("readQuery: fx=0이면 includeFx false", () => {
+  assert.equal(readQuery(`?${V1_QUERY}&fx=0`).includeFx, false);
+});
+
+test("readQuery: fx가 0이 아니면(1, abc, 빈 값 등) 버리고 includeFx를 두지 않는다 (켬이 기본)", () => {
+  for (const bad of ["1", "abc", "", "false", "00", " 0"]) {
+    const found = readQuery(`?s=QLD&fx=${encodeURIComponent(bad)}`);
+    assert.equal("includeFx" in found, false, JSON.stringify(bad));
+  }
+});
+
+test("readQuery: fx 키가 없는 주소에는 includeFx가 없다", () => {
+  assert.equal("includeFx" in readQuery(`?${V1_QUERY}`), false);
+  assert.equal("includeFx" in readQuery(`?${STEP12_QUERY}`), false);
+});
+
+test("readQuery: 이슈 #75 주소의 조건과 tab이 그대로 돌아온다", () => {
+  assert.deepEqual(readQuery(`?${FX_OFF_QUERY}`), {
+    codes: ["QLD"],
+    start: "2021-11-25",
+    end: "2026-11-24",
+    freq: "monthly",
+    monthDay: 1,
+    amount: 2_000_000,
+    currency: "KRW",
+    tax: true,
+    includeFx: false,
+    tab: "analysis",
+  });
+});
+
+test("toQuery·readQuery: fx=0 주소를 읽어 기본 조건에 얹고 다시 만들면 같은 주소", () => {
+  const { tab, ...rest } = readQuery(`?${FX_OFF_QUERY}`);
+  assert.equal(toQuery({ ...BASE, ...rest, tab }), FX_OFF_QUERY);
+});
+
+test("backtestBody: 환율 끔이면 include_fx false", () => {
+  assert.equal(backtestBody({ ...BASE, includeFx: false }).include_fx, false);
+  assert.equal(backtestBody(FX_OFF_COND).include_fx, false);
+});
+
+test("backtestBody: 환율 켬이거나 includeFx가 없으면 include_fx true", () => {
+  assert.equal(backtestBody({ ...BASE, includeFx: true }).include_fx, true);
+  assert.equal(backtestBody(BASE).include_fx, true);
+});
+
+test("backtestBody: 환율 끔이어도 다른 칸은 그대로이고 탭은 싣지 않는다", () => {
+  const { include_fx: off, ...rest } = backtestBody(FX_OFF_COND);
+  const { include_fx: on, ...same } = backtestBody({ ...FX_OFF_COND, includeFx: true });
+  assert.equal(off, false);
+  assert.equal(on, true);
+  assert.deepEqual(rest, same);
+  assert.equal("tab" in rest, false);
 });
 
 test("ruleFractionalNote: 기본이 아닌 규칙에서 정수 주만을 골랐을 때만 안내 (계산 규칙 9-6)", () => {
