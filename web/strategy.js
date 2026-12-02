@@ -1,14 +1,27 @@
-// 전략 비교 탭(F-15)을 그린다: 탭 맨 위 → 고르기 줄 → 상태 줄 → 본문(알림·카드·계산 방법) → 탭 끝 안내.
+// 전략 비교 탭(F-15)을 그린다: 탭 맨 위 → 고르기 줄 → 상태 줄 → 본문(알림·카드·평가금 추이·계산 방법)
+// → 탭 끝 안내.
 // 글·카드 모델·요청 묶음은 strategydata.js(DOM 없음)가 만들고, 여기서는 요소를 만들고 /api/strategy를
-// 부른다. app.js는 import하지 않는다 (색 자리는 slotOf로 받는다).
+// 부른다. app.js는 import하지 않는다 (색 자리는 slotOf로 받는다). 그래프는 linechart.js의 그래프 자리다.
 // 새 결과마다 strategyPanel이 저장이 빈 view를 만들고, 탭이 보일 때 showStrategy가 부른다 (결정 보드 d63).
 
 import { RULE_MA_DAYS } from "./conditions.js";
 import { alertBox, h, keepFocus, segButtons } from "./dom.js";
+import { money } from "./format.js";
+import {
+  INVEST_LOOK,
+  MISSING_LEAD,
+  chartSlot,
+  cssVar,
+  investLine,
+  legendItems,
+  lineChart,
+  seriesLine,
+} from "./linechart.js";
 import { basisText } from "./results.js";
 import {
   MA_CHOICES,
   REF_LINE,
+  STRATEGY_CHART_TITLE,
   STRATEGY_LOADING,
   STRATEGY_NOTES,
   STRATEGY_TITLE,
@@ -19,6 +32,8 @@ import {
   refFetchedNote,
   strategyBody,
   strategyCards,
+  strategyChart,
+  strategyChartSubtitle,
   strategyIntro,
   strategyKey,
   strategyRequests,
@@ -29,6 +44,8 @@ import {
 const picks = { symbol: null, maDays: RULE_MA_DAYS };
 /** 지금 결과의 view. 새 결과(strategyPanel)나 실패 상자(clearStrategy)면 버린다. */
 let active = null;
+
+const MISSING = `${MISSING_LEAD} 전략 카드와 계산 방법은 그대로 볼 수 있습니다.`;
 
 /** null·false를 빼고 자식을 바꾼다 (replaceChildren은 null을 글자 "null"로 넣는다). */
 function fill(parent, ...children) {
@@ -56,9 +73,19 @@ async function send(body) {
   return { status: response.status, json };
 }
 
-/** 전략 비교 탭 패널의 자식들. 새 결과마다 부른다. 앞 view를 버리고 저장이 빈 view를 만든다. */
+/** 앞 view를 버린다: 늦게 온 응답을 그리지 않고, 평가금 추이 그래프를 치운다. */
+function dispose(view) {
+  if (!view) return;
+  view.disposed = true;
+  dropGraph(view);
+}
+
+/**
+ * 전략 비교 탭 패널의 자식들. 새 결과마다 부른다. 앞 view를 버리고 저장이 빈 view를 만든다.
+ * 범례로 숨긴 전략(hidden)은 view에 두어 새 결과에서는 모두 보이고, 종목·이평선을 바꾸면 남는다.
+ */
 export function strategyPanel(data, slotOf, shown) {
-  if (active) active.disposed = true;
+  dispose(active);
   const symbols = data.results.map((r) => r.symbol);
   picks.symbol = pickSymbol(symbols, picks.symbol);
   const view = {
@@ -69,6 +96,8 @@ export function strategyPanel(data, slotOf, shown) {
     requests: strategyRequests(send),
     drawnKey: null,
     disposed: false,
+    hidden: new Set(),
+    graph: null, // { slot, legend }: 그린 평가금 추이
     picksRow: h("div", { class: "st-picks" }),
     refLine: h("p", { class: "st-ref", text: REF_LINE }),
     refNote: h("p", { class: "hint st-ref-note", hidden: true }),
@@ -128,7 +157,7 @@ export function showStrategy() {
 
 /** 결과 자리가 실패 상자로 바뀔 때. 지금 view를 버린다. */
 export function clearStrategy() {
-  if (active) active.disposed = true;
+  dispose(active);
   active = null;
 }
 
@@ -194,6 +223,7 @@ function draw(view, reply, symbol = picks.symbol) {
 }
 
 function drawBody(view, reply, symbol) {
+  dropGraph(view);
   const failure = failureOf(reply, symbol);
   if (failure) {
     view.refLine.textContent = REF_LINE;
@@ -233,8 +263,10 @@ function drawBody(view, reply, symbol) {
       { class: "st-cards", "aria-label": `${result.symbol} 전략 5개` },
       ...strategyCards(response, buys).map(cardItem),
     ),
+    graphBox(view, response, buys),
     methodsBox(response),
   );
+  view.graph.slot.draw(); // 본문은 이미 문서에 있다
   return true;
 }
 
@@ -278,6 +310,92 @@ function cardItem(card) {
       ),
     ),
     card.foot ? h("p", { class: "st-fact", text: card.foot }) : null,
+  );
+}
+
+// ---------- 평가금 추이 (#66) ----------
+
+function dropGraph(view) {
+  view.graph?.slot.destroy();
+  view.graph = null;
+}
+
+/** 범례로 전략 선을 숨기거나 다시 보인다. 카드는 다시 그리지 않는다. */
+function toggleLine(view, key) {
+  if (view.hidden.has(key)) view.hidden.delete(key);
+  else view.hidden.add(key);
+  const graph = view.graph;
+  if (graph) keepFocus(graph.legend, graph.slot.draw);
+}
+
+/**
+ * 전략별 평가금 추이 상자 (F-15, 시안 v2 전략 비교, 겉모습은 요약 탭 그래프와 같은 B 판·눈금·툴팁).
+ * 범례 전략 항목은 숨기는 버튼, 누적 투자금은 늘 보이는 항목이다. 점을 줄였으면 그래프 아래 F-07 안내.
+ */
+function graphBox(view, response, buys) {
+  const wrap = h("div", { class: "chart-wrap" });
+  const legend = h("ul", { class: "legend", "aria-label": "범례와 마지막 값" });
+  const paint = (ChartJs) => {
+    const model = strategyChart(response, view.hidden);
+    legend.replaceChildren(
+      ...legendItems(
+        [
+          ...model.legend.map((item) => ({
+            label: item.label,
+            value: item.value,
+            hidden: item.hidden,
+            toggle: item.key,
+            look: { color: `var(${item.color})`, dash: item.dash.join(" ") },
+          })),
+          ...(model.invested
+            ? [{ label: model.invested.label, value: model.invested.value, look: INVEST_LOOK }]
+            : []),
+        ],
+        (key) => toggleLine(view, key),
+      ),
+    );
+    if (!ChartJs) return null;
+    const format = (v) => money(v, model.currency);
+    return lineChart(ChartJs, wrap, {
+      aria: model.aria,
+      labels: model.labels,
+      // 앞 데이터셋이 위에 그려진다: 기본 적립이 맨 위, 투자금이 맨 아래. 툴팁도 이 순서다
+      datasets: [
+        ...model.lines.map((line) =>
+          seriesLine(line.label, line.values, {
+            color: cssVar(line.color),
+            dash: line.dash,
+            width: line.width,
+          }),
+        ),
+        ...(model.invested ? [investLine(model.invested.label, model.invested.values)] : []),
+      ],
+      format,
+      tick: format,
+    });
+  };
+  view.graph = { slot: chartSlot(wrap, paint, { missing: MISSING }), legend };
+  const { note } = strategyChart(response);
+  return h(
+    "section",
+    { class: "box", "aria-labelledby": "st-chart-h" },
+    h(
+      "div",
+      { class: "box-head" },
+      h(
+        "div",
+        { class: "st-chart-title" },
+        h("h3", { id: "st-chart-h", text: STRATEGY_CHART_TITLE }),
+        h("p", { class: "sub", text: strategyChartSubtitle(response, buys) }),
+      ),
+    ),
+    h(
+      "div",
+      { class: "box-body" },
+      legend,
+      wrap,
+      note ? h("p", { class: "hint", text: note }) : null,
+    ),
   );
 }
 

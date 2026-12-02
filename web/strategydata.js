@@ -1,8 +1,9 @@
 // 전략 비교 탭(F-15)의 DOM 없는 부분. node --test로 시험한다. 그리는 쪽은 strategy.js다.
 // 요청 본문·저장 키·요청 묶음(결정 보드 d63), 탭 글, 카드 모델과 가장 좋은 값, 기준 종목·오류·저장본 글,
-// 계산 방법 세 칸. #66(평가금 추이)·#67(며칠에·언제 시작)의 모델도 이 파일에 더한다.
+// 계산 방법 세 칸, 평가금 추이 그래프 모델(#66). #67(며칠에·언제 시작)의 모델도 이 파일에 더한다.
 // 글의 이평선 기간·금액·주기는 늘 그 응답의 params로 만든다 (계산 중 흐린 앞 응답 옆에 새 값이 붙지 않게).
 
+import { lastValue, sampledNote } from "./chartdata.js";
 import { BUY_RULES, RULE_MA_DAYS, RULE_SWITCH_REF, backtestBody } from "./conditions.js";
 import { freqText, investLabel, money, pct, price, shownPrice } from "./format.js";
 import { josa } from "./insights.js";
@@ -109,6 +110,12 @@ function cellColumns(assetCurrency, investCurrency) {
   ];
 }
 
+/** 일시금 총액: 응답의 일시금 invested, 없으면 금액 × 매수일 수 (카드 규칙 글과 그래프 부제가 같이 쓴다). */
+function lumpTotalOf(response, buys) {
+  const { params, result } = response;
+  return result.strategies.lump_sum?.invested ?? params.amount * (buys ?? 0);
+}
+
 /**
  * 카드 5장 모델 (F-15, STRATEGY_KEYS 순서). response는 result가 null이 아닌 /api/strategy 응답,
  * buys는 같은 종목 /api/backtest 결과의 summary.buys다 (같은 조건이라 매수일 수가 같다, 결정 보드 d57).
@@ -132,7 +139,7 @@ export function strategyCards(response, buys) {
       c.digits,
     ),
   );
-  const lumpTotal = result.strategies.lump_sum?.invested ?? amount * (buys ?? 0);
+  const lumpTotal = lumpTotalOf(response, buys);
   const rules = {
     none: `${freqText(params.freq, params.anchor)} ${money(amount, invest)}`,
     ma_dip: `${ma}일선 아래면 ${money(amount * 2, invest)}, 위면 ${money(amount / 2, invest)} (같은 예산)`,
@@ -179,6 +186,81 @@ export function strategyCards(response, buys) {
       error: null,
     };
   });
+}
+
+// ---------- 평가금 추이 (#66) ----------
+
+export const STRATEGY_CHART_TITLE = "평가금 추이";
+export const INVESTED_LABEL = "누적 투자금 (적립)";
+
+/**
+ * 전략 선 모양 (시안 v2 전략 비교, B 토큰). color는 CSS 변수 이름, dash는 Chart.js borderDash 배열이다.
+ * 기본 적립만 글자색·실선·굵게, 나머지 넷은 색과 선 모양이 서로 다르다.
+ */
+export const STRATEGY_LINES = {
+  none: { color: "--text", dash: [], width: 2.5 },
+  ma_dip: { color: "--c1", dash: [7, 4], width: 1.8 },
+  ma_hot: { color: "--c3", dash: [2, 3], width: 1.8 },
+  switch: { color: "--c2", dash: [], width: 1.8 },
+  lump_sum: { color: "--c7", dash: [10, 3, 2, 3], width: 1.8 },
+};
+
+/**
+ * 전략별 평가금 추이 그래프 모델 (F-15). response는 result가 null이 아닌 /api/strategy 응답, hidden은 범례로
+ * 숨긴 전략 key의 Set이다 (바꾸지 않는다).
+ * - lines: STRATEGY_KEYS 순서 중 chart.series에 있고 숨기지 않은 전략. 계산하지 못한 전략(기준 종목만
+ *   실패한 레버리지 전환, 결정 d31)은 series에 없어 선·범례·aria에서 빠진다.
+ * - legend: series에 있는 전략 전부와 마지막 평가금(카드 평가금과 같다, 9-8 보는 기간 없음).
+ * - invested: 기본 적립의 누적 투자금 계단선 (늘 보인다). note: 점을 줄였으면 F-07 안내.
+ */
+export function strategyChart(response, hidden = new Set()) {
+  const { params, result } = response;
+  const chart = result.chart;
+  const series = chart.series ?? {};
+  const currency = params.currency;
+  const keys = STRATEGY_KEYS.filter((key) => series[key]);
+  const legend = keys.map((key) => ({
+    key,
+    label: strategyName(key),
+    value: money(lastValue(series[key].value), currency),
+    color: STRATEGY_LINES[key].color,
+    dash: STRATEGY_LINES[key].dash,
+    hidden: hidden.has(key),
+  }));
+  const lines = keys
+    .filter((key) => !hidden.has(key))
+    .map((key) => ({
+      key,
+      label: strategyName(key),
+      values: series[key].value,
+      ...STRATEGY_LINES[key],
+    }));
+  const investedValues = series.none?.invested;
+  const invested = investedValues
+    ? {
+        label: INVESTED_LABEL,
+        values: investedValues,
+        value: money(lastValue(investedValues), currency),
+      }
+    : null;
+  const parts = legend.map((i) => `${i.label} 마지막 ${i.value}${i.hidden ? " (숨김)" : ""}`);
+  if (invested) parts.push(`${invested.label} 마지막 ${invested.value}`);
+  return {
+    labels: chart.dates,
+    currency,
+    lines,
+    legend,
+    invested,
+    aria: `${result.symbol} 전략별 평가금 추이 그래프. ${parts.join(", ")}.`,
+    note: sampledNote(chart),
+  };
+}
+
+/** 그래프 부제 (시안): "QLD · 원화 · 일시금은 첫 매수일에 1억 2,000만원을 한 번에 넣은 경우". */
+export function strategyChartSubtitle(response, buys) {
+  const { params, result } = response;
+  const total = withObject(money(lumpTotalOf(response, buys), params.currency));
+  return `${result.symbol} · ${investLabel(params.currency)} · 일시금은 첫 매수일에 ${total} 한 번에 넣은 경우`;
 }
 
 /** 계산 방법 세 칸 (시안). 금액은 투자 통화, 현금은 종목 통화, 이평선 기간은 그 응답의 값이다. */
