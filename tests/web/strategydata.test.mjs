@@ -300,6 +300,7 @@ const STRATEGY_REQUEST = {
   currency: "KRW",
   fractional: true,
   fee_pct: 0,
+  include_fx: true,
   ma_days: 200,
   switch_ref: "QQQ",
 };
@@ -341,6 +342,7 @@ const FOLLOW_CASES = [
     id: "매일·과열 때 절반·양도세 끔",
     cond: { ...COND, freq: "daily", rule: "ma_hot", tax: false, amount: 50_000 },
   },
+  { id: "환율 변동 제외 (F-24, 이슈 #75)", cond: { ...COND, includeFx: false } },
 ];
 
 for (const { id, cond } of FOLLOW_CASES) {
@@ -357,6 +359,16 @@ for (const { id, cond } of FOLLOW_CASES) {
     assert.equal(body.ma_days, 60);
   });
 }
+
+test("strategyBody: 환율 끔(includeFx false)이면 include_fx false를 싣는다 (F-24, 이슈 #75)", () => {
+  const body = strategyBody({ ...COND, includeFx: false }, "QLD", 200);
+  assert.deepEqual(body, { ...STRATEGY_REQUEST, include_fx: false });
+});
+
+test("strategyBody: 환율 켬이거나 includeFx가 없으면 include_fx true", () => {
+  assert.equal(strategyBody({ ...COND, includeFx: true }, "QLD", 200).include_fx, true);
+  assert.equal(strategyBody(COND, "QLD", 200).include_fx, true);
+});
 
 // ---------- 저장 키와 종목 고르기 ----------
 

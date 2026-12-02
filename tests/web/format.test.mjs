@@ -1,15 +1,19 @@
 // web/format.js 표시 형식. node --test로 돈다 (scripts/check.py "웹 테스트").
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
+  FX_OFF_TAG,
   MINUS,
   amountPreview,
   advancedText,
   condLine,
   freqText,
   fx,
+  fxIncluded,
   headTitle,
+  headerFxText,
   investLabel,
   krwShort,
   money,
@@ -27,6 +31,10 @@ import {
   times,
 } from "../../web/format.js";
 import { ALL_START } from "../../web/conditions.js";
+
+const EXPECTED = JSON.parse(
+  readFileSync(new URL("../fixtures/expected.json", import.meta.url), "utf8"),
+);
 
 // ---------- 주기·통화 글자와 접힌 조건 줄 (F-11) ----------
 
@@ -171,6 +179,175 @@ test("condLine: 매주·매일과 달러", () => {
     "2021-11-25 ~ 2026-11-24 · 매일 · 종목마다 200만원 · 원화",
   );
 });
+
+// ---------- 환율 변동 빼고 보기 (F-24, 이슈 #75): 조건 글 끝 "· 환율 제외"와 머리 둘째 줄 ----------
+// params.include_fx === false일 때만 끔이다. include_fx가 없는 옛 응답(#74 전)은 켬으로 본다.
+// 조건을 적는 글이라 종목 통화가 모두 투자 통화와 같아도 붙인다 ("양도세 반영"과 같다, 결정 d75).
+
+/** 9-8 조건(QLD 하나)에 양도세를 켜고 환율 변동을 끈 응답 params (이슈 #75 완료 기준). */
+const FX_OFF_PARAMS = { ...PARAMS, symbols: ["QLD"], tax: true, include_fx: false };
+/** FX_OFF_PARAMS에서 include_fx 키만 뺀 옛 응답 params. */
+const { include_fx: _dropped, ...NO_FX_KEY_PARAMS } = FX_OFF_PARAMS;
+const FX_OFF_LINE = `${LINE} · 양도세 반영 · 환율 제외`;
+const FX_OFF_TITLE = "1개 종목 · 매월 1일 200만원 · 5년 · 환율 제외";
+const SWITCH_TAG = "레버리지 전환 (QQQ 200일선)";
+
+test("FX_OFF_TAG: 조건 글 끝에 붙이는 말은 환율 제외", () => {
+  assert.equal(FX_OFF_TAG, "환율 제외");
+});
+
+const FX_INCLUDED_CASES = [
+  { id: "include_fx false면 끔", params: { currency: "KRW", include_fx: false }, want: false },
+  { id: "include_fx true면 켬", params: { currency: "KRW", include_fx: true }, want: true },
+  { id: "include_fx가 없으면(옛 응답) 켬", params: { currency: "KRW" }, want: true },
+];
+
+for (const { id, params, want } of FX_INCLUDED_CASES) {
+  test(`fxIncluded: ${id}`, () => {
+    assert.equal(fxIncluded(params), want);
+  });
+}
+
+test("advancedText: 환율 끔이면 양도세 뒤 끝에 · 환율 제외 (이슈 #75 완료 기준)", () => {
+  assert.equal(
+    advancedText({ fractional: true, fee: 0, tax: true, includeFx: false }),
+    "· 소수점 · 수수료 0% · 양도세 · 환율 제외",
+  );
+  assert.equal(
+    advancedText({ fractional: false, fee: 0.25, tax: false, includeFx: false }),
+    "· 정수 주 · 수수료 0.25% · 환율 제외",
+  );
+});
+
+test("advancedText: 환율 켬이거나 includeFx가 없으면 지금 글", () => {
+  assert.equal(
+    advancedText({ fractional: true, fee: 0, tax: true, includeFx: true }),
+    "· 소수점 · 수수료 0% · 양도세",
+  );
+  assert.equal(
+    advancedText({ fractional: true, fee: 0, tax: true }),
+    "· 소수점 · 수수료 0% · 양도세",
+  );
+});
+
+test("condLine: 환율 끔이면 양도세 반영 뒤 끝에 · 환율 제외 (이슈 #75 완료 기준)", () => {
+  assert.equal(
+    condLine(FX_OFF_PARAMS),
+    "2021-11-25 ~ 2026-11-24 · 매월 1일 · 종목마다 200만원 · 원화 · 양도세 반영 · 환율 제외",
+  );
+  assert.equal(condLine(FX_OFF_PARAMS), FX_OFF_LINE);
+  assert.equal(condLine({ ...FX_OFF_PARAMS, tax: false }), `${LINE} · 환율 제외`);
+});
+
+test("condLine: 환율 끔은 규칙·수수료·양도세 뒤 맨 끝", () => {
+  assert.equal(
+    condLine({ ...FX_OFF_PARAMS, ...RULE, rule: "switch", fee_pct: 0.1 }),
+    `${LINE} · ${SWITCH_TAG} · 수수료 0.1% · 양도세 반영 · 환율 제외`,
+  );
+});
+
+test("condLine: 달러 투자도 환율 끔이면 붙인다 (조건을 적는 글, 결정 d75)", () => {
+  assert.equal(
+    condLine({ ...FX_OFF_PARAMS, amount: 1500, currency: "USD" }),
+    "2021-11-25 ~ 2026-11-24 · 매월 1일 · 종목마다 $1,500.00 · 달러 · 양도세 반영 · 환율 제외",
+  );
+});
+
+test("condLine: include_fx가 true이거나 없는 params에는 붙이지 않는다", () => {
+  assert.equal(condLine({ ...FX_OFF_PARAMS, include_fx: true }), `${LINE} · 양도세 반영`);
+  assert.equal(condLine(NO_FX_KEY_PARAMS), `${LINE} · 양도세 반영`);
+  assert.equal(condLine(PARAMS), LINE);
+});
+
+test("headTitle: 환율 끔이면 끝에 · 환율 제외 (이슈 #75 완료 기준)", () => {
+  assert.equal(headTitle(FX_OFF_PARAMS, 1), FX_OFF_TITLE);
+});
+
+test("headTitle: 레버리지 전환에 환율 끔이면 규칙 이름 뒤에 · 환율 제외", () => {
+  assert.equal(
+    headTitle({ ...FX_OFF_PARAMS, ...RULE, rule: "switch" }, 1),
+    `1개 종목 · 매월 1일 200만원 · 5년 · ${SWITCH_TAG} · 환율 제외`,
+  );
+});
+
+test("headTitle: include_fx가 true이거나 없는 params에는 붙이지 않는다", () => {
+  const plain = "1개 종목 · 매월 1일 200만원 · 5년";
+  assert.equal(headTitle({ ...FX_OFF_PARAMS, include_fx: true }, 1), plain);
+  assert.equal(headTitle(NO_FX_KEY_PARAMS, 1), plain);
+});
+
+// 결과 머리 둘째 줄 끝 (app.js header에서 옮김): 투자 통화(params.currency)와 종목 통화(results[].currency)가
+// 다른 결과가 있으면 켬은 그 결과의 지금 환율, 끔은 평균 매수 환율로 평가했다는 말이다. 없으면 빈 글.
+
+/** /api/backtest 결과 한 줄의 머리 둘째 줄이 읽는 부분. */
+const fxRow = (symbol, currency, evalFx) => ({ symbol, currency, summary: { eval_fx: evalFx } });
+/** 9-8 조건 지금 환율 (expected.json "월1일_200만원_5년", 계산 규칙 7절). */
+const KRW_CASE = EXPECTED.cases.find((c) => c.name === "월1일_200만원_5년").results;
+const QLD_ON = fxRow("QLD", "USD", KRW_CASE.QLD.eval_fx);
+const QQQ_ON = fxRow("QQQ", "USD", KRW_CASE.QQQ.eval_fx);
+/** 같은 조건을 환율 끔으로 계산하면 평가 환율이 평균 매수 환율이다 (expected.json v2.fx_off). */
+const QLD_OFF = fxRow("QLD", "USD", EXPECTED.v2.fx_off.metrics.avg_buy_fx);
+/** 삼성전자를 달러로 산 지금 환율 KRWUSD=X (상세 설계 5절 원화 평단가 ⓘ 예). */
+const KS_USD = fxRow("005930.KS", "KRW", 0.000743959);
+const KS_KRW = fxRow("005930.KS", "KRW", 1);
+const QQQ_USD = fxRow("QQQ", "USD", 1);
+const ON_PARAMS = { ...FX_OFF_PARAMS, include_fx: true };
+const USD_ON = { ...ON_PARAMS, amount: 1500, currency: "USD" };
+const USD_OFF = { ...FX_OFF_PARAMS, amount: 1500, currency: "USD" };
+
+const HEADER_FX_CASES = [
+  {
+    id: "켬, 원화로 QLD는 지금 환율과 원 (이슈 #75 완료 기준)",
+    results: [QLD_ON],
+    params: ON_PARAMS,
+    want: ", 환율 1,344.16원",
+  },
+  {
+    id: "include_fx가 없는 옛 응답은 켬과 같다",
+    results: [QLD_ON],
+    params: NO_FX_KEY_PARAMS,
+    want: ", 환율 1,344.16원",
+  },
+  {
+    id: "켬, 원화 종목이 앞에 있어도 통화가 다른 결과의 환율",
+    results: [KS_KRW, QQQ_ON, QLD_ON],
+    params: ON_PARAMS,
+    want: ", 환율 1,344.16원",
+  },
+  {
+    id: "켬, 달러로 005930.KS는 원을 붙이지 않는다",
+    results: [KS_USD],
+    params: USD_ON,
+    want: ", 환율 0.000744",
+  },
+  {
+    id: "끔, 원화로 QLD는 평균 매수 환율로 평가 (이슈 #75 완료 기준)",
+    results: [QLD_OFF],
+    params: FX_OFF_PARAMS,
+    want: ", 평균 매수 환율로 평가",
+  },
+  {
+    id: "끔, 달러로 005930.KS도 평균 매수 환율로 평가",
+    results: [KS_USD],
+    params: USD_OFF,
+    want: ", 평균 매수 환율로 평가",
+  },
+  { id: "켬, 달러로 QQQ(같은 통화)는 빈 글", results: [QQQ_USD], params: USD_ON, want: "" },
+  { id: "끔, 달러로 QQQ(같은 통화)도 빈 글", results: [QQQ_USD], params: USD_OFF, want: "" },
+  { id: "켬, 원화로 005930.KS(같은 통화)는 빈 글", results: [KS_KRW], params: ON_PARAMS, want: "" },
+  {
+    id: "끔, 원화로 005930.KS(같은 통화)도 빈 글",
+    results: [KS_KRW],
+    params: FX_OFF_PARAMS,
+    want: "",
+  },
+];
+
+for (const { id, results, params, want } of HEADER_FX_CASES) {
+  test(`headerFxText: ${id}`, () => {
+    assert.equal(headerFxText(results, params), want);
+  });
+}
 
 test("pct: 부호와 소수 자리를 붙인다", () => {
   assert.equal(pct(88.19), "+88.19%");
