@@ -7,3 +7,6 @@
 
 # 저장한 Yahoo 응답은 한 줄짜리 큰 JSON이라 diff를 보지 않는다
 tests/fixtures/yahoo/*.json -diff linguist-generated
+
+# 바깥 라이브러리는 받은 그대로 둔다. SRI 해시가 바이트로 맞아야 해서 줄 끝도 바꾸지 않는다
+web/vendor/** -text -diff linguist-vendored
