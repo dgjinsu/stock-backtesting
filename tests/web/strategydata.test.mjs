@@ -1650,6 +1650,15 @@ test("anchorChart: 29개 모두 같은 값이면 kind는 모두 ''이고 top은 
   assert.deepEqual(currentDays(chart), [1]);
 });
 
+test("anchorChart: 화면 값만 같고 원래 값이 조금씩 달라도 점 높이는 하나, 세로 눈금이 있다 (PR #86)", () => {
+  const sweep = Object.fromEntries(ANCHOR_DAYS.map((d, i) => [String(d), 37.9712 + (i % 4) * 0.001]));
+  const chart = anchorChart(anchorOf(sweep));
+  assert.deepEqual(kindsOf(chart), {});
+  assert.equal(new Set(chart.points.map((p) => p.top)).size, 1);
+  assert.ok(chart.yTicks.length > 0, "세로 눈금이 비었다");
+  assert.equal(chart.points[0].top, anchorChart(anchorOf(ANCHOR_SAME)).points[0].top);
+});
+
 test("anchorChart: 값 있는 점이 하나면 그 점만, kind '', 좌표는 0~1", () => {
   const chart = anchorChart(anchorOf(ANCHOR_ONLY_24, { anchor: 24 }));
   assert.equal(chart.points.length, 1);
@@ -1736,6 +1745,12 @@ const ANCHOR_TEXT_CASES = [
   {
     id: "29개 모두 같은 값",
     sweep: ANCHOR_SAME,
+    params: {},
+    want: "29개 기준일의 평단가가 모두 $37.97로 같습니다. 큰 점이 지금 조건(1일)입니다.",
+  },
+  {
+    id: "화면 값만 모두 같음 (37.9712 ~ 37.9743)",
+    sweep: Object.fromEntries(ANCHOR_DAYS.map((d, i) => [String(d), 37.9712 + (i % 4) * 0.001])),
     params: {},
     want: "29개 기준일의 평단가가 모두 $37.97로 같습니다. 큰 점이 지금 조건(1일)입니다.",
   },

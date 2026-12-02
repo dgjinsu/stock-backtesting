@@ -348,9 +348,14 @@ export function anchorChart(response) {
   const lows = flat ? new Set() : bestIndexes(values, "low", shown);
   const highs = flat ? new Set() : bestIndexes(values, "high", shown);
   const unit = currency === "KRW" ? 1 : Math.abs(max) < 1 ? 0.0001 : 0.01;
-  const pad = max > min ? (max - min) * 0.1 : Math.max(Math.abs(max) * 0.01, unit);
-  const lo = min - pad;
-  const hi = max + pad;
+  // 화면 값이 모두 같으면 원래 값의 작은 차이를 그리지 않는다: 점은 모두 그 값 높이에 두고 범위도 같은
+  // 값일 때처럼 잡는다. 글("모두 $37.97로 같습니다")과 그래프가 맞는다 (PR #86 Actions 리뷰)
+  const plot = flat ? shown : (v) => v;
+  const pmin = plot(min);
+  const pmax = plot(max);
+  const pad = pmax > pmin ? (pmax - pmin) * 0.1 : Math.max(Math.abs(pmax) * 0.01, unit);
+  const lo = pmin - pad;
+  const hi = pmax + pad;
   const top = (v) => round4((hi - v) / (hi - lo));
   const left = (index) => round4((index + 0.5) / ANCHOR_DAYS.length);
   const points = present.map((p, i) => {
@@ -361,7 +366,7 @@ export function anchorChart(response) {
       value: p.value,
       text,
       left: left(p.index),
-      top: top(p.value),
+      top: top(plot(p.value)),
       kind: lows.has(i) ? "low" : highs.has(i) ? "high" : "",
       current: p.day === current,
       title: `${dayLabel(p.day)}: 평단가 ${text}`,
