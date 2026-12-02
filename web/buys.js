@@ -88,6 +88,7 @@ function csvPanel(data, symbolNow, loadDaily) {
   const pick = { ...CSV_DEFAULTS };
   let open = false;
   let busy = false;
+  let session = 0; // 닫을 때마다 는다. 받는 중에 닫았다 다시 열면 앞 응답을 버린다 (PR #90 리뷰)
   const options = () => ({ ...pick, symbol: symbolNow() });
 
   const button = h(
@@ -161,6 +162,7 @@ function csvPanel(data, symbolNow, loadDaily) {
   function setOpen(next, { focus = false } = {}) {
     if (open === next) return;
     open = next;
+    if (!open) session += 1;
     panel.hidden = !open;
     button.setAttribute("aria-expanded", String(open));
     if (open) {
@@ -206,10 +208,12 @@ function csvPanel(data, symbolNow, loadDaily) {
       return;
     }
     const symbols = csvSymbols(data, chosen);
+    const asked = session;
     setBusy(true);
     const reply = await loadDaily(symbols);
     setBusy(false);
-    if (!open || !node.isConnected) return; // 그사이 닫았거나 새 결과로 바뀌었다
+    // 그사이 닫았거나(다시 열었어도) 새 결과로 바뀌었으면 버린다
+    if (!open || session !== asked || !node.isConnected) return;
     const { daily, error: reason } = dailyOf(data, reply, symbols);
     if (reason) {
       showError(reason);

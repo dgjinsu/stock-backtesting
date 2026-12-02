@@ -302,11 +302,12 @@ const MAX_X_TICKS = 10;
 const round4 = (value) => Number(value.toFixed(4));
 
 /**
- * 세로 눈금 글: 간격이 정수면 정수("$25", "50,000원"), 아니면(2.5, 0.5) 모든 눈금을 같은 자리수로
- * ("$7.50", "$0.00". 간격이 0.01보다 작으면 4자리). 0도 다른 눈금과 같은 자리수다 (price는 1 미만을 4자리로 쓴다).
+ * 세로 눈금 글: 모든 눈금을 같은 자리수로 쓴다. 자리수는 간격의 소수 자리수이고, 정수가 아니면 가격처럼
+ * 2자리 이상이다 ("$25", "$7.50", "$0.075"). 원화는 늘 정수다. 0도 다른 눈금과 같은 자리수다.
  */
 function tickText(value, currency, step) {
-  const digits = Number.isInteger(step) ? 0 : step >= 0.01 ? 2 : 4;
+  const places = (String(Number(step.toFixed(10))).split(".")[1] ?? "").length;
+  const digits = currency === "KRW" || places === 0 ? 0 : Math.max(2, places);
   const text = value.toLocaleString("ko-KR", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
