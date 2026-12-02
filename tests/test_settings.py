@@ -1,19 +1,51 @@
-"""환경변수에서 서버 설정을 읽는 것과 브라우저 열기를 확인한다 (아키텍처 5절)."""
+"""서버 설정과 exe 실행 준비를 확인한다 (아키텍처 5절, 이슈 #81).
 
+환경변수 읽기, 캐시·web 폴더 자리, 포트를 쓰고 있을 때 고르기, 브라우저 열기를 본다.
+네트워크와 실제 소켓은 쓰지 않는다. HTTP(_http_get)·포트(_bind)·서버 켜기·브라우저는 가짜로 바꾼다.
+"""
+
+import json
+import logging
+import runpy
+import socket
+import sys
+import threading
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
-from types import TracebackType
 
 import pytest
+import uvicorn
+from fastapi.testclient import TestClient
 
 from src import main as main_module
 from src.main import Settings
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _freeze(monkeypatch: pytest.MonkeyPatch, bundle: Path) -> None:
+    """PyInstaller onefile exe로 켠 것처럼 만든다. bundle은 묶음이 풀린 폴더(sys._MEIPASS)다."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+
+
+@pytest.fixture
+def from_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """소스 실행: sys.frozen이 없다."""
+    monkeypatch.delattr(sys, "frozen", raising=False)
+
+
+# ---------- 환경변수 읽기 ----------
 
 
 def test_settings_without_env_uses_local_defaults() -> None:
     settings = Settings.from_env({})
     assert settings.host == "127.0.0.1"
     assert settings.port == 8010
-    assert settings.data_dir == Path("data")
+    assert settings.data_dir is None
+    assert settings.port_explicit is False
+    assert settings.local_appdata is None
 
 
 def test_settings_reads_host_port_and_data_dir_from_env() -> None:
@@ -31,41 +63,669 @@ def test_settings_with_bad_port_raises_value_error(port: str) -> None:
         Settings.from_env({"PORT": port})
 
 
-class _Answer:
-    def __enter__(self) -> "_Answer":
-        return self
+@pytest.mark.parametrize("port", ["9000", "8010"], ids=["other-port", "same-as-default"])
+def test_settings_with_port_env_marks_port_explicit(port: str) -> None:
+    settings = Settings.from_env({"PORT": port})
+    assert settings.port == int(port)
+    assert settings.port_explicit is True
 
-    def __exit__(
-        self, kind: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
-    ) -> None:
-        return None
+
+def test_settings_with_empty_data_dir_env_is_same_as_unset() -> None:
+    settings = Settings.from_env({"DATA_DIR": ""})
+    assert settings.data_dir is None
+    assert settings == Settings.from_env({})
+
+
+def test_settings_with_local_appdata_env_reads_it_as_path(tmp_path: Path) -> None:
+    settings = Settings.from_env({"LOCALAPPDATA": str(tmp_path)})
+    assert settings.local_appdata == tmp_path
+
+
+def test_settings_with_empty_local_appdata_env_reads_none() -> None:
+    assert Settings.from_env({"LOCALAPPDATA": ""}).local_appdata is None
+
+
+@pytest.mark.usefixtures("from_source")
+def test_settings_resolved_data_dir_when_run_from_source_is_repo_data() -> None:
+    assert Settings().resolved_data_dir() == REPO / "data"
+
+
+def test_settings_resolved_data_dir_when_frozen_uses_local_appdata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _freeze(monkeypatch, tmp_path / "bundle")
+    settings = Settings.from_env({"LOCALAPPDATA": str(tmp_path / "localappdata")})
+    assert settings.resolved_data_dir() == tmp_path / "localappdata" / "stock-backtesting"
+
+
+def test_settings_resolved_data_dir_when_frozen_and_relative_is_under_exe_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 묶음이 풀린 임시 폴더(_MEIPASS)가 아니라 exe가 놓인 폴더 기준이다. 임시 폴더는 끄면 지워진다
+    _freeze(monkeypatch, tmp_path / "bundle")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "app" / "stock-backtesting.exe"))
+    settings = Settings.from_env({"DATA_DIR": "data"})
+    assert settings.resolved_data_dir() == tmp_path / "app" / "data"
+
+
+# ---------- 캐시 폴더 ----------
+
+
+@dataclass(frozen=True)
+class _Places:
+    """캐시 폴더 시험에 쓰는 자리들. 모두 tmp_path 아래다."""
+
+    root: Path  # 저장소 폴더 (소스 실행)
+    exe_dir: Path  # exe가 놓인 폴더
+    local_appdata: Path  # LOCALAPPDATA
+    home: Path  # 사용자 홈
+    absolute: Path  # DATA_DIR에 준 절대 경로
+
+
+@pytest.fixture
+def places(tmp_path: Path) -> _Places:
+    return _Places(
+        root=tmp_path / "repo",
+        exe_dir=tmp_path / "app",
+        local_appdata=tmp_path / "localappdata",
+        home=tmp_path / "home",
+        absolute=tmp_path / "elsewhere" / "prices",
+    )
+
+
+@pytest.mark.parametrize(
+    ("frozen", "data_dir", "has_local_appdata", "expected"),
+    [
+        (False, lambda p: None, False, lambda p: p.root / "data"),
+        (False, lambda p: None, True, lambda p: p.root / "data"),
+        (False, lambda p: Path("cache"), False, lambda p: p.root / "cache"),
+        (False, lambda p: p.absolute, False, lambda p: p.absolute),
+        (True, lambda p: None, True, lambda p: p.local_appdata / "stock-backtesting"),
+        (True, lambda p: p.absolute, True, lambda p: p.absolute),
+        (True, lambda p: Path("data"), True, lambda p: p.exe_dir / "data"),
+    ],
+    ids=[
+        "source-unset",
+        "source-unset-with-localappdata",
+        "source-relative",
+        "source-absolute",
+        "exe-unset-with-localappdata",
+        "exe-absolute",
+        "exe-relative",
+    ],
+)
+def test_resolve_data_dir_by_run_kind_picks_cache_folder_without_calling_home(
+    places: _Places,
+    frozen: bool,
+    data_dir: Callable[[_Places], Path | None],
+    has_local_appdata: bool,
+    expected: Callable[[_Places], Path],
+) -> None:
+    def home() -> Path:
+        raise AssertionError("소스 실행이거나 LOCALAPPDATA가 있으면 home을 부르지 않는다")
+
+    resolved = main_module.resolve_data_dir(
+        data_dir(places),
+        frozen=frozen,
+        root=places.root,
+        exe_dir=places.exe_dir,
+        local_appdata=places.local_appdata if has_local_appdata else None,
+        home=home,
+    )
+    assert resolved == expected(places)
+
+
+def test_resolve_data_dir_when_frozen_without_local_appdata_uses_home_appdata_local(
+    places: _Places,
+) -> None:
+    resolved = main_module.resolve_data_dir(
+        None,
+        frozen=True,
+        root=places.root,
+        exe_dir=places.exe_dir,
+        local_appdata=None,
+        home=lambda: places.home,
+    )
+    assert resolved == places.home / "AppData" / "Local" / "stock-backtesting"
+
+
+# ---------- 묶음 폴더와 web ----------
+
+
+@pytest.mark.usefixtures("from_source")
+def test_bundle_dir_when_run_from_source_is_repo_folder_with_web_index() -> None:
+    assert main_module._is_frozen() is False
+    assert main_module.bundle_dir() == REPO
+    assert (main_module.bundle_dir() / "web" / "index.html").is_file()
+
+
+def test_bundle_dir_when_frozen_is_meipass_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _freeze(monkeypatch, tmp_path)
+    assert main_module._is_frozen() is True
+    assert main_module.bundle_dir() == tmp_path
+
+
+def test_create_app_when_frozen_serves_web_from_bundle_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _freeze(monkeypatch, tmp_path)
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "index.html").write_text(
+        "<!doctype html><title>묶음에서 온 화면</title>", encoding="utf-8"
+    )
+    # with 없이 쓰면 lifespan이 돌지 않아 캐시 폴더와 httpx를 건드리지 않는다
+    response = TestClient(main_module.create_app(Settings(data_dir=tmp_path))).get("/")
+    assert response.status_code == 200
+    assert "묶음에서 온 화면" in response.text
+
+
+# ---------- 포트 고르기 ----------
+
+
+class _Ports:
+    """가짜 포트들. other는 다른 프로그램이 쓰는 포트, ours는 이 앱이 켜진 포트, 나머지는 비어 있다."""
+
+    def __init__(self, *, other: Iterable[int] = (), ours: Iterable[int] = ()) -> None:
+        self.other, self.ours = set(other), set(ours)
+        self.tried: list[int] = []  # try_bind를 부른 포트 (순서대로)
+        self.asked: list[int] = []  # is_ours를 부른 포트 (순서대로)
+
+    def try_bind(self, port: int) -> str | None:
+        self.tried.append(port)
+        return None if port in self.other | self.ours else f"sock-{port}"
+
+    def is_ours(self, port: int) -> bool:
+        self.asked.append(port)
+        return port in self.ours
+
+
+@pytest.mark.parametrize(
+    ("other", "port"),
+    [((), 8010), ((8010,), 8011), ((8010, 8011, 8012, 8013), 8014)],
+    ids=["8010-free", "8010-other-program", "8010-to-8013-other-program"],
+)
+def test_choose_port_with_free_port_in_range_serves_on_first_free_port(
+    other: tuple[int, ...], port: int
+) -> None:
+    ports = _Ports(other=other)
+    choice = main_module.choose_port(
+        8010, explicit=False, try_bind=ports.try_bind, is_ours=ports.is_ours
+    )
+    assert choice == main_module.Serve(port, f"sock-{port}")
+    assert ports.tried == [*other, port]
+    # 잡은 포트에는 이 앱인지 묻지 않는다
+    assert ports.asked == list(other)
+
+
+@pytest.mark.parametrize(
+    ("preferred", "explicit", "other", "ours", "tried"),
+    [
+        (8010, False, (), 8010, [8010]),
+        (9000, True, (), 9000, [9000]),
+        (8010, False, (8010,), 8011, [8010, 8011]),
+    ],
+    ids=["8010-this-app", "explicit-port-this-app", "8010-other-program-8011-this-app"],
+)
+def test_choose_port_meeting_this_app_returns_already_running_and_stops(
+    preferred: int, explicit: bool, other: tuple[int, ...], ours: int, tried: list[int]
+) -> None:
+    ports = _Ports(other=other, ours=[ours])
+    choice = main_module.choose_port(
+        preferred, explicit=explicit, try_bind=ports.try_bind, is_ours=ports.is_ours
+    )
+    assert choice == main_module.AlreadyRunning(ours)
+    assert ports.tried == tried
+
+
+@pytest.mark.parametrize(
+    ("preferred", "explicit", "taken"),
+    [(8010, False, tuple(range(8010, 8020))), (9000, True, (9000,))],
+    ids=["8010-to-8019-other-program", "explicit-port-other-program"],
+)
+def test_choose_port_without_usable_port_returns_port_busy_with_tried_ports(
+    preferred: int, explicit: bool, taken: tuple[int, ...]
+) -> None:
+    # 8020과 9001은 비어 있지만 거기까지 가지 않는다
+    ports = _Ports(other=taken)
+    choice = main_module.choose_port(
+        preferred, explicit=explicit, try_bind=ports.try_bind, is_ours=ports.is_ours
+    )
+    assert choice == main_module.PortBusy(ports=taken)
+    assert ports.tried == list(taken)
+
+
+def test_choose_port_with_explicit_free_port_serves_on_it() -> None:
+    ports = _Ports()
+    choice = main_module.choose_port(
+        9000, explicit=True, try_bind=ports.try_bind, is_ours=ports.is_ours
+    )
+    assert choice == main_module.Serve(9000, "sock-9000")
+
+
+def test_choose_port_with_tries_three_gives_up_after_three_ports() -> None:
+    ports = _Ports(other=(8010, 8011, 8012))
+    choice = main_module.choose_port(
+        8010, explicit=False, try_bind=ports.try_bind, is_ours=ports.is_ours, tries=3
+    )
+    assert choice == main_module.PortBusy(ports=(8010, 8011, 8012))
+    assert ports.tried == [8010, 8011, 8012]
+
+
+# ---------- 브라우저를 열지, 어느 주소로 ----------
+
+
+@pytest.mark.parametrize(
+    ("argv", "frozen", "expected"),
+    [
+        ([], False, False),
+        (["--open"], False, True),
+        ([], True, True),
+        (["--no-open"], True, False),
+        (["--open", "--no-open"], False, False),
+    ],
+    ids=["source-no-args", "source-open", "exe-no-args", "exe-no-open", "open-and-no-open"],
+)
+def test_wants_browser_by_args_and_run_kind_decides_to_open(
+    argv: list[str], frozen: bool, expected: bool
+) -> None:
+    assert main_module.wants_browser(argv, frozen=frozen) is expected
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "url"),
+    [
+        ("0.0.0.0", 8010, "http://127.0.0.1:8010/"),
+        ("::", 8010, "http://[::1]:8010/"),
+        ("::1", 8011, "http://[::1]:8011/"),
+        ("127.0.0.1", 8011, "http://127.0.0.1:8011/"),
+        ("localhost", 9000, "http://localhost:9000/"),
+    ],
+    ids=["any-ipv4", "any-ipv6", "ipv6-loopback", "ipv4-loopback", "hostname"],
+)
+def test_local_url_by_host_gives_address_browser_can_open(host: str, port: int, url: str) -> None:
+    assert main_module._local_url(host, port) == url
+
+
+# ---------- HTTP로 물어보기: 서버가 떴는지, 켜져 있는 것이 이 앱인지 ----------
+
+
+def _refuse_connection(*args: object, **kwargs: object) -> socket.socket:
+    raise ConnectionRefusedError("테스트에서는 실제 연결을 하지 않는다")
+
+
+def _fake_http_get(monkeypatch: pytest.MonkeyPatch, body: bytes | None) -> list[tuple[str, float]]:
+    """_http_get이 늘 body로 답하게 바꾼다 (None은 답 없음). 부른 (주소, 타임아웃)이 쌓이는 목록을 돌려준다.
+
+    가짜를 거치지 않고 HTTP를 부르는 코드가 있어도 실제 연결은 하지 못하게 socket.create_connection도 막는다.
+    """
+    asked: list[tuple[str, float]] = []
+
+    def http_get(url: str, timeout_s: float) -> bytes | None:
+        asked.append((url, timeout_s))
+        return body
+
+    monkeypatch.setattr(socket, "create_connection", _refuse_connection)
+    monkeypatch.setattr(main_module, "_http_get", http_get)
+    return asked
+
+
+def _our_openapi() -> bytes:
+    """이 앱의 /openapi.json에서 알아보는 데 쓰는 부분만 남긴 본문."""
+    return json.dumps({"info": {"title": main_module.APP_TITLE}}, ensure_ascii=False).encode()
+
+
+OTHER_OPENAPI = b'{"openapi": "3.1.0", "info": {"title": "FastAPI", "version": "0.1.0"}}'
 
 
 def test_open_browser_when_ready_opens_once_after_healthz_answers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    asked: list[str] = []
     opened: list[str] = []
-
-    def answer(url: str, timeout: float) -> _Answer:
-        asked.append(url)
-        return _Answer()
-
-    monkeypatch.setattr(main_module.urllib.request, "urlopen", answer)
+    asked = _fake_http_get(monkeypatch, b'{"status":"ok"}')
     monkeypatch.setattr(main_module.webbrowser, "open", opened.append)
     main_module._open_browser_when_ready("http://127.0.0.1:8010/", timeout_s=1)
-    assert asked == ["http://127.0.0.1:8010/healthz"]
+    assert asked == [("http://127.0.0.1:8010/healthz", 1.0)]
     assert opened == ["http://127.0.0.1:8010/"]
 
 
 def test_open_browser_when_ready_gives_up_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     opened: list[str] = []
-
-    def refuse(url: str, timeout: float) -> _Answer:
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(main_module.urllib.request, "urlopen", refuse)
+    asked = _fake_http_get(monkeypatch, None)
     monkeypatch.setattr(main_module.webbrowser, "open", opened.append)
     monkeypatch.setattr(main_module.time, "sleep", lambda seconds: None)
     main_module._open_browser_when_ready("http://127.0.0.1:8010/", timeout_s=0.05)
+    assert asked
     assert opened == []
+
+
+def test_is_our_openapi_with_app_title_returns_true() -> None:
+    assert main_module._is_our_openapi(_our_openapi()) is True
+
+
+def test_is_our_openapi_with_openapi_json_of_this_app_returns_true() -> None:
+    # 제목이 실제 앱과 묶여 있는지 본다: 앱이 내놓는 /openapi.json을 그대로 넣는다
+    body = TestClient(main_module.app).get("/openapi.json").content
+    assert main_module._is_our_openapi(body) is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        OTHER_OPENAPI,
+        b"<!DOCTYPE HTML><title>Directory listing for /</title>",
+        b'{"info": {"title": ',
+        b"\xff\xfe\x00",
+        b"",
+        b"[]",
+        b"null",
+        b'{"paths": {}}',
+        '{"info": "적립식 백테스트"}'.encode(),
+        b'{"info": {"version": "0.1.0"}}',
+    ],
+    ids=[
+        "other-title",
+        "html",
+        "broken-json",
+        "not-utf8",
+        "empty",
+        "json-list",
+        "json-null",
+        "no-info",
+        "info-not-object",
+        "info-without-title",
+    ],
+)
+def test_is_our_openapi_with_body_of_other_program_returns_false(body: bytes) -> None:
+    assert main_module._is_our_openapi(body) is False
+
+
+def test_is_this_app_with_our_openapi_asks_openapi_json_and_returns_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked = _fake_http_get(monkeypatch, _our_openapi())
+    assert main_module._is_this_app("http://127.0.0.1:8010/") is True
+    assert asked == [("http://127.0.0.1:8010/openapi.json", 1.0)]
+
+
+@pytest.mark.parametrize("body", [None, OTHER_OPENAPI], ids=["no-answer", "other-program"])
+def test_is_this_app_without_our_openapi_returns_false(
+    monkeypatch: pytest.MonkeyPatch, body: bytes | None
+) -> None:
+    _fake_http_get(monkeypatch, body)
+    assert main_module._is_this_app("http://127.0.0.1:8010/") is False
+
+
+# ---------- main: 켜기 ----------
+
+
+class _Machine:
+    """main이 건드리는 바깥(포트, 이 앱 확인, 서버 켜기, 브라우저)을 가짜로 바꾸고 부른 것을 적어 둔다.
+
+    other는 다른 프로그램이 쓰는 포트, ours는 이 앱이 이미 켜진 포트, 나머지는 비어 있다.
+    """
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, *, other: Iterable[int], ours: Iterable[int]
+    ) -> None:
+        self.other, self.ours = set(other), set(ours)
+        self.serve_code = 0  # 가짜 _serve가 돌려줄 종료 코드
+        self.bound: list[tuple[str, int]] = []  # _bind(host, port)
+        self.asked: list[str] = []  # _is_this_app(url)
+        self.served: list[tuple[object, str, int]] = []  # _serve(app, sock, host, port)의 뒤 셋
+        self.plain_runs: list[tuple[str, int]] = []  # uvicorn.run(app, host=, port=)
+        self.opened: list[str] = []  # webbrowser.open(url): 바로 열기
+        self.waited: list[str] = []  # _open_browser_when_ready(url): 서버가 뜨면 열기
+        monkeypatch.setattr(main_module, "_bind", self._bind)
+        monkeypatch.setattr(main_module, "_is_this_app", self._is_this_app)
+        monkeypatch.setattr(main_module, "_http_get", self._http_get)
+        monkeypatch.setattr(main_module, "_serve", self._serve)
+        monkeypatch.setattr(main_module, "_open_browser_when_ready", self._open_when_ready)
+        monkeypatch.setattr(main_module.webbrowser, "open", self._open)
+        monkeypatch.setattr(uvicorn, "run", self._plain_run)
+
+    def _bind(self, host: str, port: int) -> str | None:
+        self.bound.append((host, port))
+        return None if port in self.other | self.ours else f"sock-{port}"
+
+    def _is_this_app(self, url: str) -> bool:
+        self.asked.append(url)
+        return url in {f"http://127.0.0.1:{port}/" for port in self.ours}
+
+    def _http_get(self, url: str, timeout_s: float) -> bytes | None:
+        raise AssertionError(f"테스트에서 실제 HTTP를 부르면 안 된다: {url}")
+
+    def _serve(self, app: object, sock: object, host: str, port: int) -> int:
+        self.served.append((sock, host, port))
+        return self.serve_code
+
+    def _plain_run(
+        self, app: object, *, host: str = "127.0.0.1", port: int = 8000, **options: object
+    ) -> None:
+        self.plain_runs.append((host, port))
+
+    def _open(self, url: str) -> bool:
+        self.opened.append(url)
+        return True
+
+    def _open_when_ready(self, url: str, timeout_s: float = 30.0) -> None:
+        self.waited.append(url)
+
+    def main(self, argv: list[str]) -> int:
+        """main을 돌리고, 그 사이 생긴 스레드(브라우저 열기)가 끝나기를 기다린 뒤 종료 코드를 돌려준다."""
+        before = set(threading.enumerate())
+        code = main_module.main(argv)
+        for thread in set(threading.enumerate()) - before:
+            thread.join(timeout=5)
+        return code
+
+
+@pytest.fixture
+def boot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, from_source: None
+) -> Callable[..., _Machine]:
+    """main을 네트워크 없이 돌릴 준비. boot(other=..., ours=...)로 포트 상태를 정해 _Machine을 받는다.
+
+    소스 실행이고 HOST·PORT는 없고 DATA_DIR은 tmp_path/"cache"다. 바꾸려면 테스트에서 monkeypatch로 바꾼다.
+    """
+    monkeypatch.delenv("HOST", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "cache"))
+
+    def make(*, other: Iterable[int] = (), ours: Iterable[int] = ()) -> _Machine:
+        return _Machine(monkeypatch, other=other, ours=ours)
+
+    return make
+
+
+def _log_text(caplog: pytest.LogCaptureFixture) -> str:
+    return "\n".join(record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("env", "host", "port"),
+    [({}, "127.0.0.1", 8010), ({"HOST": "0.0.0.0", "PORT": "9000"}, "0.0.0.0", 9000)],
+    ids=["defaults", "deploy-host-and-port"],
+)
+def test_main_without_open_runs_uvicorn_on_that_port_without_binding_first(
+    boot: Callable[..., _Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    host: str,
+    port: int,
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    # 다른 프로그램이 그 포트를 쓰고 있어도 넘어가지 않는다 (지금처럼 uvicorn에 맡긴다)
+    machine = boot(other={port})
+    code = machine.main([])
+    assert code == 0
+    assert machine.plain_runs == [(host, port)]
+    assert machine.bound == []
+    assert machine.asked == []
+    assert machine.served == []
+    assert machine.opened == []
+    assert machine.waited == []
+
+
+def test_main_with_open_and_free_port_serves_on_bound_socket_and_opens_browser(
+    boot: Callable[..., _Machine], caplog: pytest.LogCaptureFixture
+) -> None:
+    machine = boot()
+    with caplog.at_level(logging.INFO, logger="src.main"):
+        code = machine.main(["--open"])
+    assert code == 0
+    assert machine.bound == [("127.0.0.1", 8010)]
+    assert machine.asked == []
+    assert machine.served == [("sock-8010", "127.0.0.1", 8010)]
+    assert machine.plain_runs == []
+    assert machine.waited == ["http://127.0.0.1:8010/"]
+    assert machine.opened == []
+    assert "다른 프로그램이 써서" not in _log_text(caplog)
+
+
+def test_main_with_open_returns_exit_code_of_serve(boot: Callable[..., _Machine]) -> None:
+    machine = boot()
+    machine.serve_code = 3
+    assert machine.main(["--open"]) == 3
+
+
+def test_main_with_open_when_app_already_running_only_opens_browser(
+    boot: Callable[..., _Machine],
+) -> None:
+    machine = boot(ours={8010})
+    code = machine.main(["--open"])
+    assert code == 0
+    assert machine.opened == ["http://127.0.0.1:8010/"]
+    assert machine.waited == []
+    assert machine.bound == [("127.0.0.1", 8010)]
+    assert machine.plain_runs == []
+    assert machine.served == []
+
+
+def test_main_with_open_when_other_program_has_port_serves_on_next_port_and_logs(
+    boot: Callable[..., _Machine], caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    machine = boot(other={8010})
+    with caplog.at_level(logging.INFO, logger="src.main"):
+        code = machine.main(["--open"])
+    assert code == 0
+    assert machine.served == [("sock-8011", "127.0.0.1", 8011)]
+    assert machine.plain_runs == []
+    assert machine.waited == ["http://127.0.0.1:8011/"]
+    assert machine.opened == []
+    logged = _log_text(caplog)
+    assert "8010 포트를 다른 프로그램이 써서 8011로 켭니다" in logged
+    assert str(tmp_path / "cache") in logged
+    assert "이 창을 닫으면 서버도 꺼집니다" in logged
+
+
+@pytest.mark.parametrize(
+    ("env", "taken"),
+    [({"PORT": "9000"}, [9000]), ({}, list(range(8010, 8020)))],
+    ids=["explicit-port-taken", "8010-to-8019-taken"],
+)
+def test_main_with_open_when_no_port_usable_returns_1_without_server_or_browser(
+    boot: Callable[..., _Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env: dict[str, str],
+    taken: list[int],
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    # 9001과 8020은 비어 있지만 거기까지 가지 않는다
+    machine = boot(other=taken)
+    with caplog.at_level(logging.INFO, logger="src.main"):
+        code = machine.main(["--open"])
+    assert code == 1
+    assert [port for _, port in machine.bound] == taken
+    assert machine.opened == []
+    assert machine.waited == []
+    assert machine.plain_runs == []
+    assert machine.served == []
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)
+
+
+def test_main_when_frozen_without_args_opens_browser_and_caches_under_local_appdata(
+    boot: Callable[..., _Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    # exe를 더블클릭하면 인자가 없다. 그래도 브라우저를 열고, 캐시는 묶음이 풀린 임시 폴더가 아닌 곳에 둔다
+    bundle = tmp_path / "bundle"
+    (bundle / "web").mkdir(parents=True)
+    (bundle / "web" / "index.html").write_text("<!doctype html>", encoding="utf-8")
+    _freeze(monkeypatch, bundle)
+    monkeypatch.delenv("DATA_DIR")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    machine = boot()
+    with caplog.at_level(logging.INFO, logger="src.main"):
+        code = machine.main([])
+    assert code == 0
+    assert machine.served == [("sock-8010", "127.0.0.1", 8010)]
+    assert machine.waited == ["http://127.0.0.1:8010/"]
+    assert str(tmp_path / "localappdata" / "stock-backtesting") in _log_text(caplog)
+
+
+def test_main_module_run_as_script_exits_with_code_main_returns(
+    boot: Callable[..., _Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # main이 돌려준 종료 코드가 프로세스 밖으로 나가야 한다 (`python -m src.main`).
+    # 브라우저를 열지 않는 실행이라 가짜 uvicorn.run만 불리고 포트는 건드리지 않는다
+    machine = boot()
+    monkeypatch.setattr(sys, "argv", ["src.main"])
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_path(str(REPO / "src" / "main.py"), run_name="__main__")
+    assert exited.value.code == 0
+    assert machine.plain_runs == [("127.0.0.1", 8010)]
+
+
+# ---------- 실제 소켓 (루프백만): 포트 잡기, 잡은 소켓으로 켜기 ----------
+
+
+def test_bind_on_port_already_listening_returns_none() -> None:
+    # Windows에서 SO_REUSEADDR를 켜면 쓰고 있는 포트에도 잡혀 버린다. 그러지 않는지 본다
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        port = other.getsockname()[1]
+        assert main_module._bind("127.0.0.1", port) is None
+
+
+def test_serve_on_bound_socket_answers_and_returns_0_when_stopped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    servers: list[uvicorn.Server] = []
+
+    class RecordedServer(uvicorn.Server):
+        def __init__(self, config: uvicorn.Config) -> None:
+            super().__init__(config)
+            servers.append(self)
+
+    monkeypatch.setattr(uvicorn, "Server", RecordedServer)
+    sock = main_module._bind("127.0.0.1", 0)
+    assert sock is not None
+    port = sock.getsockname()[1]
+    app = main_module.create_app(Settings(data_dir=tmp_path))
+    codes: list[int] = []
+    thread = threading.Thread(
+        target=lambda: codes.append(main_module._serve(app, sock, "127.0.0.1", port))
+    )
+    thread.start()
+    try:
+        # 바로 listen한 소켓이라 서버가 뜨기 전에 보낸 요청도 줄을 서다 답을 받는다
+        body = main_module._http_get(f"http://127.0.0.1:{port}/healthz", 10.0)
+        assert body is not None
+        assert json.loads(body) == {"status": "ok"}
+        assert main_module._is_this_app(f"http://127.0.0.1:{port}/") is True
+    finally:
+        for _ in range(100):
+            if servers:
+                break
+            threading.Event().wait(0.05)
+        servers[0].should_exit = True
+        thread.join(timeout=10)
+    assert codes == [0]

@@ -1,13 +1,18 @@
 """HTTP 진입점: 라우트, 입력 검사, market → engine 이어 붙이기, web/ 정적 파일 제공.
 
-python -m src.main          # 서버 켜기 (HOST, PORT 환경변수)
-python -m src.main --open   # 켜고 준비되면 브라우저 열기
+python -m src.main          # 서버 켜기 (HOST, PORT 환경변수). 포트를 쓰고 있으면 uvicorn이 오류로 끝낸다
+python -m src.main --open   # 켜고 준비되면 브라우저 열기. 포트를 쓰고 있을 때는 아키텍처 5절
+exe로 켜면 인자가 없어도 --open과 같다. --no-open이면 브라우저를 열지 않는다.
 """
 
 import asyncio
 import bisect
+import contextlib
+import http.client
+import json
 import logging
 import os
+import socket
 import sys
 import threading
 import time
@@ -59,11 +64,64 @@ from src.schemas import (
     YearOut,
 )
 
-ROOT = Path(__file__).resolve().parent.parent
-WEB_DIR = ROOT / "web"
+APP_TITLE = "적립식 백테스트"  # /openapi.json의 info.title. 이미 켜진 이 앱을 알아볼 때도 쓴다
+APP_DIR_NAME = "stock-backtesting"  # exe의 캐시 폴더 이름 (%LOCALAPPDATA% 아래)
+DEFAULT_PORT = 8010
+PORT_TRIES = 10  # 브라우저를 여는 실행이 해 보는 포트 수 (8010~8019)
 KST = timezone(timedelta(hours=9))  # "오늘"은 한국 날짜로 본다
 
+_SOURCE_DIR = Path(__file__).resolve().parent.parent  # 소스로 켰을 때의 저장소 폴더
+
 logger = logging.getLogger(__name__)
+
+
+# ---------- 설정과 폴더 ----------
+
+
+def _is_frozen() -> bool:
+    """PyInstaller로 묶은 exe로 켰나."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def bundle_dir() -> Path:
+    """묶음 폴더. 소스 실행은 저장소 폴더, exe는 켤 때 풀리는 임시 폴더(`sys._MEIPASS`)다.
+
+    web/처럼 읽기만 하는 파일을 여기서 찾는다. 임시 폴더는 exe를 끄면 지워지니 캐시는 두지 않는다.
+    """
+    unpacked = getattr(sys, "_MEIPASS", None)
+    if _is_frozen() and unpacked is not None:
+        return Path(unpacked)
+    return _SOURCE_DIR
+
+
+def resolve_data_dir(
+    data_dir: Path | None,
+    *,
+    frozen: bool,
+    root: Path,
+    exe_dir: Path,
+    local_appdata: Path | None,
+    home: Callable[[], Path],
+) -> Path:
+    """캐시 폴더 (아키텍처 5절).
+
+    DATA_DIR이 없으면 소스 실행은 root/data, exe는 %LOCALAPPDATA%/stock-backtesting이다.
+    절대 경로는 그대로, 상대 경로는 소스 실행이면 root, exe면 exe_dir 기준이다.
+    home은 exe이고 LOCALAPPDATA가 없을 때만 부른다.
+    """
+    if data_dir is not None:
+        if data_dir.is_absolute():
+            return data_dir
+        return (exe_dir if frozen else root) / data_dir
+    if not frozen:
+        return root / "data"
+    base = local_appdata if local_appdata is not None else home() / "AppData" / "Local"
+    return base / APP_DIR_NAME
+
+
+def _env_path(text: str | None) -> Path | None:
+    """경로 환경변수. 없거나 빈 글이면 None."""
+    return Path(text) if text else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,24 +129,35 @@ class Settings:
     """서버 설정. 기본값은 로컬 실행 기준이다 (아키텍처 5절)."""
 
     host: str = "127.0.0.1"
-    port: int = 8010
-    data_dir: Path = Path("data")
+    port: int = DEFAULT_PORT
+    data_dir: Path | None = None  # DATA_DIR. None이면 실행 방식에 따른 기본 자리
+    port_explicit: bool = False  # PORT를 직접 줬나. 줬으면 다른 포트로 넘어가지 않는다
+    local_appdata: Path | None = None  # LOCALAPPDATA. exe의 기본 캐시 자리
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Settings":
         """환경변수에서 설정을 읽는다. PORT가 1~65535 숫자가 아니면 ValueError."""
-        port_text = env.get("PORT", "8010")
+        port_text = env.get("PORT", str(DEFAULT_PORT))
         if not port_text.isdecimal() or not 0 < int(port_text) < 65536:
             raise ValueError(f"PORT는 1~65535 사이 숫자여야 합니다: {port_text!r}")
         return cls(
             host=env.get("HOST", "127.0.0.1"),
             port=int(port_text),
-            data_dir=Path(env.get("DATA_DIR", "data")),
+            data_dir=_env_path(env.get("DATA_DIR")),
+            port_explicit="PORT" in env,
+            local_appdata=_env_path(env.get("LOCALAPPDATA")),
         )
 
     def resolved_data_dir(self) -> Path:
-        """상대 경로면 저장소 폴더 기준으로 바꾼다. 어디서 켜도 같은 캐시를 쓴다."""
-        return self.data_dir if self.data_dir.is_absolute() else ROOT / self.data_dir
+        """캐시 폴더. 지금 실행 방식(소스·exe)을 보고 resolve_data_dir로 정한다."""
+        return resolve_data_dir(
+            self.data_dir,
+            frozen=_is_frozen(),
+            root=_SOURCE_DIR,
+            exe_dir=Path(sys.executable).parent,
+            local_appdata=self.local_appdata,
+            home=Path.home,
+        )
 
 
 class InputError(Exception):
@@ -678,7 +747,7 @@ def create_app(
             app.state.market = Market(settings.resolved_data_dir(), client)
             yield
 
-    app = FastAPI(title="적립식 백테스트", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title=APP_TITLE, version="0.1.0", lifespan=lifespan)
 
     @app.exception_handler(RequestValidationError)
     async def on_invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -736,40 +805,201 @@ def create_app(
             for h in hits
         ]
 
-    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+    app.mount("/", StaticFiles(directory=bundle_dir() / "web", html=True), name="web")
     return app
 
 
 app = create_app()
 
 
+# ---------- 켜기: 포트 고르기, 브라우저 열기 ----------
+
+
+@dataclass(frozen=True, slots=True)
+class Serve[S]:
+    """이 포트로 켠다. sock은 포트를 확인하면서 잡아 둔 소켓이다."""
+
+    port: int
+    sock: S
+
+
+@dataclass(frozen=True, slots=True)
+class AlreadyRunning:
+    """이 앱이 이 포트에 이미 켜져 있다. 하나 더 켜지 않고 브라우저만 연다."""
+
+    port: int
+
+
+@dataclass(frozen=True, slots=True)
+class PortBusy:
+    """해 본 포트를 모두 다른 프로그램이 쓰고 있다."""
+
+    ports: tuple[int, ...]
+
+
+def choose_port[S](
+    preferred: int,
+    *,
+    explicit: bool,
+    try_bind: Callable[[int], S | None],
+    is_ours: Callable[[int], bool],
+    tries: int = PORT_TRIES,
+) -> Serve[S] | AlreadyRunning | PortBusy:
+    """브라우저를 여는 실행이 쓸 포트를 정한다 (아키텍처 5절).
+
+    포트마다 먼저 잡아 보고, 못 잡으면 거기 켜진 것이 이 앱인지 묻는다.
+    PORT를 직접 줬으면(explicit) 그 포트만, 아니면 preferred부터 tries개를 차례로 본다.
+    """
+    last = preferred if explicit else min(preferred + tries - 1, 65535)
+    ports = tuple(range(preferred, last + 1))
+    for port in ports:
+        sock = try_bind(port)
+        if sock is not None:
+            return Serve(port=port, sock=sock)
+        if is_ours(port):
+            return AlreadyRunning(port=port)
+    return PortBusy(ports=ports)
+
+
+def wants_browser(argv: Sequence[str], *, frozen: bool) -> bool:
+    """브라우저를 여는 실행인가. `--open`이 있거나 exe면 열고, `--no-open`이 있으면 열지 않는다."""
+    return "--no-open" not in argv and ("--open" in argv or frozen)
+
+
+def _local_url(host: str, port: int) -> str:
+    """이 PC의 브라우저로 열 주소. 모든 주소로 듣는 HOST(0.0.0.0, ::)는 루프백으로 바꾼다."""
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    return f"http://[{host}]:{port}/" if ":" in host else f"http://{host}:{port}/"
+
+
+def _bind(host: str, port: int) -> socket.socket | None:
+    """포트를 잡고 바로 듣기 시작한 소켓. 못 잡으면 None.
+
+    Windows에서는 SO_REUSEADDR를 켜지 않는다. 켜면 같은 옵션을 켠 다른 프로그램의 포트에도 잡혀 버린다.
+    바로 listen하는 것은, 그사이 두 번째로 켠 실행이 이 앱인지 물을 때 거절 대신 줄을 서게 하려는 것이다.
+    """
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if sys.platform != "win32":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.listen()
+    except OSError as error:
+        sock.close()
+        logger.info("%d 포트를 잡지 못했습니다: %s", port, error)
+        return None
+    return sock
+
+
+def _http_get(url: str, timeout_s: float) -> bytes | None:
+    """이 PC의 서버에 GET을 보내 본문을 받는다. 답이 없거나 오류면 None.
+
+    프록시는 거치지 않는다 (Windows 프록시 설정이 127.0.0.1에도 걸리는 PC가 있다).
+    HTTP가 아닌 프로그램이 답하면 http.client.HTTPException이 나서 그것도 잡는다.
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout_s) as response:
+            body: bytes = response.read()
+    except (OSError, http.client.HTTPException):
+        return None
+    return body
+
+
+def _is_our_openapi(body: bytes) -> bool:
+    """/openapi.json 본문의 info.title이 이 앱의 제목인가."""
+    try:
+        document: object = json.loads(body.decode("utf-8"))
+    except ValueError:  # UTF-8이 아님, JSON이 아님
+        return False
+    info = document.get("info") if isinstance(document, dict) else None
+    return isinstance(info, dict) and info.get("title") == APP_TITLE
+
+
+def _is_this_app(url: str) -> bool:
+    """그 주소에 켜진 서버가 이 앱인가."""
+    body = _http_get(f"{url}openapi.json", 1.0)
+    return body is not None and _is_our_openapi(body)
+
+
 def _open_browser_when_ready(url: str, timeout_s: float = 30.0) -> None:
     """서버가 /healthz에 답하면 브라우저를 연다. 시간 안에 안 뜨면 그냥 끝낸다."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(f"{url}healthz", timeout=1):
-                webbrowser.open(url)
-                return
-        except OSError:
-            time.sleep(0.3)
+        if _http_get(f"{url}healthz", 1.0) is not None:
+            webbrowser.open(url)
+            return
+        time.sleep(0.3)
     logger.warning("서버가 %s초 안에 뜨지 않아 브라우저를 열지 않았습니다", timeout_s)
 
 
-def main(argv: list[str]) -> None:
-    """서버를 켠다. `--open`이 있으면 준비된 뒤 브라우저를 연다."""
+def _serve(app: FastAPI, sock: socket.socket, host: str, port: int) -> int:
+    """잡아 둔 소켓으로 서버를 켠다. 끄면 종료 코드를 돌려준다 (0: 정상, 3: 켜지 못함).
+
+    uvicorn은 시작(lifespan)에 실패하면 돌려주지 않고 SystemExit(3)을 낸다. exe 진입 파일(#83)은 그것도 받는다.
+    """
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
+    with contextlib.suppress(KeyboardInterrupt):  # Ctrl+C로 끈 것. uvicorn.run도 이렇게 끝낸다
+        server.run(sockets=[sock])
+    return 0 if server.started else 3
+
+
+def main(argv: Sequence[str]) -> int:
+    """서버를 켜고 종료 코드를 돌려준다.
+
+    브라우저를 여는 실행(`--open`, exe)은 포트를 먼저 고른다. 이 앱이 이미 켜져 있으면 브라우저만 열고 0,
+    쓸 포트가 없으면 1이다. 브라우저를 열지 않는 실행은 정한 포트로 uvicorn을 켠다.
+    """
     import uvicorn
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     settings = Settings.from_env(os.environ)
-    if "--open" in argv:
-        host = "127.0.0.1" if settings.host == "0.0.0.0" else settings.host
-        url = f"http://{host}:{settings.port}/"
-        threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port)
+    if not wants_browser(argv, frozen=_is_frozen()):
+        uvicorn.run(create_app(settings), host=settings.host, port=settings.port)
+        return 0
+
+    host = settings.host
+    choice = choose_port(
+        settings.port,
+        explicit=settings.port_explicit,
+        try_bind=lambda port: _bind(host, port),
+        is_ours=lambda port: _is_this_app(_local_url(host, port)),
+    )
+    if isinstance(choice, AlreadyRunning):
+        url = _local_url(host, choice.port)
+        logger.info("이 앱이 이미 %s 에 켜져 있어 브라우저만 엽니다", url)
+        webbrowser.open(url)
+        return 0
+    if isinstance(choice, PortBusy):
+        if settings.port_explicit:
+            logger.error(
+                "PORT로 준 %d 포트를 다른 프로그램이 쓰고 있습니다. "
+                "그 프로그램을 끄거나 PORT를 바꿔 주세요",
+                settings.port,
+            )
+        else:
+            logger.error(
+                "%d~%d 포트를 모두 다른 프로그램이 쓰고 있습니다. "
+                "그 프로그램을 끄거나 PORT 환경변수로 다른 포트를 주세요",
+                choice.ports[0],
+                choice.ports[-1],
+            )
+        return 1
+
+    url = _local_url(host, choice.port)
+    if choice.port != settings.port:
+        logger.info("%d 포트를 다른 프로그램이 써서 %d로 켭니다", settings.port, choice.port)
+    logger.info("주소: %s", url)
+    logger.info("캐시 폴더: %s", settings.resolved_data_dir())
+    logger.info("이 창을 닫으면 서버도 꺼집니다")
+    threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
+    return _serve(create_app(settings), choice.sock, host, choice.port)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))
