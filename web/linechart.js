@@ -263,8 +263,7 @@ export function lineChart(
 // ---------- 그래프 자리 ----------
 
 /** 못 불러올 때 안내의 앞부분. 뒤에 그 탭에서 대신 볼 수 있는 것을 붙인다. */
-export const MISSING_LEAD =
-  "그래프 도구(Chart.js)를 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.";
+export const MISSING_LEAD = "그래프 도구(Chart.js)를 불러오지 못했습니다. 새로고침해 주세요.";
 const LOADING = "그래프 도구를 불러오는 중입니다…";
 const FAILED = "그래프를 그리지 못했습니다. 새로고침한 뒤 다시 계산해 주세요.";
 
@@ -281,7 +280,7 @@ function drawWaiting() {
 }
 
 /**
- * Chart.js가 아직 없으면 안내를 두고 기다린다. index.html의 script는 async라 cdnjs가 늦거나 막혀도
+ * Chart.js가 아직 없으면 안내를 두고 기다린다. index.html의 script는 async라 늦거나 못 받아도
  * 화면은 먼저 뜬다. 실패하면 onerror가, 받았는데 Chart가 없으면 onload(index.html)와 여기서
  * data-failed를 단다. 리스너는 한 번만 건다.
  */
