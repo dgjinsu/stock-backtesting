@@ -10,15 +10,27 @@
 //     invested: { label, values, value } | null, aria, note }
 //   lines는 STRATEGY_KEYS 순서 중 series에 있고 숨기지 않은 전략, legend는 series에 있는 전략 전부.
 // 응답 묶음(strategyRequests)의 reply 모양: 연결 실패면 null, 아니면 { status, json }.
+// 며칠에 사면 좋았을까·언제 시작했어도? 모델 모양 (#67 설계 메모, 끝 "구현할 때 정한 것"·결정 보드 d79):
+//   anchorChart: null | { currency, missing, current, yTicks: [{ label, top }],
+//     points: [{ day, label, value, text, left, top, kind, current, title }],
+//     xTicks: [{ label, left }], aria }
+//     점은 값 있는 기준일만 ANCHOR_DAYS 순서, kind "low"|"high"|"", 점의 current는 boolean,
+//     그래프의 current는 지금 조건 기준일 숫자(그 점 값이 null이어도) 또는 null.
+//   startChart: null | { bars: [{ month, value, text, tone, left, width, top, height, title }],
+//     zeroTop, yTicks: [{ label, top }], xTicks: [{ label, left }], gains, losses, aria }
+//   좌표(left·top·width·height·zeroTop)는 0~1 비율을 소수 4자리로 반올림한 숫자이고 top은 0이 위다.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { sampledNote } from "../../web/chartdata.js";
 import { BUY_RULES, backtestBody } from "../../web/conditions.js";
-import { money } from "../../web/format.js";
+import { money, pct, price } from "../../web/format.js";
 import { basisText, refStaleAlert } from "../../web/results.js";
 import {
+  ANCHOR_DAYS,
+  ANCHOR_EMPTY,
+  ANCHOR_TITLE,
   INVESTED_LABEL,
   MA_CHOICES,
   STRATEGY_CHART_TITLE,
@@ -27,12 +39,21 @@ import {
   STRATEGY_LOADING,
   STRATEGY_NOTES,
   STRATEGY_TITLE,
+  START_EMPTY,
+  START_TITLE,
+  anchorChart,
+  anchorSubtitle,
+  anchorText,
   canStore,
+  dayLabel,
   failureOf,
   fractionalNote,
   methodCells,
   pickSymbol,
   refFetchedNote,
+  startChart,
+  startSubtitle,
+  startText,
   strategyBody,
   strategyCards,
   strategyChart,
@@ -42,6 +63,7 @@ import {
   strategyName,
   strategyRequests,
   strategyStale,
+  sweepNote,
 } from "../../web/strategydata.js";
 
 const MINUS = "−"; // U+2212 (format.js MINUS)
@@ -111,7 +133,8 @@ function chartSeries(strategies, amount) {
 
 /**
  * /api/strategy 응답 (상세 설계 4절 모양). 기본은 9-8 응답이고 strategies는 expected.json v2.strategies.
- * chart.series는 strategies로 채운다 (chartSeries). 바꿔 보기(#67)는 이 조각에서 읽지 않지만 응답 모양대로 채운다.
+ * chart.series는 strategies로 채운다 (chartSeries). 바꿔 보기는 v2.anchor_sweep·start_sweep이고
+ * result로 바꾼다 (#67).
  */
 function response({ params = {}, result = {}, strategies = {}, errors = [] } = {}) {
   const merged = { ...V2.strategies, ...strategies };
@@ -731,10 +754,7 @@ test("strategyChart: 일시금을 숨기면 선 4개, 범례는 5개 그대로�
 });
 
 test("strategyChart: 일시금을 숨겨도 투자금 선은 그대로", () => {
-  assert.deepEqual(
-    strategyChart(R98, new Set(["lump_sum"])).invested,
-    strategyChart(R98).invested,
-  );
+  assert.deepEqual(strategyChart(R98, new Set(["lump_sum"])).invested, strategyChart(R98).invested);
 });
 
 test("strategyChart: 다섯 전략을 모두 숨기면 선 0개, 범례는 모두 hidden, 투자금 선은 남는다", () => {
@@ -1205,3 +1225,872 @@ test("strategyRequests: select는 보내지 않는다", async () => {
   assert.equal(calls.length, 0);
   assert.equal(requests.saved(K200) ?? null, null);
 });
+
+// ---------- 며칠에 사면 좋았을까 · 언제 시작했어도? (#67) ----------
+
+/** 9-8 매수일 바꿔 보기 (expected.json v2.anchor_sweep, 1~28일과 말일 "31" 29개). */
+const ANCHOR_98 = V2.anchor_sweep;
+/** 9-8 시작 시점 바꿔 보기 (expected.json v2.start_sweep, 2021-12 ~ 2026-05 54개). */
+const START_98 = V2.start_sweep;
+/** 요약 탭 QLD (계산 규칙 7절 "매월 1일 200만원" 줄). 9-8과 매수일이 같다 (9-8 머리말). */
+const SUMMARY_QLD = EXPECTED.cases.find((c) => c.name === "월1일_200만원_5년").results.QLD;
+/** #63 재현: 25·26일은 그 기준일로 사는 날 환율이 없어 null (결정 d56). */
+const ANCHOR_63 = { ...ANCHOR_98, 25: null, 26: null };
+/**
+ * 화면 값(shownPrice)이 같은 가장 낮은·높은 점이 둘씩: 5일 $37.57(원값은 24일보다 크다),
+ * 2일 $38.27(원값은 15일보다 작다). 어느 원값으로 재도 차이는 1.8%다.
+ */
+const ANCHOR_TIES = { ...ANCHOR_98, 2: 38.2651, 5: 37.5749 };
+/** 29개 기준일 모두 1일 값. */
+const ANCHOR_SAME = Object.fromEntries(Object.keys(ANCHOR_98).map((k) => [k, ANCHOR_98["1"]]));
+/** 화면 값은 모두 $37.97이고 원래 값은 37.9712 ~ 37.9742로 조금씩 다르다 (PR #86 리뷰). */
+const ANCHOR_NEAR_SAME = Object.fromEntries(
+  Object.keys(ANCHOR_98).map((k, i) => [k, 37.9712 + (i % 4) * 0.001]),
+);
+/** 24일만 값이 있다. */
+const ANCHOR_ONLY_24 = Object.fromEntries(
+  Object.keys(ANCHOR_98).map((k) => [k, k === "24" ? ANCHOR_98["24"] : null]),
+);
+/** 29개 기준일 모두 null. */
+const ANCHOR_ALL_NULL = Object.fromEntries(Object.keys(ANCHOR_98).map((k) => [k, null]));
+
+/** anchor_sweep(과 params)만 바꾼 9-8 응답. */
+function anchorOf(sweep, params = {}) {
+  return response({ params, result: { anchor_sweep: sweep } });
+}
+
+/** start_sweep(과 params)만 바꾼 9-8 응답. */
+function startOf(sweep, params = {}) {
+  return response({ params, result: { start_sweep: sweep } });
+}
+
+/** 9-8 start_sweep 값을 f(값, 달)로 바꾼 사본 (키 순서는 그대로). */
+function mapStart(f) {
+  return Object.fromEntries(Object.entries(START_98).map(([k, v]) => [k, f(v, k)]));
+}
+
+/** 소수 4자리 반올림 (설계 메모 "좌표는 0~1 비율(소수 4자리)"). */
+function round4(x) {
+  return Math.round(x * 1e4) / 1e4;
+}
+
+/** 좌표 하나: 0~1 숫자이고 소수 4자리로 반올림돼 있다 (−0도 0으로 본다, 퍼센트 글자가 같다). */
+function assertRatio(value, name) {
+  assert.equal(typeof value, "number", `${name}가 숫자가 아니다`);
+  assert.ok(value >= 0 && value <= 1, `${name} = ${value}가 0~1 밖이다`);
+  assert.ok(Number(value.toFixed(4)) === value, `${name} = ${value}가 소수 4자리가 아니다`);
+}
+
+/** 좌표가 0이다 (−0도 0으로 본다). */
+function assertZero(value, name) {
+  assert.ok(value === 0, `${name} = ${value}가 0이 아니다`);
+}
+
+/** 기준일 day의 점. */
+function pointOf(chart, day) {
+  const point = chart.points.find((p) => p.day === day);
+  assert.ok(point, `${day}일 점이 없다`);
+  return point;
+}
+
+/** 시작 달 month의 막대. */
+function barOf(chart, month) {
+  const bar = chart.bars.find((b) => b.month === month);
+  assert.ok(bar, `${month} 막대가 없다`);
+  return bar;
+}
+
+/** kind가 있는 점: { 15: "high", 24: "low" }. */
+function kindsOf(chart) {
+  return Object.fromEntries(chart.points.filter((p) => p.kind).map((p) => [p.day, p.kind]));
+}
+
+/** 큰 점(current true)인 기준일들. */
+function currentDays(chart) {
+  return chart.points.filter((p) => p.current).map((p) => p.day);
+}
+
+/** 위에서 아래로 놓인 눈금 글 (top 오름차순). */
+function labelsTopDown(ticks) {
+  return [...ticks].sort((a, b) => a.top - b.top).map((t) => t.label);
+}
+
+/** 이름이 label인 눈금. */
+function tickOf(ticks, label) {
+  const tick = ticks.find((t) => t.label === label);
+  assert.ok(tick, `${label} 눈금이 없다`);
+  return tick;
+}
+
+// ----- 상수와 부제 -----
+
+test("ANCHOR_TITLE·START_TITLE: 두 묶음 제목 (시안 v2 전략 비교)", () => {
+  assert.equal(ANCHOR_TITLE, "며칠에 사면 좋았을까");
+  assert.equal(START_TITLE, "언제 시작했어도?");
+});
+
+test("ANCHOR_DAYS: 1~28일과 말일(31) 29개, 오름차순", () => {
+  assert.deepEqual(ANCHOR_DAYS, [...Array.from({ length: 28 }, (_, i) => i + 1), 31]);
+});
+
+test("ANCHOR_DAYS: 9-8 anchor_sweep 키와 같다 (상세 설계 4절 키 29개)", () => {
+  assert.deepEqual(ANCHOR_DAYS.map(String), Object.keys(ANCHOR_98));
+});
+
+test("ANCHOR_EMPTY·START_EMPTY: 점·막대가 없을 때 글 (설계 메모, 이슈)", () => {
+  assert.equal(ANCHOR_EMPTY, "29개 기준일 모두 값이 없어 그릴 점이 없습니다.");
+  assert.equal(START_EMPTY, "시작할 달이 없습니다 (끝날짜가 든 달의 6개월 전 달까지만 봅니다).");
+});
+
+const DAY_LABELS = [
+  { day: 1, want: "1일" },
+  { day: 24, want: "24일" },
+  { day: 28, want: "28일" },
+  { day: 31, want: "말일" },
+];
+
+for (const { day, want } of DAY_LABELS) {
+  test(`dayLabel: ${day} → '${want}'`, () => {
+    assert.equal(dayLabel(day), want);
+  });
+}
+
+test("anchorSubtitle: 9-8은 'QLD · 매월 1일 ~ 28일, 말일에 각각 샀을 때의 평단가'", () => {
+  assert.equal(anchorSubtitle(R98), "QLD · 매월 1일 ~ 28일, 말일에 각각 샀을 때의 평단가");
+});
+
+test("anchorSubtitle: 요청이 매주여도 매월이고 (9-7은 늘 매월), 종목은 응답 종목", () => {
+  const weekly = { freq: "weekly", anchor: 0 };
+  assert.equal(anchorSubtitle(anchorOf(ANCHOR_98, weekly)), anchorSubtitle(R98));
+  assert.equal(
+    anchorSubtitle({ ...KS, params: { ...KS.params, ...weekly } }),
+    "005930.KS · 매월 1일 ~ 28일, 말일에 각각 샀을 때의 평단가",
+  );
+});
+
+test("startSubtitle: 9-8은 '그 달부터 지금까지 매월 1일 200만원을 샀다면, 지금 수익률'", () => {
+  assert.equal(startSubtitle(R98), "그 달부터 지금까지 매월 1일 200만원을 샀다면, 지금 수익률");
+});
+
+/** 부제의 주기·금액은 지금 요청(params)대로 (이슈 "지금 주기로 쓴다"). 금액 글은 format.js money. */
+const START_SUBTITLE_CASES = [
+  {
+    id: "매주 월요일 $500.00 (금액 뒤 '를')",
+    params: { freq: "weekly", anchor: 0, amount: 500, currency: "USD" },
+    want: `그 달부터 지금까지 매주 월요일 ${money(500, "USD")}를 샀다면, 지금 수익률`,
+  },
+  {
+    id: "매일 200만원",
+    params: { freq: "daily", anchor: null },
+    want: "그 달부터 지금까지 매일 200만원을 샀다면, 지금 수익률",
+  },
+  {
+    id: "매월 말일 200만원",
+    params: { anchor: 31 },
+    want: "그 달부터 지금까지 매월 말일 200만원을 샀다면, 지금 수익률",
+  },
+];
+
+for (const { id, params, want } of START_SUBTITLE_CASES) {
+  test(`startSubtitle: 주기·금액은 응답 params대로, ${id}`, () => {
+    assert.equal(startSubtitle(startOf(START_98, params)), want);
+  });
+}
+
+test("sweepNote: 정수 주만이면 두 바꿔 보기 안내 (docs/4 4절, 이슈)", () => {
+  assert.equal(
+    sweepNote({ ...PARAMS, fractional: false }),
+    "며칠에·언제 시작은 정수 주만으로, 전략 카드는 소수점 매수로 계산했습니다",
+  );
+});
+
+test("sweepNote: 소수점 매수이거나 fractional이 없으면 null", () => {
+  assert.equal(sweepNote(PARAMS), null);
+  const rest = { ...PARAMS };
+  delete rest.fractional;
+  assert.equal(sweepNote(rest), null);
+});
+
+// ----- 며칠에 사면 좋았을까: 9-8 점그래프 -----
+
+test("anchorChart: 9-8은 점 29개가 ANCHOR_DAYS 순서", () => {
+  const chart = anchorChart(R98);
+  assert.equal(chart.points.length, 29);
+  assert.deepEqual(
+    chart.points.map((p) => p.day),
+    ANCHOR_DAYS,
+  );
+});
+
+test("anchorChart: 점 value는 anchor_sweep 값, label은 dayLabel, text는 종목 통화 price", () => {
+  const chart = anchorChart(R98);
+  for (const point of chart.points) {
+    assert.equal(point.value, ANCHOR_98[String(point.day)], `${point.day}일 value`);
+    assert.equal(point.label, dayLabel(point.day), `${point.day}일 label`);
+    assert.equal(point.text, price(point.value, "USD"), `${point.day}일 text`);
+  }
+  assert.equal(chart.currency, "USD");
+});
+
+test("anchorChart: 점 title은 '24일: 평단가 $37.57', 말일은 '말일: 평단가 $37.95' (d57)", () => {
+  const chart = anchorChart(R98);
+  assert.equal(pointOf(chart, 24).title, "24일: 평단가 $37.57");
+  assert.equal(pointOf(chart, 15).title, "15일: 평단가 $38.27");
+  assert.equal(pointOf(chart, 31).title, "말일: 평단가 $37.95");
+  for (const p of chart.points) assert.equal(p.title, `${p.label}: 평단가 ${p.text}`);
+});
+
+test("anchorChart: 점 글·통화는 종목 통화(result.currency)다 (005930.KS는 원)", () => {
+  const chart = anchorChart(KS);
+  assert.equal(chart.currency, "KRW");
+  assert.equal(pointOf(chart, 24).text, price(ANCHOR_98["24"], "KRW"));
+});
+
+test("anchorChart: 점 left는 (ANCHOR_DAYS index + 0.5) / 29 (1일 0.0172, 말일 0.9828)", () => {
+  const chart = anchorChart(R98);
+  assert.equal(pointOf(chart, 1).left, 0.0172);
+  assert.equal(pointOf(chart, 24).left, 0.8103);
+  assert.equal(pointOf(chart, 31).left, 0.9828);
+  chart.points.forEach((p, i) => assert.equal(p.left, round4((i + 0.5) / 29), `${p.day}일 left`));
+});
+
+test("anchorChart: 9-8 점·눈금 좌표는 모두 0~1, 소수 4자리 숫자", () => {
+  const chart = anchorChart(R98);
+  for (const p of chart.points) {
+    assertRatio(p.left, `${p.day}일 left`);
+    assertRatio(p.top, `${p.day}일 top`);
+  }
+  for (const t of chart.yTicks) assertRatio(t.top, `세로 눈금 ${t.label} top`);
+  for (const t of chart.xTicks) assertRatio(t.left, `가로 눈금 ${t.label} left`);
+});
+
+test("anchorChart: 9-8 가장 낮은 24일은 kind low, 가장 높은 15일은 kind high, 나머지는 ''", () => {
+  const chart = anchorChart(R98);
+  assert.deepEqual(kindsOf(chart), { 15: "high", 24: "low" });
+  for (const p of chart.points) assert.ok(["low", "high", ""].includes(p.kind), `${p.day}일 kind`);
+});
+
+test("anchorChart: 9-8 가장 낮은 점 top 0.9167, 가장 높은 점 top 0.0833 (위아래 10% 여백)", () => {
+  const chart = anchorChart(R98);
+  assert.equal(pointOf(chart, 24).top, 0.9167); // 11/12
+  assert.equal(pointOf(chart, 15).top, 0.0833); // 1/12
+});
+
+test("anchorChart: top은 0이 위라서 평단가가 높을수록 작다", () => {
+  const chart = anchorChart(R98);
+  const byValue = [...chart.points].sort((a, b) => a.value - b.value);
+  for (let i = 1; i < byValue.length; i += 1) {
+    const [lower, higher] = [byValue[i - 1], byValue[i]];
+    assert.ok(higher.top <= lower.top, `${higher.day}일이 ${lower.day}일보다 아래다`);
+  }
+});
+
+test("anchorChart: 9-8 세로 눈금은 위에서 아래로 $38.20 $38.00 $37.80 $37.60", () => {
+  assert.deepEqual(labelsTopDown(anchorChart(R98).yTicks), [
+    "$38.20",
+    "$38.00",
+    "$37.80",
+    "$37.60",
+  ]);
+});
+
+test("anchorChart: 9-8 점은 세로 눈금 사이 제자리 (1일 $37.97은 $38.00과 $37.80 사이)", () => {
+  const chart = anchorChart(R98);
+  const top = (label) => tickOf(chart.yTicks, label).top;
+  assert.ok(pointOf(chart, 15).top < top("$38.20"), "15일 $38.27은 $38.20 위");
+  assert.ok(top("$38.00") < pointOf(chart, 1).top, "1일 $37.97은 $38.00 아래");
+  assert.ok(pointOf(chart, 1).top < top("$37.80"), "1일 $37.97은 $37.80 위");
+  assert.ok(top("$37.60") < pointOf(chart, 24).top, "24일 $37.57은 $37.60 아래");
+});
+
+test("anchorChart: 9-8 가로 눈금은 1일·5일·10일·15일·20일·25일·말일, left는 그 기준일 점 left", () => {
+  const chart = anchorChart(R98);
+  assert.deepEqual(
+    chart.xTicks.map((t) => t.label),
+    ["1일", "5일", "10일", "15일", "20일", "25일", "말일"],
+  );
+  const days = [1, 5, 10, 15, 20, 25, 31];
+  chart.xTicks.forEach((t, i) => assert.equal(t.left, pointOf(chart, days[i]).left, t.label));
+});
+
+test("anchorChart: 9-8 지금 조건은 1일 (그래프 current 1, 큰 점은 1일 하나, 점 current는 boolean)", () => {
+  const chart = anchorChart(R98);
+  assert.equal(chart.current, 1);
+  assert.deepEqual(currentDays(chart), [1]);
+  for (const p of chart.points) assert.equal(typeof p.current, "boolean", `${p.day}일 current`);
+});
+
+test("anchorChart: 큰 점 1일 $37.97은 요약 탭 QLD 평단가와 같다 (7절)", () => {
+  const big = anchorChart(R98).points.find((p) => p.current);
+  assert.equal(big.value, SUMMARY_QLD.avg_cost_asset);
+  assert.equal(big.text, price(SUMMARY_QLD.avg_cost_asset, "USD"));
+  assert.equal(big.text, "$37.97");
+});
+
+test("anchorChart: 9-8 aria는 종목, 가장 낮은·높은 점, 지금 조건 점", () => {
+  assert.equal(
+    anchorChart(R98).aria,
+    "QLD 기준일별 평단가 그래프. 가장 낮은 24일 $37.57, 가장 높은 15일 $38.27, 지금 조건 1일 $37.97.",
+  );
+});
+
+test("anchorText: 9-8은 이슈 글 그대로 (가장 낮은 24일·가장 높은 15일, 차이 1.8%, 큰 점 1일)", () => {
+  assert.equal(
+    anchorText(R98),
+    "가장 낮은 평단가는 24일 $37.57, 가장 높은 평단가는 15일 $38.27입니다. 차이는 1.8%입니다. " +
+      "큰 점이 지금 조건(1일)입니다.",
+  );
+});
+
+test("anchorText: 차이는 가장 높은 평단가 ÷ 가장 낮은 평단가 − 1 (100과 110.5면 10.5%, PR #86 리뷰)", () => {
+  // 가장 높은 값으로 나누면 9.5%라 분모가 바뀌면 갈린다
+  const sweep = Object.fromEntries(ANCHOR_DAYS.map((d) => [String(d), 105]));
+  sweep["5"] = 100;
+  sweep["15"] = 110.5;
+  assert.match(anchorText(anchorOf(sweep)), /차이는 10\.5%입니다\./);
+});
+
+// ----- 며칠에 사면 좋았을까: 지금 조건 -----
+
+/** 지금 조건이 매월 1~28일·말일이 아닌 요청 (결정 d67). 매주 화요일은 anchor 1이지만 매월 1일이 아니다. */
+const NOT_IN_SWEEP_CASES = [
+  { id: "매주 월요일", params: { freq: "weekly", anchor: 0 }, freq: "매주 월요일" },
+  { id: "매주 화요일 (anchor 1)", params: { freq: "weekly", anchor: 1 }, freq: "매주 화요일" },
+  { id: "매일", params: { freq: "daily", anchor: null }, freq: "매일" },
+  { id: "매월 29일", params: { anchor: 29 }, freq: "매월 29일" },
+  { id: "매월 30일", params: { anchor: 30 }, freq: "매월 30일" },
+];
+
+for (const { id, params } of NOT_IN_SWEEP_CASES) {
+  test(`anchorChart: ${id} 요청은 그래프 current null이고 큰 점이 없다`, () => {
+    const chart = anchorChart(anchorOf(ANCHOR_98, params));
+    assert.equal(chart.current, null);
+    assert.deepEqual(currentDays(chart), []);
+    assert.equal(chart.points.length, 29);
+    assert.deepEqual(kindsOf(chart), { 15: "high", 24: "low" });
+  });
+}
+
+test("anchorChart: 매주 월요일 aria도 가장 낮은·높은 점으로 시작한다", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_98, { freq: "weekly", anchor: 0 }));
+  const head = "QLD 기준일별 평단가 그래프. 가장 낮은 24일 $37.57, 가장 높은 15일 $38.27";
+  assert.ok(chart.aria.startsWith(head), chart.aria);
+});
+
+test("anchorChart: 지금 조건 24일이면 가장 낮은 점이 큰 점 (kind low이고 current true)", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_98, { anchor: 24 }));
+  assert.equal(chart.current, 24);
+  assert.deepEqual(currentDays(chart), [24]);
+  assert.equal(pointOf(chart, 24).kind, "low");
+  assert.ok(chart.aria.endsWith("지금 조건 24일 $37.57."), chart.aria);
+});
+
+test("anchorChart: 지금 조건 말일(31)이면 말일 점이 큰 점", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_98, { anchor: 31 }));
+  assert.equal(chart.current, 31);
+  assert.deepEqual(currentDays(chart), [31]);
+  assert.equal(pointOf(chart, 31).kind, "");
+});
+
+// ----- 며칠에 사면 좋았을까: null 점 (#63 재현, 결정 d56) -----
+
+test("anchorChart: #63 재현(25·26일 null)은 점 27개이고 25·26일이 없다", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_63));
+  assert.equal(chart.points.length, 27);
+  assert.deepEqual(
+    chart.points.map((p) => p.day),
+    ANCHOR_DAYS.filter((d) => d !== 25 && d !== 26),
+  );
+});
+
+test("anchorChart: #63 재현에서 남은 점의 left·top·kind는 9-8과 같다 (null이 있어도 자리 그대로)", () => {
+  const full = anchorChart(R98);
+  const chart = anchorChart(anchorOf(ANCHOR_63));
+  for (const p of chart.points) {
+    const q = pointOf(full, p.day);
+    assert.deepEqual([p.left, p.top, p.kind], [q.left, q.top, q.kind], `${p.day}일`);
+  }
+  assert.equal(pointOf(chart, 27).left, 0.9138); // ANCHOR_DAYS index 26
+});
+
+test("anchorChart: #63 재현에서도 눈금은 9-8과 같다 (가로 눈금 25일 그대로)", () => {
+  const full = anchorChart(R98);
+  const chart = anchorChart(anchorOf(ANCHOR_63));
+  assert.deepEqual(chart.xTicks, full.xTicks);
+  assert.deepEqual(chart.yTicks, full.yTicks);
+});
+
+test("anchorChart: #63 재현 aria 끝에 ' 값이 없는 기준일 2개.'", () => {
+  assert.equal(
+    anchorChart(anchorOf(ANCHOR_63)).aria,
+    "QLD 기준일별 평단가 그래프. 가장 낮은 24일 $37.57, 가장 높은 15일 $38.27, " +
+      "지금 조건 1일 $37.97. 값이 없는 기준일 2개.",
+  );
+});
+
+test("anchorChart: 지금 조건 25일이 null이면 그래프 current는 25지만 큰 점이 없다", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_63, { anchor: 25 }));
+  assert.equal(chart.current, 25);
+  assert.deepEqual(currentDays(chart), []);
+});
+
+// ----- 며칠에 사면 좋았을까: 같은 값·점 하나·점 없음 -----
+
+test("anchorChart: 화면 값이 같은 가장 낮은·높은 점은 모두 칠한다 (5일·24일 low, 2일·15일 high)", () => {
+  assert.deepEqual(kindsOf(anchorChart(anchorOf(ANCHOR_TIES))), {
+    2: "high",
+    5: "low",
+    15: "high",
+    24: "low",
+  });
+});
+
+test("anchorChart: 29개 모두 같은 값이면 kind는 모두 ''이고 top은 모두 같은 0~1 값", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_SAME));
+  assert.equal(chart.points.length, 29);
+  assert.deepEqual(kindsOf(chart), {});
+  for (const p of chart.points) assertRatio(p.top, `${p.day}일 top`);
+  assert.equal(new Set(chart.points.map((p) => p.top)).size, 1);
+  assert.deepEqual(currentDays(chart), [1]);
+});
+
+test("anchorChart: 화면 값만 같고 원래 값이 조금씩 달라도 점 높이는 하나, 눈금이 있다 (PR #86)", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_NEAR_SAME));
+  assert.deepEqual(kindsOf(chart), {});
+  assert.equal(new Set(chart.points.map((p) => p.top)).size, 1);
+  assert.ok(chart.yTicks.length > 0, "세로 눈금이 비었다");
+  assert.equal(chart.points[0].top, anchorChart(anchorOf(ANCHOR_SAME)).points[0].top);
+});
+
+test("anchorChart: 값 있는 점이 하나면 그 점만, kind '', 좌표는 0~1", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_ONLY_24, { anchor: 24 }));
+  assert.equal(chart.points.length, 1);
+  const only = pointOf(chart, 24);
+  assert.equal(only.kind, "");
+  assert.equal(only.current, true);
+  assert.equal(only.left, 0.8103);
+  assertRatio(only.top, "24일 top");
+});
+
+test("anchorChart: 값 있는 점이 하나이고 지금 조건 1일이 null이면 그래프 current 1, 큰 점 없음", () => {
+  const chart = anchorChart(anchorOf(ANCHOR_ONLY_24));
+  assert.equal(chart.current, 1);
+  assert.deepEqual(currentDays(chart), []);
+});
+
+const ANCHOR_NONE_CASES = [
+  { id: "29개 모두 null", sweep: ANCHOR_ALL_NULL },
+  { id: "anchor_sweep {}", sweep: {} },
+];
+
+for (const { id, sweep } of ANCHOR_NONE_CASES) {
+  test(`anchorChart·anchorText: ${id}이면 그래프 null, 글은 ANCHOR_EMPTY`, () => {
+    const reply = anchorOf(sweep);
+    assert.equal(anchorChart(reply), null);
+    assert.equal(anchorText(reply), ANCHOR_EMPTY);
+  });
+}
+
+// ----- 며칠에 사면 좋았을까: 글 (이슈, 결정 d67·d79) -----
+
+const LOW_HIGH_98 =
+  "가장 낮은 평단가는 24일 $37.57, 가장 높은 평단가는 15일 $38.27입니다. 차이는 1.8%입니다.";
+
+const ANCHOR_TEXT_CASES = [
+  {
+    id: "지금 조건 매월 24일 (가장 낮은 점)",
+    sweep: ANCHOR_98,
+    params: { anchor: 24 },
+    want: `${LOW_HIGH_98} 큰 점이 지금 조건(24일)입니다.`,
+  },
+  {
+    id: "지금 조건 매월 말일",
+    sweep: ANCHOR_98,
+    params: { anchor: 31 },
+    want: `${LOW_HIGH_98} 큰 점이 지금 조건(말일)입니다.`,
+  },
+  ...NOT_IN_SWEEP_CASES.map(({ id, params, freq }) => ({
+    id: `지금 조건 ${id}, 큰 점 없음 안내 (결정 d67)`,
+    sweep: ANCHOR_98,
+    params,
+    want: `${LOW_HIGH_98} 지금 조건(${freq})은 매월 1~28일·말일 가운데 하나가 아니라 큰 점이 없습니다.`,
+  })),
+  {
+    id: "#63 재현 25·26일 null, 매월 1일",
+    sweep: ANCHOR_63,
+    params: {},
+    want: `${LOW_HIGH_98} 큰 점이 지금 조건(1일)입니다. 2개 기준일은 값이 없습니다.`,
+  },
+  {
+    id: "#63 재현, 지금 조건 매월 25일이 null",
+    sweep: ANCHOR_63,
+    params: { anchor: 25 },
+    want:
+      `${LOW_HIGH_98} 지금 조건(매월 25일)은 값이 없어 큰 점이 없습니다. ` +
+      "2개 기준일은 값이 없습니다.",
+  },
+  {
+    id: "#63 재현, 매주 월요일",
+    sweep: ANCHOR_63,
+    params: { freq: "weekly", anchor: 0 },
+    want:
+      `${LOW_HIGH_98} 지금 조건(매주 월요일)은 매월 1~28일·말일 가운데 하나가 아니라 ` +
+      "큰 점이 없습니다. 2개 기준일은 값이 없습니다.",
+  },
+  {
+    id: "화면 값이 같은 가장 낮은·높은 점이 둘씩",
+    sweep: ANCHOR_TIES,
+    params: {},
+    want:
+      "가장 낮은 평단가는 5일·24일 $37.57, 가장 높은 평단가는 2일·15일 $38.27입니다. " +
+      "차이는 1.8%입니다. 큰 점이 지금 조건(1일)입니다.",
+  },
+  {
+    id: "29개 모두 같은 값",
+    sweep: ANCHOR_SAME,
+    params: {},
+    want: "29개 기준일의 평단가가 모두 $37.97로 같습니다. 큰 점이 지금 조건(1일)입니다.",
+  },
+  {
+    id: "화면 값만 모두 같음 (37.9712 ~ 37.9743)",
+    sweep: ANCHOR_NEAR_SAME,
+    params: {},
+    want: "29개 기준일의 평단가가 모두 $37.97로 같습니다. 큰 점이 지금 조건(1일)입니다.",
+  },
+  {
+    id: "값 있는 점 하나 (24일), 지금 조건 매월 24일",
+    sweep: ANCHOR_ONLY_24,
+    params: { anchor: 24 },
+    want:
+      "값이 있는 기준일은 24일 하나뿐입니다 (평단가 $37.57). 큰 점이 지금 조건(24일)입니다. " +
+      "28개 기준일은 값이 없습니다.",
+  },
+  {
+    id: "값 있는 점 하나 (24일), 지금 조건 매월 1일은 null",
+    sweep: ANCHOR_ONLY_24,
+    params: {},
+    want:
+      "값이 있는 기준일은 24일 하나뿐입니다 (평단가 $37.57). " +
+      "지금 조건(매월 1일)은 값이 없어 큰 점이 없습니다. 28개 기준일은 값이 없습니다.",
+  },
+];
+
+for (const { id, sweep, params, want } of ANCHOR_TEXT_CASES) {
+  test(`anchorText: ${id}`, () => {
+    assert.equal(anchorText(anchorOf(sweep, params)), want);
+  });
+}
+
+// ----- 언제 시작했어도?: 9-8 막대 -----
+
+test("startChart: 9-8은 막대 54개, 2021-12 ~ 2026-05 오름차순", () => {
+  const chart = startChart(R98);
+  assert.equal(chart.bars.length, 54);
+  assert.deepEqual(
+    chart.bars.map((b) => b.month),
+    Object.keys(START_98),
+  );
+  assert.equal(chart.bars[0].month, "2021-12");
+  assert.equal(chart.bars.at(-1).month, "2026-05");
+});
+
+test("startChart: 9-8 첫 막대 +88.19%는 요약 탭 QLD 수익률과 같다 (7절)", () => {
+  const first = startChart(R98).bars[0];
+  assert.equal(first.value, SUMMARY_QLD.return_pct);
+  assert.equal(first.text, pct(SUMMARY_QLD.return_pct));
+  assert.equal(first.text, "+88.19%");
+});
+
+test("startChart: 9-8 2025-03 +0.82%, 2025-04 −0.71%, 2026-05 −23.82%, text는 pct 2자리", () => {
+  const chart = startChart(R98);
+  assert.equal(barOf(chart, "2025-03").text, "+0.82%");
+  assert.equal(barOf(chart, "2025-04").text, `${MINUS}0.71%`);
+  assert.equal(barOf(chart, "2026-05").text, `${MINUS}23.82%`);
+  for (const b of chart.bars) {
+    assert.equal(b.value, START_98[b.month], `${b.month} value`);
+    assert.equal(b.text, pct(START_98[b.month]), `${b.month} text`);
+  }
+});
+
+test("startChart: 막대 title은 '2025-03 시작: 수익률 +0.82%' (XIRR 없음, d57)", () => {
+  const chart = startChart(R98);
+  assert.equal(barOf(chart, "2025-03").title, "2025-03 시작: 수익률 +0.82%");
+  assert.equal(barOf(chart, "2025-04").title, `2025-04 시작: 수익률 ${MINUS}0.71%`);
+  for (const b of chart.bars) assert.equal(b.title, `${b.month} 시작: 수익률 ${b.text}`);
+});
+
+test("startChart: 9-8 이익 40개·원금 아래 14개, tone은 앞 40개 pos·뒤 14개 neg", () => {
+  const chart = startChart(R98);
+  assert.equal(chart.gains, 40);
+  assert.equal(chart.losses, 14);
+  assert.deepEqual(
+    chart.bars.map((b) => b.tone),
+    [...Array(40).fill("pos"), ...Array(14).fill("neg")],
+  );
+});
+
+test("startChart: 막대 left = (i + 0.12) / n, width = 0.76 / n (소수 4자리)", () => {
+  const chart = startChart(R98);
+  assert.equal(chart.bars[0].left, 0.0022);
+  assert.equal(chart.bars[0].width, 0.0141);
+  assert.equal(chart.bars.at(-1).left, 0.9837);
+  chart.bars.forEach((b, i) => {
+    assert.equal(b.left, round4((i + 0.12) / 54), `${b.month} left`);
+    assert.equal(b.width, round4(0.76 / 54), `${b.month} width`);
+  });
+});
+
+test("startChart: 9-8 막대·눈금 좌표와 zeroTop은 모두 0~1, 소수 4자리 숫자", () => {
+  const chart = startChart(R98);
+  assertRatio(chart.zeroTop, "zeroTop");
+  for (const b of chart.bars) {
+    for (const key of ["left", "width", "top", "height"]) assertRatio(b[key], `${b.month} ${key}`);
+  }
+  for (const t of chart.yTicks) assertRatio(t.top, `세로 눈금 ${t.label} top`);
+  for (const t of chart.xTicks) assertRatio(t.left, `가로 눈금 ${t.label} left`);
+});
+
+test("startChart: 9-8 세로 눈금은 위에서 아래로 +100% ~ −25%, zeroTop 0.8", () => {
+  const chart = startChart(R98);
+  assert.deepEqual(labelsTopDown(chart.yTicks), [
+    "+100%",
+    "+75%",
+    "+50%",
+    "+25%",
+    "0%",
+    `${MINUS}25%`,
+  ]);
+  assert.equal(chart.zeroTop, 0.8);
+  assert.equal(tickOf(chart.yTicks, "0%").top, chart.zeroTop);
+  assertZero(tickOf(chart.yTicks, "+100%").top, "+100% 눈금 top");
+  assert.equal(tickOf(chart.yTicks, `${MINUS}25%`).top, 1);
+});
+
+test("startChart: 양수 막대는 바닥이 zeroTop, 음수 막대는 top이 zeroTop (9-8 54개)", () => {
+  const chart = startChart(R98);
+  for (const b of chart.bars) {
+    if (b.value >= 0) assert.equal(round4(b.top + b.height), chart.zeroTop, b.month);
+    else assert.equal(b.top, chart.zeroTop, b.month);
+    assert.ok(b.height > 0, `${b.month} height`);
+  }
+});
+
+test("startChart: 9-8 막대 top·height (−25%~+100%에서 2021-12, 2025-03, 2025-04, 2026-05)", () => {
+  const chart = startChart(R98);
+  const box = (month) => {
+    const b = barOf(chart, month);
+    return { top: b.top, height: b.height };
+  };
+  assert.deepEqual(box("2021-12"), { top: 0.0945, height: 0.7055 });
+  assert.deepEqual(box("2025-03"), { top: 0.7934, height: 0.0066 });
+  assert.deepEqual(box("2025-04"), { top: 0.8, height: 0.0057 });
+  assert.deepEqual(box("2026-05"), { top: 0.8, height: 0.1906 });
+});
+
+test("startChart: 9-8 가로 눈금은 1월 막대마다 연도 2022~2026, left는 그 1월 막대 띠 안", () => {
+  const chart = startChart(R98);
+  assert.deepEqual(
+    chart.xTicks.map((t) => t.label),
+    ["2022", "2023", "2024", "2025", "2026"],
+  );
+  const months = Object.keys(START_98);
+  for (const t of chart.xTicks) {
+    const i = months.indexOf(`${t.label}-01`);
+    const inBand = t.left >= round4(i / 54) && t.left <= round4((i + 1) / 54);
+    assert.ok(inBand, `${t.label} left ${t.left}`);
+  }
+});
+
+test("startChart: 9-8 aria는 종목, 기간, 이익·원금 아래 달 수, 가장 나쁜 시작", () => {
+  assert.equal(
+    startChart(R98).aria,
+    "QLD 시작 달별 지금 수익률 막대그래프. 2021-12 ~ 2026-05 54개월 중 이익 40개월, " +
+      `원금 아래 14개월. 가장 나쁜 시작 2026-05 ${MINUS}23.82%.`,
+  );
+});
+
+// ----- 언제 시작했어도?: 0·한쪽만·긴 기간·빈 값·키 순서 -----
+
+test("startChart: 수익률 0은 이익 (tone pos, gains에 센다, insights.js와 같다)", () => {
+  const chart = startChart(startOf({ ...START_98, "2025-04": 0 }));
+  const zero = barOf(chart, "2025-04");
+  assert.equal(zero.tone, "pos");
+  assert.equal(zero.text, "0.00%");
+  assert.equal(zero.title, "2025-04 시작: 수익률 0.00%");
+  assert.equal(chart.gains, 41);
+  assert.equal(chart.losses, 13);
+});
+
+test("startChart: 모두 이익이면 0% 기준선이 맨 아래 (zeroTop 1)", () => {
+  const chart = startChart(startOf(mapStart((v) => Math.abs(v))));
+  assert.equal(chart.zeroTop, 1);
+  assert.equal(chart.gains, 54);
+  assert.equal(chart.losses, 0);
+  assert.equal(tickOf(chart.yTicks, "0%").top, 1);
+  for (const b of chart.bars) assert.equal(round4(b.top + b.height), 1, b.month);
+});
+
+test("startChart: 모두 원금 아래면 0% 기준선이 맨 위 (zeroTop 0)", () => {
+  const chart = startChart(startOf(mapStart((v) => -Math.abs(v))));
+  assertZero(chart.zeroTop, "zeroTop");
+  assert.equal(chart.gains, 0);
+  assert.equal(chart.losses, 54);
+  assertZero(tickOf(chart.yTicks, "0%").top, "0% 눈금 top");
+  for (const b of chart.bars) assertZero(b.top, `${b.month} top`);
+});
+
+/** 2000-01 ~ 2019-12 240개월 (1월 20번). 값은 9-8 값을 돌려 쓴다. */
+const START_VALUES = Object.values(START_98);
+const START_LONG = Object.fromEntries(
+  Array.from({ length: 240 }, (_, i) => [
+    `${2000 + Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, "0")}`,
+    START_VALUES[i % START_VALUES.length],
+  ]),
+);
+
+test("startChart: 1월이 10번 넘으면 가로 눈금을 10개 이하로 솎는다 (20년 240개월)", () => {
+  const chart = startChart(startOf(START_LONG));
+  assert.equal(chart.bars.length, 240);
+  assert.ok(chart.xTicks.length >= 2 && chart.xTicks.length <= 10, `${chart.xTicks.length}개`);
+  const labels = chart.xTicks.map((t) => t.label);
+  for (const label of labels) assert.match(label, /^20[01]\d$/);
+  assert.deepEqual(labels, [...labels].sort());
+  assert.equal(new Set(labels).size, labels.length);
+});
+
+/** from부터 n개월 start_sweep (값은 9-8 값을 돌려 쓴다). */
+function monthsFrom(year, month, n) {
+  return Object.fromEntries(
+    Array.from({ length: n }, (_, i) => {
+      const m = month - 1 + i;
+      const key = `${year + Math.floor(m / 12)}-${String((m % 12) + 1).padStart(2, "0")}`;
+      return [key, START_VALUES[i % START_VALUES.length]];
+    }),
+  );
+}
+
+test("startChart: 1월 막대가 없으면 달마다 YY-MM 눈금 (2025-03 ~ 2025-09, PR #86 리뷰)", () => {
+  const chart = startChart(startOf(monthsFrom(2025, 3, 7)));
+  assert.deepEqual(
+    chart.xTicks.map((t) => t.label),
+    ["25-03", "25-04", "25-05", "25-06", "25-07", "25-08", "25-09"],
+  );
+  assert.equal(chart.xTicks[0].left, round4(0.5 / 7));
+});
+
+test("startChart: 1월 막대가 하나면 달마다 YY-MM, 10개 넘으면 첫 것부터 솎는다 (12개월)", () => {
+  const chart = startChart(startOf(monthsFrom(2025, 6, 12)));
+  assert.deepEqual(
+    chart.xTicks.map((t) => t.label),
+    ["25-06", "25-08", "25-10", "25-12", "26-02", "26-04"],
+  );
+});
+
+test("startChart·startText: start_sweep이 {}(짧은 기간)이면 그래프 null, 글은 START_EMPTY", () => {
+  const reply = startOf({});
+  assert.equal(startChart(reply), null);
+  assert.equal(startText(reply), START_EMPTY);
+});
+
+/**
+ * 키 순서를 섞은 9-8 start_sweep. 응답은 오름차순이지만 화면이 순서에 기대지 않게 본다.
+ * (anchor_sweep 키는 정수 모양이라 JS 객체가 늘 오름차순으로 돌아 섞을 수 없다.)
+ */
+const START_SHUFFLED = [
+  { id: "거꾸로", sweep: Object.fromEntries(Object.entries(START_98).reverse()) },
+  {
+    id: "가운데부터 돌림",
+    sweep: Object.fromEntries([
+      ...Object.entries(START_98).slice(27),
+      ...Object.entries(START_98).slice(0, 27),
+    ]),
+  },
+];
+
+for (const { id, sweep } of START_SHUFFLED) {
+  test(`startChart·startText: start_sweep 키 순서를 섞어도(${id}) 9-8과 같다`, () => {
+    const reply = startOf(sweep);
+    assert.deepEqual(startChart(reply), startChart(R98));
+    assert.equal(startText(reply), startText(R98));
+  });
+}
+
+// ----- 언제 시작했어도?: 글 (이슈 "글 네 가지", 결정 d79) -----
+
+const START_TEXT_CASES = [
+  {
+    id: "9-8 원금 아래가 끝에 몰림 (2025-04부터 14개월)",
+    sweep: START_98,
+    want:
+      "2025-03까지 시작했다면 지금 모두 이익입니다. 2025-04 이후에 시작했다면 아직 원금 아래입니다 " +
+      `(14개월, 가장 나쁜 2026-05 시작 ${MINUS}23.82%).`,
+  },
+  {
+    id: "끝에 몰림, 마지막 한 달만 원금 아래",
+    sweep: mapStart((v, k) => (k === "2026-05" ? v : Math.abs(v))),
+    want:
+      "2026-04까지 시작했다면 지금 모두 이익입니다. 2026-05 이후에 시작했다면 아직 원금 아래입니다 " +
+      `(1개월, 가장 나쁜 2026-05 시작 ${MINUS}23.82%).`,
+  },
+  {
+    id: "끝에 몰림, 2025-04가 0이면 이익으로 센다",
+    sweep: { ...START_98, "2025-04": 0 },
+    want:
+      "2025-04까지 시작했다면 지금 모두 이익입니다. 2025-05 이후에 시작했다면 아직 원금 아래입니다 " +
+      `(13개월, 가장 나쁜 2026-05 시작 ${MINUS}23.82%).`,
+  },
+  {
+    id: "끝에 몰림, 가장 나쁜 값이 같으면 앞 달 (2025-10과 2026-05)",
+    sweep: { ...START_98, "2025-10": -23.82 },
+    want:
+      "2025-03까지 시작했다면 지금 모두 이익입니다. 2025-04 이후에 시작했다면 아직 원금 아래입니다 " +
+      `(14개월, 가장 나쁜 2025-10 시작 ${MINUS}23.82%).`,
+  },
+  {
+    id: "섞임, 앞쪽 2022-06이 원금 아래",
+    sweep: { ...START_98, "2022-06": -1.5 },
+    want:
+      "54개월 중 39개월은 지금 이익, 15개월은 원금 아래입니다. " +
+      `가장 나쁜 시작은 2026-05 ${MINUS}23.82%입니다.`,
+  },
+  {
+    id: "섞임, 첫 달 2021-12부터 원금 아래 (첫 손실 자리 0은 몰림이 아니다)",
+    sweep: { ...START_98, "2021-12": -1.5 },
+    want:
+      "54개월 중 39개월은 지금 이익, 15개월은 원금 아래입니다. " +
+      `가장 나쁜 시작은 2026-05 ${MINUS}23.82%입니다.`,
+  },
+  {
+    id: "섞임, 가장 나쁜 값이 같으면 앞 달 (2022-06과 2026-05)",
+    sweep: { ...START_98, "2022-06": -23.82 },
+    want:
+      "54개월 중 39개월은 지금 이익, 15개월은 원금 아래입니다. " +
+      `가장 나쁜 시작은 2022-06 ${MINUS}23.82%입니다.`,
+  },
+  {
+    id: "모두 이익",
+    sweep: mapStart((v) => Math.abs(v)),
+    want: "54개월 모두 지금 이익입니다.",
+  },
+  {
+    id: "모두 이익, 원금 아래였던 14개월이 0",
+    sweep: mapStart((v) => Math.max(v, 0)),
+    want: "54개월 모두 지금 이익입니다.",
+  },
+  {
+    id: "모두 원금 아래",
+    sweep: mapStart((v) => (v < 0 ? v : -0.5)),
+    want: `54개월 모두 지금 원금 아래입니다 (가장 나쁜 2026-05 시작 ${MINUS}23.82%).`,
+  },
+  {
+    id: "비었음 {}",
+    sweep: {},
+    want: "시작할 달이 없습니다 (끝날짜가 든 달의 6개월 전 달까지만 봅니다).",
+  },
+];
+
+for (const { id, sweep, want } of START_TEXT_CASES) {
+  test(`startText: ${id}`, () => {
+    assert.equal(startText(startOf(sweep)), want);
+  });
+}

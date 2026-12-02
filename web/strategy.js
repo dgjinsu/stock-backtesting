@@ -1,11 +1,12 @@
-// 전략 비교 탭(F-15)을 그린다: 탭 맨 위 → 고르기 줄 → 상태 줄 → 본문(알림·카드·평가금 추이·계산 방법)
-// → 탭 끝 안내.
+// 전략 비교 탭(F-15)을 그린다: 탭 맨 위 → 고르기 줄 → 상태 줄 → 본문(알림·카드·평가금 추이·계산 방법·
+// 며칠에 사면 좋았을까·언제 시작했어도) → 탭 끝 안내.
 // 글·카드 모델·요청 묶음은 strategydata.js(DOM 없음)가 만들고, 여기서는 요소를 만들고 /api/strategy를
 // 부른다. app.js는 import하지 않는다 (색 자리는 slotOf로 받는다). 그래프는 linechart.js의 그래프 자리다.
 // 새 결과마다 strategyPanel이 저장이 빈 view를 만들고, 탭이 보일 때 showStrategy가 부른다 (결정 보드 d63).
 
+import { sampledNote } from "./chartdata.js";
 import { RULE_MA_DAYS } from "./conditions.js";
-import { alertBox, h, keepFocus, segButtons } from "./dom.js";
+import { alertBox, h, keepFocus, segButtons, svgEl } from "./dom.js";
 import { money } from "./format.js";
 import {
   INVEST_LOOK,
@@ -19,17 +20,27 @@ import {
 } from "./linechart.js";
 import { basisText } from "./results.js";
 import {
+  ANCHOR_EMPTY,
+  ANCHOR_TITLE,
   MA_CHOICES,
   REF_LINE,
+  START_EMPTY,
+  START_TITLE,
   STRATEGY_CHART_TITLE,
   STRATEGY_LOADING,
   STRATEGY_NOTES,
   STRATEGY_TITLE,
+  anchorChart,
+  anchorSubtitle,
+  anchorText,
   failureOf,
   fractionalNote,
   methodCells,
   pickSymbol,
   refFetchedNote,
+  startChart,
+  startSubtitle,
+  startText,
   strategyBody,
   strategyCards,
   strategyChart,
@@ -38,6 +49,7 @@ import {
   strategyKey,
   strategyRequests,
   strategyStale,
+  sweepNote,
 } from "./strategydata.js";
 
 /** 고른 종목·이평선. 다시 계산해도 남기고(그 종목이 있으면), 주소에는 담지 않는다 (F-11은 탭만). */
@@ -265,6 +277,7 @@ function drawBody(view, reply, symbol) {
     ),
     graphBox(view, response, buys),
     methodsBox(response),
+    sweepBoxes(response),
   );
   view.graph.slot.draw(); // 본문은 이미 문서에 있다
   return true;
@@ -375,26 +388,168 @@ function graphBox(view, response, buys) {
     });
   };
   view.graph = { slot: chartSlot(wrap, paint, { missing: MISSING }), legend };
-  const { note } = strategyChart(response);
+  const note = sampledNote(response.result.chart);
   return h(
     "section",
     { class: "box", "aria-labelledby": "st-chart-h" },
-    h(
-      "div",
-      { class: "box-head" },
-      h(
-        "div",
-        { class: "st-chart-title" },
-        h("h3", { id: "st-chart-h", text: STRATEGY_CHART_TITLE }),
-        h("p", { class: "sub", text: strategyChartSubtitle(response, buys) }),
-      ),
-    ),
+    boxHead("st-chart-h", STRATEGY_CHART_TITLE, strategyChartSubtitle(response, buys)),
     h(
       "div",
       { class: "box-body" },
       legend,
       wrap,
       note ? h("p", { class: "hint", text: note }) : null,
+    ),
+  );
+}
+
+/** 제목과 그 아래 부제가 있는 상자 머리 (평가금 추이, 며칠에, 언제 시작). */
+function boxHead(id, title, subtitle) {
+  return h(
+    "div",
+    { class: "box-head" },
+    h(
+      "div",
+      { class: "st-chart-title" },
+      h("h3", { id, text: title }),
+      h("p", { class: "sub", text: subtitle }),
+    ),
+  );
+}
+
+// ---------- 며칠에 사면 좋았을까·언제 시작했어도 (#67) ----------
+
+/** 0~1 비율 → SVG·CSS 퍼센트. */
+const at = (ratio) => `${(ratio * 100).toFixed(2)}%`;
+
+/** SVG 툴팁: title 속성으로는 뜨지 않아 <title> 자식 요소로 단다. */
+function withTitle(el, text) {
+  const title = svgEl("title");
+  title.textContent = text;
+  el.append(title);
+  return el;
+}
+
+/**
+ * 두 바꿔 보기 그래프의 틀 (낙폭 그래프와 같은 모양): 세로 눈금 글, 점 격자 판과 가로 눈금선(0%는
+ * 진하게), viewBox 없는 SVG(퍼센트 좌표라 점이 원으로 남고 폭이 바뀌어도 다시 그리지 않는다), 가로
+ * 눈금 글. 눈금 글은 HTML이고 읽는 값은 SVG aria-label에 있다. marks(svg)가 점·막대를 그린다.
+ */
+function sweepFigure(chart, marks) {
+  const svg = svgEl("svg", { class: "st-sw-svg", role: "img", "aria-label": chart.aria });
+  marks(svg);
+  const zero = (t) => chart.zeroTop !== undefined && t.top === chart.zeroTop;
+  return [
+    h(
+      "div",
+      { class: "st-sw-chart" },
+      h(
+        "div",
+        { class: "st-sw-y", "aria-hidden": "true" },
+        ...chart.yTicks.map((t) => h("span", { style: `top: ${at(t.top)}`, text: t.label })),
+      ),
+      h(
+        "div",
+        { class: "st-sw-plot" },
+        ...chart.yTicks.map((t) =>
+          h("div", {
+            class: zero(t) ? "st-sw-grid zero" : "st-sw-grid",
+            style: `top: ${at(t.top)}`,
+          }),
+        ),
+        svg,
+      ),
+    ),
+    h(
+      "div",
+      { class: "st-sw-x", "aria-hidden": "true" },
+      ...chart.xTicks.map((t) => h("span", { style: `left: ${at(t.left)}`, text: t.label })),
+    ),
+  ];
+}
+
+/** 점: 보통 점 → 가장 낮은·높은 점 → 지금 조건 큰 점 순서로 그려 큰 점이 맨 위다. */
+function anchorDots(chart) {
+  return (svg) => {
+    const rank = (p) => (p.current ? 2 : p.kind ? 1 : 0);
+    for (const p of [...chart.points].sort((a, b) => rank(a) - rank(b))) {
+      const cls = ["st-dot", p.current ? "now" : "", p.kind].filter(Boolean).join(" ");
+      const r = p.current ? 8 : p.kind ? 5 : 4.25;
+      const dot = svgEl("circle", { class: cls, cx: at(p.left), cy: at(p.top), r });
+      svg.append(withTitle(dot, p.title));
+    }
+  };
+}
+
+/** 막대: 띠 전체에 투명 rect를 깔아 가는 막대·0% 막대에도 툴팁이 뜬다. 0%여도 1px은 보인다. */
+function startBars(chart) {
+  return (svg) => {
+    const n = chart.bars.length;
+    const MIN = 0.005;
+    chart.bars.forEach((bar, i) => {
+      const g = withTitle(svgEl("g"), bar.title);
+      g.append(
+        svgEl("rect", { class: "st-hit", x: at(i / n), y: "0%", width: at(1 / n), height: "100%" }),
+      );
+      const height = Math.max(bar.height, MIN);
+      const y = bar.tone === "pos" ? bar.top + bar.height - height : bar.top;
+      g.append(
+        svgEl("rect", {
+          class: `st-bar ${bar.tone}`,
+          x: at(bar.left),
+          y: at(y),
+          width: at(bar.width),
+          height: at(height),
+        }),
+      );
+      svg.append(g);
+    });
+  };
+}
+
+/** 그래프 상자 하나 (며칠에·언제 시작). chart가 null이면 그래프 대신 empty 글만 둔다. */
+function sweepBox(id, title, subtitle, chart, marks, text, empty) {
+  return h(
+    "section",
+    { class: "box", "aria-labelledby": id },
+    boxHead(id, title, subtitle),
+    h(
+      "div",
+      { class: "box-body" },
+      ...(chart
+        ? [...sweepFigure(chart, marks(chart)), h("p", { class: "st-sw-text", text })]
+        : [h("p", { class: "st-sw-text st-sw-empty", text: empty })]),
+    ),
+  );
+}
+
+/**
+ * 며칠에 사면 좋았을까·언제 시작했어도 (F-15, 9-7, 시안 v2 전략 비교). 넓으면 두 상자가 나란히, 좁으면
+ * 위아래다. 정수 주만으로 요청했으면 위에 계산 방식 안내 한 줄.
+ */
+function sweepBoxes(response) {
+  const note = sweepNote(response.params);
+  return h(
+    "div",
+    { class: "st-sweeps" },
+    note ? h("p", { class: "hint st-sw-note", text: note }) : null,
+    sweepBox(
+      "st-anchor-h",
+      ANCHOR_TITLE,
+      anchorSubtitle(response),
+      anchorChart(response),
+      anchorDots,
+      anchorText(response),
+      ANCHOR_EMPTY,
+    ),
+    sweepBox(
+      "st-start-h",
+      START_TITLE,
+      startSubtitle(response),
+      startChart(response),
+      startBars,
+      startText(response),
+      START_EMPTY,
     ),
   );
 }
