@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import mimetypes
 import re
 import time
 from collections import Counter
@@ -118,6 +119,28 @@ def test_vendor_chartjs_serves_javascript_v4_5_1() -> None:
     # Windows는 레지스트리에 따라 application/javascript, Linux는 text/javascript다
     assert "javascript" in response.headers["content-type"]
     assert b"Chart.js v4.5.1" in response.content[:200]
+
+
+@pytest.fixture
+def js_registered_as_text_plain() -> Iterator[None]:
+    """Windows 레지스트리가 .js를 text/plain으로 잡은 PC를 흉내 낸다 (#83 첫 댓글).
+
+    mimetypes는 프로세스에 하나라 끝나면 파이썬 기본값으로 되돌려 다른 테스트에 새지 않게 한다."""
+    mimetypes.add_type("text/plain", ".js")
+    yield
+    mimetypes.add_type("text/javascript", ".js")
+
+
+@pytest.mark.usefixtures("js_registered_as_text_plain")
+@pytest.mark.parametrize(
+    "path", ["/app.js", "/vendor/chart.umd.min.js"], ids=["app-js", "vendor-chartjs"]
+)
+def test_static_js_with_text_plain_registry_serves_javascript(tmp_path: Path, path: str) -> None:
+    """레지스트리를 흉내 낸 뒤 앱을 만든다. 앱을 만들 때 .js를 자바스크립트로 고정해야 한다."""
+    with _serve(tmp_path) as server:
+        response = server.client.get(path)
+    assert response.status_code == 200
+    assert "javascript" in response.headers["content-type"]
 
 
 def test_unknown_api_path_returns_404() -> None:
