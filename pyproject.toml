@@ -1,4 +1,4 @@
-# 도구 설정만 둔다. 의존성 버전은 requirements.txt(실행)와 requirements-dev.txt(개발)에 고정한다.
+# 도구 설정만 둔다. 의존성 버전은 requirements.txt(실행), requirements-dev.txt(개발), requirements-build.txt(exe 빌드)에 고정한다.
 
 [tool.ruff]
 target-version = "py312"

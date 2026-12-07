@@ -3,6 +3,7 @@ data/
 
 # 파이썬
 .venv/
+.venv-build/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -22,3 +23,7 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# exe 빌드 결과 (scripts/build_exe.py)
+build/
+dist/

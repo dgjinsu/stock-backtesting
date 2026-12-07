@@ -11,6 +11,7 @@ import contextlib
 import http.client
 import json
 import logging
+import mimetypes
 import os
 import socket
 import sys
@@ -805,6 +806,9 @@ def create_app(
             for h in hits
         ]
 
+    # StaticFiles는 content-type을 mimetypes로 정한다. Windows는 레지스트리 값이 기본값을 덮어서
+    # .js가 text/plain인 PC에서는 <script type="module">이 거부된다. 그래서 고정한다 (#83)
+    mimetypes.add_type("text/javascript", ".js")
     app.mount("/", StaticFiles(directory=bundle_dir() / "web", html=True), name="web")
     return app
 
