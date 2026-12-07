@@ -22,3 +22,7 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# exe 빌드 결과 (scripts/build_exe.py)
+build/
+dist/

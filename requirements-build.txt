@@ -1,0 +1,4 @@
+# exe 빌드 도구 (로컬 배포 묶음, docs/5). 실행 라이브러리도 같이 설치한다.
+# CI check는 ubuntu에서 빌드하지 않으니 requirements-dev.txt에는 넣지 않는다.
+-r requirements.txt
+pyinstaller==6.22.3
