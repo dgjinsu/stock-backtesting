@@ -11,7 +11,7 @@
 
 ## 실행
 
-필요한 것: Windows, Python 3.12 이상, 인터넷 (주가를 Yahoo Finance에서 받는다).
+필요한 것: Windows, Python 3.12 이상, 인터넷 (주가를 Yahoo Finance에서 받는다). 파이썬이 없으면 아래 "exe로 쓰기".
 
 1. 저장소 폴더의 `실행.bat`을 더블클릭한다.
    - 처음 한 번은 `.venv`를 만들고 필요한 라이브러리를 깐다 (1~2분).
@@ -30,6 +30,37 @@
   - 다른 프로그램이 쓰고 있으면 8011~8019 중 빈 포트로 켠다. 주소는 명령 창에 찍힌다.
   - `PORT`를 직접 줬거나 8010~8019가 다 찼으면 안내를 남기고 끝난다.
 - `--open` 없이 켜면(`python -m src.main`) 정한 포트만 쓴다. exe는 인자 없이 켜도 브라우저를 열고, `--no-open`을 붙이면 열지 않는다.
+
+## exe로 쓰기
+
+파이썬을 깔지 않은 Windows PC에서는 `stock-backtesting.exe` 하나로 쓴다. 개인 프로젝트이고, 주가는 Yahoo Finance의 비공식 데이터이며, 결과는 투자 권유가 아니다.
+
+1. `stock-backtesting.exe`를 아무 폴더에 두고 더블클릭한다.
+   - 검은 창이 뜨고 주소·캐시 폴더가 찍힌 뒤 브라우저가 열린다. 처음 켤 때는 몇 초 걸린다 (exe 안의 파일을 임시 폴더에 푼다).
+   - 이 검은 창이 서버다. 창을 닫으면 서버도 꺼진다. 켤 때 푼 임시 폴더(`%TEMP%\_MEI…`)도 이때 지워진다. 작업 관리자로 강제로 끝내면 그 폴더가 남으니, 남았으면 지워도 된다.
+   - 켜지 못하면 까닭을 창에 남기고 "Enter를 누르면 창을 닫습니다"에서 기다린다.
+2. 처음 켜면 Windows가 막을 수 있다. 코드 서명을 하지 않아서다.
+   - "Windows의 PC 보호" 창(SmartScreen)이 뜨면 **추가 정보** → **실행**을 누른다.
+   - 백신이 PyInstaller로 만든 exe를 잘못 잡을 수 있다. 직접 빌드했거나 믿을 수 있는 곳에서 받은 exe만 허용한다.
+3. 주가를 Yahoo에서 받으니 인터넷이 필요하다. 한 번 받은 종목은 6시간 안에 다시 받지 않고, 인터넷이 끊겨도 저장본으로 계산한다 (노란 알림).
+
+- 캐시: `%LOCALAPPDATA%\stock-backtesting\prices\`에 종목마다 파일 하나. exe를 어디 두든 같은 캐시를 쓴다. 지워도 다음 계산 때 다시 받는다. 탐색기 주소 칸에 `%LOCALAPPDATA%\stock-backtesting`을 넣으면 열린다. exe를 지울 때 이 폴더도 지우면 남는 것이 없다.
+- 포트: 위 "실행"과 같다. 이미 켜져 있을 때 다시 더블클릭하면 서버를 하나 더 켜지 않고 브라우저만 연다. 8010을 다른 프로그램이 쓰고 있으면 8011~8019 중 빈 포트로 켠다.
+- 바꿀 것이 있으면 `HOST`, `PORT`, `DATA_DIR` 환경변수를 주고 켠다. `--no-open`을 붙이면 브라우저를 열지 않는다.
+- exe 옆의 `THIRD-PARTY-NOTICES.txt`는 exe에 묶인 라이브러리(Python, FastAPI, uvicorn, httpx, Chart.js 등)의 라이선스 고지다. exe를 나눠 줄 때 같이 준다.
+
+### 직접 빌드하기
+
+Windows에서 저장소 루트에서 한다. 빌드 도구(PyInstaller)는 개발 도구와 따로 `requirements-build.txt`에 있다.
+
+```powershell
+.\.venv\Scripts\python -m pip install -r requirements-build.txt
+.\.venv\Scripts\python scripts\build_exe.py
+```
+
+- `dist\stock-backtesting.exe`(약 16MB)와 `dist\THIRD-PARTY-NOTICES.txt`가 생긴다. 30초쯤 걸린다.
+- 빌드 뒤에 exe를 빈 포트·임시 캐시 폴더로 켜서 화면·API가 뜨는지 확인한다 (Yahoo는 부르지 않는다). 건너뛰려면 `--skip-smoke`.
+- exe에는 빌드한 venv의 파이썬이 묶인다. `build\`와 `dist\`는 커밋하지 않는다.
 
 ## 사용법
 
