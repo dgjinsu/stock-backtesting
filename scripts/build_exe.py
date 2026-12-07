@@ -268,14 +268,26 @@ def _check_routes(base: str) -> list[str]:
 
 
 def smoke_check(exe: Path, timeout_s: float = SMOKE_TIMEOUT_S) -> list[str]:
-    """exe를 --no-open, 빈 포트, 임시 캐시 폴더로 켜서 주소들을 확인한다. 문제 목록을 돌려준다."""
+    """exe를 --no-open, 빈 포트, 임시 캐시 폴더로 켜서 주소들을 확인한다. 문제 목록을 돌려준다.
+
+    강제로 끄면 onefile이 푼 _MEI 폴더가 남으니, TEMP·TMP도 임시 폴더로 줘서 끝나고 같이 지운다.
+    """
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
     with (
-        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as data_dir,
+        tempfile.TemporaryDirectory(prefix="sb-smoke-", ignore_cleanup_errors=True) as work,
         tempfile.TemporaryFile() as log,
     ):
-        env = {**os.environ, "HOST": "127.0.0.1", "PORT": str(port), "DATA_DIR": data_dir}
+        data_dir, unpack_dir = Path(work) / "data", Path(work) / "tmp"
+        unpack_dir.mkdir()
+        env = {
+            **os.environ,
+            "HOST": "127.0.0.1",
+            "PORT": str(port),
+            "DATA_DIR": str(data_dir),
+            "TEMP": str(unpack_dir),
+            "TMP": str(unpack_dir),
+        }
         process = subprocess.Popen(
             [str(exe), "--no-open"],
             env=env,
