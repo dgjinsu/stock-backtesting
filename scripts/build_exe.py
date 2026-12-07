@@ -253,13 +253,29 @@ def unnoticed_distributions(
     return sorted(missing, key=str.lower)
 
 
-def check_notices_cover_bundle(root: Path) -> list[str]:
-    """이번 빌드에 묶인 배포판 중 고지 파일에 없는 것. 비어 있어야 한다."""
+def runtime_not_seen(
+    names: Iterable[str], owners: Mapping[str, Sequence[str]], required: Sequence[str]
+) -> list[str]:
+    """실행 라이브러리(required) 중 묶인 모듈에서 찾지 못한 것 (required 순서).
+
+    비어 있어야 고지 확인이 실제로 돈 것이다. toc 꼴이 바뀌거나 경로가 맞지 않아
+    아무것도 찾지 못했을 때 "빠진 것 없음"으로 통과하지 않게 막는다.
+    """
+    seen = {_normalize(dist) for name in names for dist in owners.get(name, [name])}
+    return [name for name in required if _normalize(name) not in seen]
+
+
+def check_notices_cover_bundle(root: Path) -> tuple[list[str], list[str]]:
+    """(찾지 못한 실행 라이브러리, 묶였는데 고지에 없는 배포판). 둘 다 비어 있어야 한다."""
     toc = root / "build" / EXE_NAME / "PYZ-00.toc"
     site_dirs = [d for d in site.getsitepackages() if Path(d).name == "site-packages"]
     names = bundled_top_names(toc.read_text(encoding="utf-8"), site_dirs)
+    owners = metadata.packages_distributions()
+    required = requirement_names((root / "requirements.txt").read_text(encoding="utf-8"))
     noticed = [*_noticed_distributions(root), "pyinstaller"]
-    return unnoticed_distributions(names, metadata.packages_distributions(), noticed)
+    return runtime_not_seen(names, owners, required), unnoticed_distributions(
+        names, owners, noticed
+    )
 
 
 # ---------- 빌드 venv 점검 ----------
@@ -430,7 +446,13 @@ def main(argv: Sequence[str]) -> int:
     notices = write_notices(ROOT, dist_dir)
     size_mb = exe.stat().st_size / 1024 / 1024
     print(f"== 빌드: 통과\n   exe: {exe} ({size_mb:.1f} MB)\n   고지: {notices}")
-    unnoticed = check_notices_cover_bundle(ROOT)
+    not_seen, unnoticed = check_notices_cover_bundle(ROOT)
+    if not_seen:
+        print(
+            "== 고지 확인: 실패. PYZ-00.toc에서 실행 라이브러리를 찾지 못함: "
+            f"{', '.join(not_seen)} (toc 꼴이나 site-packages 경로가 달라 확인이 돌지 않았다)"
+        )
+        return 1
     if unnoticed:
         print(f"== 고지 확인: 실패. exe에 묶였는데 고지에 없는 배포판: {', '.join(unnoticed)}")
         return 1

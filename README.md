@@ -60,7 +60,7 @@ python -m venv .venv-build
 ```
 
 - `dist\stock-backtesting.exe`(약 14MB)와 `dist\THIRD-PARTY-NOTICES.txt`가 생긴다. 30초쯤 걸린다.
-- 빌드 뒤에 exe에 묶인 라이브러리가 모두 고지 파일에 있는지 보고(없으면 실패), exe를 빈 포트·임시 캐시 폴더로 켜서 화면·API가 뜨는지 확인한다 (Yahoo는 부르지 않는다). 건너뛰려면 `--skip-smoke`.
+- 빌드 뒤에 exe에 묶인 라이브러리가 모두 고지 파일에 있는지 본다 (없으면 실패). 그다음 exe를 빈 포트·임시 캐시 폴더로 켜서 화면·API가 뜨는지 확인한다 (Yahoo는 부르지 않는다). `--skip-smoke`는 exe를 켜는 확인만 건너뛰고 고지 확인은 그대로 한다.
 - exe에는 빌드한 venv의 파이썬이 묶인다. `build\`와 `dist\`는 커밋하지 않는다.
 
 ## 사용법

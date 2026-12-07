@@ -454,3 +454,25 @@ def test_run_argv_is_passed_to_start_unchanged(exe_entry: ModuleType) -> None:
     start = FakeStart(0)
     assert exe_entry.run(["--no-open"], interactive=False, wait=FakeWait(), start=start) == 0
     assert start.calls == [["--no-open"]]
+
+
+def test_runtime_not_seen_stdlib_only_toc_reports_every_runtime_requirement(
+    build_exe: ModuleType,
+) -> None:
+    """toc에서 site-packages 모듈을 하나도 못 찾으면 확인이 돌지 않은 것이다 (통과로 치지 않는다)."""
+    required = ["fastapi", "httpx", "uvicorn"]
+    assert build_exe.runtime_not_seen(set(), {}, required) == required
+
+
+def test_runtime_not_seen_maps_top_names_to_distributions(build_exe: ModuleType) -> None:
+    owners = {"fastapi": ["fastapi"], "starlette": ["starlette"], "httpx": ["httpx"]}
+    names = {"fastapi", "starlette", "httpx"}
+    assert build_exe.runtime_not_seen(names, owners, ["fastapi", "httpx", "uvicorn"]) == ["uvicorn"]
+
+
+def test_runtime_not_seen_all_found_is_empty_and_ignores_name_spelling(
+    build_exe: ModuleType,
+) -> None:
+    owners = {"typing_extensions": ["typing_extensions"], "uvicorn": ["uvicorn"]}
+    names = {"typing_extensions", "uvicorn"}
+    assert build_exe.runtime_not_seen(names, owners, ["Typing-Extensions", "uvicorn"]) == []
