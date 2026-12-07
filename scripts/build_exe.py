@@ -1,14 +1,16 @@
 """exe 빌드: PyInstaller onefile로 dist/stock-backtesting.exe를 만들고 켜 본다 (docs/5 로컬 배포 묶음).
 
-    pip install -r requirements-build.txt
-    python scripts/build_exe.py               # 빌드, 고지 파일, 빌드 뒤 확인
-    python scripts/build_exe.py --skip-smoke  # 빌드 뒤 확인을 건너뛴다
+    python -m venv .venv-build                # 개발 도구가 없는 빌드 전용 venv (README "직접 빌드하기")
+    .venv-build/Scripts/python -m pip install -r requirements-build.txt
+    .venv-build/Scripts/python scripts/build_exe.py               # 빌드, 고지 파일, 빌드 뒤 확인
+    .venv-build/Scripts/python scripts/build_exe.py --skip-smoke  # 빌드 뒤 확인을 건너뛴다
 
 Windows에서만 빌드한다. PyInstaller를 import하지 않고 `python -m PyInstaller`로 불러서, 빌드 도구가 없는
 venv(CI check)에서도 ruff·mypy·테스트가 돈다. 빌드 뒤 확인은 127.0.0.1의 빈 포트와 임시 캐시 폴더로
 exe를 켜고 Yahoo는 부르지 않는다.
 """
 
+import ast
 import importlib.util
 import io
 import json
@@ -16,6 +18,7 @@ import locale
 import os
 import platform
 import re
+import site
 import socket
 import subprocess
 import sys
@@ -23,9 +26,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from importlib import metadata
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 EXE_NAME = "stock-backtesting"
@@ -58,6 +62,12 @@ def pyinstaller_args(root: Path) -> list[str]:
         # uvicorn은 루프·프로토콜·lifespan 모듈을 문자열로 불러온다
         "--collect-submodules",
         "uvicorn",
+        # pydantic hook이 넣는 mypy 플러그인은 실행에 쓰지 않는데, tomli 대체 경로로 빌드 venv의
+        # setuptools·packaging을 끌고 와 고지 파일과 어긋난다 (PR #91 리뷰)
+        "--exclude-module",
+        "pydantic.mypy",
+        "--exclude-module",
+        "pydantic.v1.mypy",
         "--distpath",
         str(root / "dist"),
         "--workpath",
@@ -187,11 +197,16 @@ def _extra_notices(root: Path) -> list[tuple[str, str]]:
     return extra
 
 
+def _noticed_distributions(root: Path) -> list[str]:
+    """고지에 넣는 배포판: requirements.txt의 실행 라이브러리와 그 의존성."""
+    names = requirement_names((root / "requirements.txt").read_text(encoding="utf-8"))
+    return runtime_distributions(names)
+
+
 def write_notices(root: Path, dist_dir: Path) -> Path:
     """requirements.txt의 실행 라이브러리와 그 의존성, Python, Chart.js, PyInstaller 고지를 쓴다."""
-    names = requirement_names((root / "requirements.txt").read_text(encoding="utf-8"))
     text = notices_text(
-        runtime_distributions(names),
+        _noticed_distributions(root),
         python_license=_python_license(),
         extra=_extra_notices(root),
     )
@@ -200,11 +215,58 @@ def write_notices(root: Path, dist_dir: Path) -> Path:
     return path
 
 
+# ---------- 묶인 배포판과 고지 맞추기 ----------
+
+
+def bundled_top_names(toc_text: str, site_dirs: Sequence[str]) -> set[str]:
+    """PyInstaller의 PYZ-00.toc에서 site-packages에서 온 모듈의 맨 위 이름 (폴더나 .py 이름).
+
+    toc는 `(pyz 경로, [(모듈, 파일 경로, 종류), ...])` 꼴의 파이썬 글이다. 표준 라이브러리는 뺀다.
+    """
+    parsed: Any = ast.literal_eval(toc_text)
+    roots = [os.path.normcase(os.path.normpath(d)) for d in site_dirs]
+    names: set[str] = set()
+    for entry in parsed[1]:
+        path = entry[1]
+        if not isinstance(path, str):
+            continue
+        normalized = os.path.normcase(os.path.normpath(path))
+        for root, original in zip(roots, site_dirs, strict=True):
+            if normalized.startswith(root + os.sep):
+                relative = os.path.relpath(os.path.normpath(path), os.path.normpath(original))
+                top = relative.split(os.sep, 1)[0]
+                names.add(top.removesuffix(".py"))
+                break
+    return names
+
+
+def unnoticed_distributions(
+    names: Iterable[str], owners: Mapping[str, Sequence[str]], noticed: Sequence[str]
+) -> list[str]:
+    """묶였는데 고지에 없는 배포판. owners는 맨 위 이름 → 배포판(`packages_distributions()`)."""
+    noticed_keys = {_normalize(name) for name in noticed}
+    missing: set[str] = set()
+    for name in names:
+        for dist in owners.get(name, [name]):
+            if _normalize(dist) not in noticed_keys:
+                missing.add(dist)
+    return sorted(missing, key=str.lower)
+
+
+def check_notices_cover_bundle(root: Path) -> list[str]:
+    """이번 빌드에 묶인 배포판 중 고지 파일에 없는 것. 비어 있어야 한다."""
+    toc = root / "build" / EXE_NAME / "PYZ-00.toc"
+    site_dirs = [d for d in site.getsitepackages() if Path(d).name == "site-packages"]
+    names = bundled_top_names(toc.read_text(encoding="utf-8"), site_dirs)
+    noticed = [*_noticed_distributions(root), "pyinstaller"]
+    return unnoticed_distributions(names, metadata.packages_distributions(), noticed)
+
+
 # ---------- 빌드 venv 점검 ----------
 
 
 def dev_tools_found(is_installed: Callable[[str], bool]) -> list[str]:
-    """빌드하는 venv에 깔린 개발 도구 (DEV_TOOLS 순서). 비어 있어야 exe와 고지 파일이 맞는다."""
+    """빌드하는 venv에 깔린 개발 도구 (DEV_TOOLS 순서). 비어 있어야 한다. 빌드 뒤 고지 확인이 한 번 더 본다."""
     return [name for name in DEV_TOOLS if is_installed(name)]
 
 
@@ -343,14 +405,17 @@ def main(argv: Sequence[str]) -> int:
     if os.name != "nt":  # sys.platform으로 쓰면 mypy가 Linux에서 아래를 닿지 않는 코드로 본다
         print("exe 빌드는 Windows에서만 합니다.")
         return 1
-    if importlib.util.find_spec("PyInstaller") is None:
-        print("PyInstaller가 없습니다. 먼저 pip install -r requirements-build.txt 를 하세요.")
-        return 1
     found = dev_tools_found(_is_installed)
     if found:
         print(
             f"이 venv에는 개발 도구({', '.join(found)})가 깔려 있습니다. 그대로 빌드하면 고지 파일에 없는 "
             "라이브러리가 exe에 묶일 수 있습니다. 빌드 전용 venv(.venv-build)에서 빌드하세요 (README)."
+        )
+        return 1
+    if importlib.util.find_spec("PyInstaller") is None:
+        print(
+            "PyInstaller가 없습니다. 빌드 전용 venv에 깔아 주세요: python -m venv .venv-build 뒤 "
+            r".venv-build\Scripts\python -m pip install -r requirements-build.txt"
         )
         return 1
 
@@ -365,6 +430,11 @@ def main(argv: Sequence[str]) -> int:
     notices = write_notices(ROOT, dist_dir)
     size_mb = exe.stat().st_size / 1024 / 1024
     print(f"== 빌드: 통과\n   exe: {exe} ({size_mb:.1f} MB)\n   고지: {notices}")
+    unnoticed = check_notices_cover_bundle(ROOT)
+    if unnoticed:
+        print(f"== 고지 확인: 실패. exe에 묶였는데 고지에 없는 배포판: {', '.join(unnoticed)}")
+        return 1
+    print("== 고지 확인: 통과 (묶인 배포판이 모두 고지에 있음)")
 
     if "--skip-smoke" in argv:
         print("== 빌드 뒤 확인: 건너뜀")

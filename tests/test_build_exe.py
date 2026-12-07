@@ -107,6 +107,7 @@ def test_pyinstaller_args_has_flag(build_args: list[str], flag: str) -> None:
         ("--distpath", lambda root: str(root / "dist")),
         ("--workpath", lambda root: str(root / "build")),
         ("--specpath", lambda root: str(root / "build")),
+        ("--exclude-module", lambda root: "pydantic.mypy"),
     ],
     ids=[
         "name-stock-backtesting",
@@ -116,6 +117,7 @@ def test_pyinstaller_args_has_flag(build_args: list[str], flag: str) -> None:
         "distpath-dist",
         "workpath-build",
         "specpath-build",
+        "exclude-pydantic-mypy",
     ],
 )
 def test_pyinstaller_args_option_is_followed_by_value(
@@ -282,6 +284,63 @@ def test_content_type_is_javascript_value_decides(
 ) -> None:
     """`<script type="module">`는 자바스크립트 content-type이 아니면 거부된다 (#83 첫 댓글)."""
     assert build_exe.content_type_is_javascript(value) is expected
+
+
+def test_pyinstaller_args_excludes_both_pydantic_mypy_plugins(build_exe: ModuleType) -> None:
+    """pydantic의 mypy 플러그인은 tomli 대체 경로로 setuptools·packaging을 끌고 온다 (PR #91 2차 리뷰)."""
+    args = build_exe.pyinstaller_args(Path("repo"))
+    excluded = [args[i + 1] for i, arg in enumerate(args) if arg == "--exclude-module"]
+    assert {"pydantic.mypy", "pydantic.v1.mypy"} <= set(excluded)
+
+
+# ---------- 묶인 배포판과 고지 맞추기 (PR #91 2차 리뷰) ----------
+
+SITE = os.path.join("C:" + os.sep, "venv", "Lib", "site-packages")
+STDLIB = os.path.join("C:" + os.sep, "Python313", "Lib")
+TOC = repr(
+    (
+        os.path.join("C:" + os.sep, "build", "PYZ-00.pyz"),
+        [
+            ("__future__", os.path.join(STDLIB, "__future__.py"), "PYMODULE"),
+            ("fastapi", os.path.join(SITE, "fastapi", "__init__.py"), "PYMODULE"),
+            ("fastapi.routing", os.path.join(SITE, "fastapi", "routing.py"), "PYMODULE"),
+            ("typing_extensions", os.path.join(SITE, "typing_extensions.py"), "PYMODULE"),
+            ("_distutils_hack", os.path.join(SITE, "_distutils_hack", "__init__.py"), "PYMODULE"),
+            ("pyimod02_importers", os.path.join(SITE, "PyInstaller", "loader", "x.py"), "PYMODULE"),
+            ("frozen", None, "PYMODULE"),
+        ],
+    )
+)
+
+
+def test_bundled_top_names_keeps_only_site_packages_entries(build_exe: ModuleType) -> None:
+    """표준 라이브러리는 Python 고지가 맡으니 빼고, site-packages 바로 아래 이름만 모은다."""
+    assert build_exe.bundled_top_names(TOC, [SITE]) == {
+        "fastapi",
+        "typing_extensions",
+        "_distutils_hack",
+        "PyInstaller",
+    }
+
+
+def test_unnoticed_distributions_reports_bundled_but_missing_from_notices(
+    build_exe: ModuleType,
+) -> None:
+    owners = {
+        "fastapi": ["fastapi"],
+        "typing_extensions": ["typing_extensions"],
+        "_distutils_hack": ["setuptools"],
+        "PyInstaller": ["pyinstaller"],
+    }
+    names = {"fastapi", "typing_extensions", "_distutils_hack", "PyInstaller"}
+    noticed = ["fastapi", "typing-extensions", "pyinstaller"]
+    assert build_exe.unnoticed_distributions(names, owners, noticed) == ["setuptools"]
+
+
+def test_unnoticed_distributions_unknown_top_name_counts_as_its_own_distribution(
+    build_exe: ModuleType,
+) -> None:
+    assert build_exe.unnoticed_distributions({"mystery"}, {}, ["fastapi"]) == ["mystery"]
 
 
 # ---------- 빌드 venv 점검 (PR #91 리뷰 권장 1) ----------
