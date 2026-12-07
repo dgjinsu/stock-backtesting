@@ -51,11 +51,12 @@
 
 ### 직접 빌드하기
 
-Windows에서 저장소 루트에서 한다. 빌드 도구(PyInstaller)는 개발 도구와 따로 `requirements-build.txt`에 있다.
+Windows에서 저장소 루트에서 한다. 빌드 도구(PyInstaller)는 개발 도구와 따로 `requirements-build.txt`에 있고, 빌드 전용 venv(`.venv-build`)에 깐다. 개발용 `.venv`에는 pytest 같은 도구가 있어 exe에 엉뚱한 라이브러리가 묶일 수 있어서, 빌드 스크립트는 개발 도구가 보이면 멈춘다.
 
 ```powershell
-.\.venv\Scripts\python -m pip install -r requirements-build.txt
-.\.venv\Scripts\python scripts\build_exe.py
+python -m venv .venv-build
+.\.venv-build\Scripts\python -m pip install -r requirements-build.txt
+.\.venv-build\Scripts\python scripts\build_exe.py
 ```
 
 - `dist\stock-backtesting.exe`(약 16MB)와 `dist\THIRD-PARTY-NOTICES.txt`가 생긴다. 30초쯤 걸린다.

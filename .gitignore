@@ -3,6 +3,7 @@ data/
 
 # 파이썬
 .venv/
+.venv-build/
 __pycache__/
 *.py[cod]
 .pytest_cache/
