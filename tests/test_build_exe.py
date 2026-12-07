@@ -284,6 +284,19 @@ def test_content_type_is_javascript_value_decides(
     assert build_exe.content_type_is_javascript(value) is expected
 
 
+# ---------- 빌드 venv 점검 (PR #91 리뷰 권장 1) ----------
+
+
+def test_dev_tools_found_lists_installed_dev_tools_only(build_exe: ModuleType) -> None:
+    """개발 도구가 깔린 venv로 빌드하면 httpx가 try 안에서 부르는 pygments 같은 것이 exe에 묶인다."""
+    installed = {"pytest", "pygments"}
+    assert build_exe.dev_tools_found(lambda name: name in installed) == ["pytest", "pygments"]
+
+
+def test_dev_tools_found_clean_build_venv_is_empty(build_exe: ModuleType) -> None:
+    assert build_exe.dev_tools_found(lambda name: False) == []
+
+
 # ---------- 진입 파일 ----------
 
 

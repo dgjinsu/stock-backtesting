@@ -23,7 +23,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from importlib import metadata
 from pathlib import Path
 
@@ -32,6 +32,10 @@ EXE_NAME = "stock-backtesting"
 NOTICES_NAME = "THIRD-PARTY-NOTICES.txt"
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE")
 SMOKE_TIMEOUT_S = 90.0  # onefile은 켤 때 임시 폴더에 풀어서 처음 뜨는 데 몇 초 걸린다
+
+# 빌드 venv에 있으면 안 되는 개발 도구. httpx가 try 안에서 pygments를 불러서, 깔려 있으면 exe에 묶인다
+DEV_TOOLS = ("pytest", "pygments", "mypy", "ruff")
+_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 _REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _EXTRA_MARKER = re.compile(r"\bextra\s*==")
@@ -196,6 +200,18 @@ def write_notices(root: Path, dist_dir: Path) -> Path:
     return path
 
 
+# ---------- 빌드 venv 점검 ----------
+
+
+def dev_tools_found(is_installed: Callable[[str], bool]) -> list[str]:
+    """빌드하는 venv에 깔린 개발 도구 (DEV_TOOLS 순서). 비어 있어야 exe와 고지 파일이 맞는다."""
+    return [name for name in DEV_TOOLS if is_installed(name)]
+
+
+def _is_installed(module: str) -> bool:
+    return importlib.util.find_spec(module) is not None
+
+
 # ---------- 빌드 뒤 확인 ----------
 
 
@@ -216,7 +232,8 @@ def _fetch(url: str, *, body: bytes | None = None) -> tuple[int, str, bytes] | N
     headers = {"Content-Type": "application/json"} if body is not None else {}
     request = urllib.request.Request(url, data=body, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
+        # Windows 프록시 설정이 127.0.0.1에도 걸리는 PC가 있다 (src/main.py _http_get과 같은 까닭)
+        with _NO_PROXY.open(request, timeout=5) as response:
             return response.status, response.headers.get("Content-Type", ""), response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.headers.get("Content-Type", ""), error.read()
@@ -328,6 +345,13 @@ def main(argv: Sequence[str]) -> int:
         return 1
     if importlib.util.find_spec("PyInstaller") is None:
         print("PyInstaller가 없습니다. 먼저 pip install -r requirements-build.txt 를 하세요.")
+        return 1
+    found = dev_tools_found(_is_installed)
+    if found:
+        print(
+            f"이 venv에는 개발 도구({', '.join(found)})가 깔려 있습니다. 그대로 빌드하면 고지 파일에 없는 "
+            "라이브러리가 exe에 묶일 수 있습니다. 빌드 전용 venv(.venv-build)에서 빌드하세요 (README)."
+        )
         return 1
 
     command = [sys.executable, "-m", "PyInstaller", *pyinstaller_args(ROOT)]
