@@ -100,11 +100,35 @@ export function initSaved({ load, busy }) {
   wrap.addEventListener("focusout", (event) => {
     if (drawer.open && event.relatedTarget && !wrap.contains(event.relatedTarget)) setDrawer(false);
   });
-  // 다른 탭에서 저장하거나 지우면 개수를 맞춘다 (서랍은 열 때마다 다시 읽는다)
+  // 다른 탭에서 저장하거나 지우면 개수를 맞추고, 서랍이 열려 있으면 목록도 다시 그린다
   window.addEventListener("storage", (event) => {
-    if (event.key === SAVED_KEY || event.key === null) refreshCount();
+    if (event.key === SAVED_KEY || event.key === null) syncDrawer();
   });
   refreshCount();
+}
+
+/**
+ * 다른 탭에서 바뀐 목록을 맞춘다. 서랍이 닫혀 있거나 이름을 바꾸는 중이면 개수만 맞춘다 (이름 바꾸기는
+ * 저장하거나 취소할 때 저장소를 다시 읽어 그린다). 메뉴·확인을 연 줄이 없어졌으면 닫는다.
+ */
+function syncDrawer() {
+  if (!drawer.open || drawer.renaming) {
+    refreshCount();
+    return;
+  }
+  reloadDrawer();
+  const has = (query) => drawer.items.some((item) => item.query === query);
+  if (!has(drawer.menu)) drawer.menu = null;
+  if (!has(drawer.confirm)) drawer.confirm = null;
+  renderDrawer();
+}
+
+/** 저장소에서 목록을 다시 읽어 서랍 상태와 머리 개수에 넣는다. */
+function reloadDrawer() {
+  const read = readSaved(storage());
+  drawer.items = read.items;
+  drawer.notice = read.ok ? "" : read.reason;
+  setCount(read.items.length);
 }
 
 function outside(event) {
@@ -120,10 +144,8 @@ function setDrawer(next, { focus = false } = {}) {
   button.setAttribute("aria-expanded", String(next));
   if (next) {
     // 열 때마다 저장소를 다시 읽는다 (다른 탭에서 바꿨을 수 있다)
-    const read = readSaved(storage());
-    Object.assign(drawer, { items: read.items, menu: null, confirm: null, renaming: null });
-    drawer.notice = read.ok ? "" : read.reason;
-    setCount(read.items.length);
+    Object.assign(drawer, { menu: null, confirm: null, renaming: null });
+    reloadDrawer();
     renderDrawer();
     document.addEventListener("pointerdown", outside);
     (panel.querySelector(".saved-main") ?? panel).focus();
@@ -154,7 +176,10 @@ function renderDrawer(focusKey) {
   notice.hidden = !drawer.notice;
   if (!key) return;
   const target = panel.querySelector(`[data-focus="${CSS.escape(key)}"]`);
-  if (!target) return;
+  if (!target) {
+    panel.focus(); // 포커스가 있던 줄이 없어졌다 (지우기, 다른 탭)
+    return;
+  }
   target.focus();
   if (target.tagName === "INPUT") target.select();
 }
@@ -238,6 +263,7 @@ function renameForm(view, index) {
   input.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     event.stopPropagation(); // 서랍은 닫지 않는다
+    reloadDrawer(); // 이름을 바꾸는 동안 다른 탭에서 바뀐 목록을 맞춘다
     endRename(view.query);
   });
   const form = h(
@@ -301,9 +327,9 @@ function remove(query, index) {
     renderDrawer(`menu:${query}`);
     return;
   }
+  // 포커스는 다음 줄, 없으면 앞 줄, 다 지웠으면 서랍 (renderDrawer가 없는 줄이면 서랍으로 옮긴다)
   const next = drawer.items[index] ?? drawer.items[index - 1];
-  renderDrawer(next ? `main:${next.query}` : undefined);
-  if (!next) $("saved-drawer").focus();
+  renderDrawer(next ? `main:${next.query}` : `remove:${query}`);
 }
 
 /** 바꾼 결과를 서랍에 반영한다. 실패하면 알림 줄에 이유를 적고 저장소에 있는 목록을 그린다. */
