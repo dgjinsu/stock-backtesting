@@ -170,6 +170,33 @@ export function removeSaved(items, query) {
   return items.filter((i) => i.query !== query);
 }
 
+// ---------- 고르기 (나란히 비교, F-21 2/4) ----------
+
+/** 나란히 비교에 고를 수 있는 조건 수. */
+export const MAX_PICK = 2;
+export const PICK_LIMIT = "2개까지 고를 수 있습니다. 고른 것 하나를 풀고 다시 골라 주세요.";
+
+/**
+ * 고르기를 켜거나 끈다. picked는 고른 query 배열이다. 늘 새 배열을 돌려주고 받은 배열은 바꾸지 않는다.
+ * 이미 MAX_PICK개인데 새 query를 고르면 그대로 두고 refused: true (먼저 고른 것을 저절로 풀지 않는다).
+ */
+export function togglePick(picked, query) {
+  if (picked.includes(query)) return { picked: picked.filter((q) => q !== query), refused: false };
+  if (picked.length >= MAX_PICK) return { picked: [...picked], refused: true };
+  return { picked: [...picked, query], refused: false };
+}
+
+/** 목록(items)에 없는 query를 뺀다 (이 탭이나 다른 탭에서 지운 조건). 순서는 그대로다. */
+export function prunePicks(picked, items) {
+  const listed = new Set(items.map((item) => item.query));
+  return picked.filter((query) => listed.has(query));
+}
+
+/** 고른 항목을 서랍 목록 순서로 (위 줄이 먼저). 비교 칸 순서다. */
+export function pickedItems(items, picked) {
+  return items.filter((item) => picked.includes(item.query));
+}
+
 // ---------- 표시 ----------
 
 /**

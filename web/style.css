@@ -2078,7 +2078,8 @@ select.field,
 .st-frac {
   margin: 0;
 }
-.st-retry {
+.st-retry,
+.compare-retry {
   display: block;
   margin-top: 10px;
   height: 40px;
@@ -2514,6 +2515,7 @@ select.field,
   display: flex;
   align-items: center;
   gap: 4px;
+  padding-left: 8px; /* 고르기 체크박스가 고른 줄 테두리에 붙지 않게 */
 }
 .saved-main {
   flex: 1 1 auto;
@@ -2635,8 +2637,114 @@ select.field,
   gap: 8px;
   margin-top: 4px;
 }
-.saved-submit {
+.saved-submit,
+.saved-compare {
   height: 40px;
   padding: 0 16px;
   font-size: 14px;
+}
+/* 서랍 머리 줄: 왼쪽 "저장한 조건 N개", 오른쪽 [고른 2개 비교] (시안 v2) */
+.saved-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+/* 비교 고르기 체크: 줄 맨 왼쪽 24px 칸 전체가 누르는 자리, 상자는 18px */
+.saved-pick {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.saved-check {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--text);
+  cursor: pointer;
+}
+/* 고른 줄: 2px 진한 테두리 (시안). 줄 높이를 바꾸지 않게 안쪽 그림자로 그린다 */
+.saved-row.picked {
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 2px var(--text);
+}
+
+/* ---------- 나란히 비교 (F-21 2/4) ---------- */
+/* 비교 동안 조건 패널·접힌 줄·처음 안내·결과를 가린다. hidden은 그대로라 닫으면 앞 화면이 돌아온다 */
+.layout.comparing > .panel,
+.layout.comparing #cond-bar,
+.layout.comparing #empty,
+.layout.comparing #output {
+  display: none;
+}
+.compare {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.compare[hidden] {
+  display: none;
+}
+.compare-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+#compare-h {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.compare-status {
+  margin: -8px 0 0;
+  font-size: 13px;
+}
+/* 두 칸을 나란히. 칸 안의 카드는 넓은 창에서도 한 줄에 한 장 */
+.compare-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.compare-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.compare-name {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.compare-line,
+.compare-sub {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.compare-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+.compare-body {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.compare-col .cards {
+  grid-template-columns: minmax(0, 1fr);
+}
+.compare-wait {
+  margin: 0;
+  padding: 32px 0;
+  text-align: center;
 }
