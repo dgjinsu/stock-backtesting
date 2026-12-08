@@ -1,27 +1,34 @@
 // 저장한 조건 화면 (F-21): 결과 머리의 [조건 저장]과 그 패널, 머리의 [저장한 조건 N]과 서랍.
-// 저장 형식·검사·글은 saveddata.js가 만든다. 계산은 app.js가 넘긴 load(cond)가 한다
-// (app.js를 import하지 않는다). 패널과 서랍은 CSV 옵션 패널과 같은 대화 상자 규칙을 따른다:
+// 서랍 줄의 체크로 2개를 골라 [고른 2개 비교]를 누르면 나란히 비교를 연다 (F-21 2/4).
+// 저장 형식·검사·고르기·글은 saveddata.js가 만든다. 계산은 app.js가 넘긴 load(cond), 비교는
+// compare(items)가 한다 (app.js·compare.js를 import하지 않는다). 패널과 서랍은 CSV 옵션 패널과 같은 대화 상자 규칙을 따른다:
 // 열면 첫 컨트롤에 포커스, Esc·[취소]·저장 성공은 닫고 연 버튼으로 포커스, 바깥을 누르거나 Tab으로
 // 벗어나면 닫기만 한다.
 
+import { COMPARE_BUTTON } from "./comparedata.js";
 import { h, icon } from "./dom.js";
 import {
   DRAWER_NOTE,
   EMPTY_SAVED,
   LOAD_BUSY,
   MAX_NAME,
+  MAX_PICK,
+  PICK_LIMIT,
   SAVED_DONE,
   SAVED_KEY,
   SAVE_NOTE,
   STORAGE_OFF,
   addSaved,
   defaultName,
+  pickedItems,
+  prunePicks,
   readSaved,
   removeSaved,
   renameSaved,
   savedCond,
   savedItem,
   savedRow,
+  togglePick,
   updateSaved,
 } from "./saveddata.js";
 
@@ -40,14 +47,23 @@ function storage() {
   }
 }
 
-/** app.js가 넘긴 콜백: load(cond)는 폼에 넣고 계산한다, busy()는 계산 중인지. */
-const app = { load: () => {}, busy: () => false };
+/**
+ * app.js가 넘긴 콜백: load(cond)는 폼에 넣고 계산한다, busy()는 계산 중인지(폼 계산이나 비교 계산),
+ * compare(items)는 고른 두 조건 [{name, query}, …]으로 나란히 비교를 연다.
+ */
+const app = { load: () => {}, busy: () => false, compare: () => {} };
 
 /**
  * 서랍 상태. menu는 메뉴를 연 줄, confirm은 [지우기]를 한 번 누른 줄, renaming은 이름을 바꾸는 줄의
  * query다. notice는 서랍 알림 줄 글이다.
  */
 const drawer = { open: false, items: [], menu: null, confirm: null, renaming: null, notice: "" };
+
+/**
+ * 비교에 고른 조건의 query (2개까지). 서랍을 닫아도 남고 새로고침하면 없어진다 (저장하지 않는다,
+ * 결정 보드 d92). 목록을 다시 읽거나 지울 때 목록에 없는 것은 뺀다.
+ */
+let picked = [];
 
 /**
  * 서랍의 고정 부분: 다시 그리는 본문, 알림 줄, 안내. 알림 줄(role="alert")은 처음 한 번만 만들고 글이
@@ -67,6 +83,19 @@ function drawerParts() {
   return parts;
 }
 
+/** 알림 줄 글을 drawer.notice에 맞춘다. 글이 같으면 건드리지 않는다 (같은 알림을 또 읽지 않게). */
+function paintNotice() {
+  const { notice } = drawerParts();
+  if (notice.textContent !== drawer.notice) notice.textContent = drawer.notice;
+  notice.hidden = !drawer.notice;
+}
+
+/** [고른 2개 비교]는 정확히 2개를 골랐을 때만 누를 수 있다. 목록이 비어 버튼이 없으면 건너뛴다. */
+function paintCompareButton() {
+  const button = $("saved-drawer").querySelector(".saved-compare");
+  if (button) button.disabled = picked.length !== MAX_PICK;
+}
+
 /** 알림 줄을 지운다. 저장소를 쓸 수 없다는 알림은 서랍을 닫을 때까지 남긴다 (빈 안내 대신 보이는 것이다). */
 function clearNotice() {
   if (drawer.notice !== STORAGE_OFF) drawer.notice = "";
@@ -84,9 +113,10 @@ function refreshCount() {
 // ---------- 머리 [저장한 조건 N]과 서랍 ----------
 
 /** 머리 버튼과 서랍을 엮고 처음 개수를 읽는다. */
-export function initSaved({ load, busy }) {
+export function initSaved({ load, busy, compare }) {
   app.load = load;
   app.busy = busy;
+  app.compare = compare;
   const button = $("saved-open");
   const wrap = button.parentElement;
   button.prepend(icon(BOOKMARK_ICON));
@@ -123,11 +153,12 @@ function syncDrawer() {
   renderDrawer();
 }
 
-/** 저장소에서 목록을 다시 읽어 서랍 상태와 머리 개수에 넣는다. */
+/** 저장소에서 목록을 다시 읽어 서랍 상태와 머리 개수에 넣는다. 없어진 조건은 고른 것에서 뺀다. */
 function reloadDrawer() {
   const read = readSaved(storage());
   drawer.items = read.items;
   drawer.notice = read.ok ? "" : read.reason;
+  picked = prunePicks(picked, drawer.items);
   setCount(read.items.length);
 }
 
@@ -167,26 +198,61 @@ function renderDrawer(focusKey) {
   // 저장소를 읽지 못했으면 "없습니다" 대신 알림 줄의 이유만 보인다
   const empty =
     drawer.notice === STORAGE_OFF ? null : h("p", { class: "saved-empty", text: EMPTY_SAVED });
-  const { body, notice } = drawerParts();
-  body.replaceChildren(
-    h("div", { class: "saved-head" }, "저장한 조건 ", h("span", { class: "mono", text: n }), "개"),
+  const head = h(
+    "div",
+    { class: "saved-head" },
+    "저장한 조건 ",
+    h("span", { class: "mono", text: n }),
+    "개",
+  );
+  // 시안 v2: 머리 줄 오른쪽 채운 주 버튼. 2개를 골랐을 때만 누를 수 있다 (결정 보드 d92)
+  const compare = n
+    ? h("button", {
+        type: "button",
+        class: "primary saved-compare",
+        "data-focus": "compare",
+        disabled: picked.length !== MAX_PICK,
+        onclick: startCompare,
+        text: COMPARE_BUTTON,
+      })
+    : null;
+  drawerParts().body.replaceChildren(
+    h("div", { class: "saved-head-row" }, head, compare),
     n ? h("ul", { class: "saved-list" }, ...rows) : empty,
   );
-  if (notice.textContent !== drawer.notice) notice.textContent = drawer.notice;
-  notice.hidden = !drawer.notice;
+  paintNotice();
   if (!key) return;
   const target = panel.querySelector(`[data-focus="${CSS.escape(key)}"]`);
-  if (!target) {
-    panel.focus(); // 포커스가 있던 줄이 없어졌다 (지우기, 다른 탭)
+  // 포커스가 있던 줄이 없어졌거나(지우기, 다른 탭) 그 버튼이 잠겼으면 서랍으로 옮긴다
+  if (!target || target.disabled) {
+    panel.focus();
     return;
   }
   target.focus();
   if (target.tagName === "INPUT") target.select();
 }
 
-/** 서랍 줄: 본문 버튼(누르면 계산), 오른쪽 ⋯ 메뉴 버튼, 펼친 메뉴([이름 바꾸기] [지우기]). */
+/**
+ * 서랍 줄: 왼쪽 비교 고르기 체크, 본문 버튼(누르면 계산), 오른쪽 ⋯ 메뉴 버튼, 펼친 메뉴
+ * ([이름 바꾸기] [지우기]). 체크는 본문 밖이라 이름을 바꾸는 중에도 남는다.
+ */
 function row(view, index) {
   const { query, best } = view;
+  const chosen = picked.includes(query);
+  // 24px 칸 전체를 label로 감싸 누르는 자리를 넓힌다. 이름은 화면에 안 보이는 글로 단다
+  const check = h("input", {
+    type: "checkbox",
+    class: "saved-check",
+    "data-focus": `pick:${query}`,
+    checked: chosen,
+  });
+  check.addEventListener("change", () => onPick(query, check));
+  const pick = h(
+    "label",
+    { class: "saved-pick" },
+    check,
+    h("span", { class: "sr", text: `${view.name} 비교에 고르기` }),
+  );
   const menuId = `saved-menu-${index}`;
   const menuOpen = drawer.menu === query;
   const body =
@@ -242,7 +308,12 @@ function row(view, index) {
       text: confirming ? "지우기 확인" : "지우기",
     }),
   );
-  return h("li", { class: "saved-row" }, h("div", { class: "saved-top" }, body, menuButton), menu);
+  return h(
+    "li",
+    { class: chosen ? "saved-row picked" : "saved-row" },
+    h("div", { class: "saved-top" }, pick, body, menuButton),
+    menu,
+  );
 }
 
 /**
@@ -291,6 +362,45 @@ function openItem(query) {
   app.load(savedCond(query));
 }
 
+/**
+ * 체크를 바꾼다. 서랍을 다시 그리지 않고 그 줄·버튼·알림만 고친다 (이름을 바꾸던 칸의 글과 포커스를
+ * 지키려고). 이미 2개면 체크를 되돌리고 알린다 (먼저 고른 것을 저절로 풀지 않는다, 결정 보드 d91).
+ */
+function onPick(query, box) {
+  const { picked: next, refused } = togglePick(picked, query);
+  if (refused) {
+    box.checked = false;
+    drawer.notice = PICK_LIMIT;
+  } else {
+    picked = next;
+    clearNotice();
+    box.closest(".saved-row").classList.toggle("picked", picked.includes(query));
+  }
+  paintNotice();
+  paintCompareButton();
+}
+
+/**
+ * [고른 2개 비교]: 계산 중이면 알리기만 한다. 아니면 저장소를 다시 읽어(이름을 바꾸는 동안 다른 탭에서
+ * 지웠을 수 있다) 고른 두 조건을 서랍 목록 순서로 넘긴다. 포커스는 비교 화면이 옮긴다.
+ */
+function startCompare() {
+  if (app.busy()) {
+    drawer.notice = LOAD_BUSY;
+    paintNotice();
+    return;
+  }
+  reloadDrawer();
+  const items = pickedItems(drawer.items, picked);
+  if (items.length !== MAX_PICK) {
+    drawer.renaming = null;
+    renderDrawer("compare");
+    return;
+  }
+  setDrawer(false);
+  app.compare(items.map(({ name, query }) => ({ name, query })));
+}
+
 function toggleMenu(query) {
   clearNotice(); // "계산하는 중입니다" 같은 지난 알림이 남지 않게
   drawer.menu = drawer.menu === query ? null : query;
@@ -336,6 +446,7 @@ function remove(query, index) {
 function commit(result) {
   drawer.items = result.items;
   drawer.notice = result.ok ? "" : result.reason;
+  picked = prunePicks(picked, drawer.items);
   setCount(result.items.length);
   return result.ok;
 }

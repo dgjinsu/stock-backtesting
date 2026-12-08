@@ -2,9 +2,9 @@
 // 화면은 compare.js가 그린다 (상세 설계 5절 "나란히 비교").
 //
 // 칸 상태 (ColumnState)
-//   { loading: true }                                   계산 중 (compare.js가 만든다)
-//   { ok: true, data }                                  data는 /api/backtest 응답 {params, results, errors, chart}
-//   { ok: false, title, detail, retry }                 실패. retry가 참이면 [다시 시도]를 둔다
+//   { loading: true }                      계산 중 (compare.js가 만든다)
+//   { ok: true, data }                     data는 /api/backtest 응답 {params, results, errors, chart}
+//   { ok: false, title, detail, retry }    실패. retry가 참이면 [다시 시도]를 둔다
 
 import { MAX_SYMBOLS, backtestBody } from "./conditions.js";
 import { savedCond } from "./saveddata.js";

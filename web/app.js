@@ -1,5 +1,6 @@
 // 적립식 백테스트 화면: 조건 패널, 검색, 입력 검사, 주소 공유, 결과(카드·비교 표·알림·안내),
-// 결과 탭과 조건 패널 접기(F-11), 매수 규칙(F-17), 양도세 어림 스위치(F-20), 조건 저장(F-21, saved.js).
+// 결과 탭과 조건 패널 접기(F-11), 매수 규칙(F-17), 양도세 어림 스위치(F-20), 조건 저장(F-21, saved.js),
+// 나란히 비교(F-21, compare.js).
 // 계산은 서버(/api/backtest)가 하고 여기서는 입력을 받고 결과를 그린다 (아키텍처 1절).
 
 import {
@@ -28,6 +29,7 @@ import { buysSection, csvButton } from "./buys.js";
 import { cardBuysText, headLines } from "./buysdata.js";
 import { sparkline } from "./chartdata.js";
 import { chartSection, clearCharts } from "./charts.js";
+import { closeCompare, compareBusy, initCompare, openCompare } from "./compare.js";
 import { h, icon, keepFocus, svgEl, swatch } from "./dom.js";
 import {
   advancedText,
@@ -463,6 +465,7 @@ function revealSearch() {
 function onSearchShortcut(event) {
   if (!isSearchShortcut(event, MAC)) return;
   event.preventDefault();
+  closeCompare(); // 비교 중이면 패널이 가려져 있다. 닫아야 펼칠지 알 수 있다
   expandPanel();
   const input = $("sym-search");
   // focus()가 스크롤하지 않게 하고, 목록 자리까지 보이게 아래에서 직접 스크롤한다
@@ -517,14 +520,17 @@ function setLoading(on) {
  * 계산하지 않은 값은 쓰지 않는다). 돌려주는 함수는 { status, json }을, 연결 실패면 null을 준다.
  */
 function loadDailyFor(cond) {
-  return async (symbols) => {
-    try {
-      const { response, json } = await post(dailyBody(cond, symbols));
-      return { status: response.status, json };
-    } catch {
-      return null;
-    }
-  };
+  return (symbols) => sendBacktest(dailyBody(cond, symbols));
+}
+
+/** POST /api/backtest. 연결 실패면 null, 아니면 { status, json } (본문이 JSON이 아니면 json null). 던지지 않는다. */
+async function sendBacktest(body) {
+  try {
+    const { response, json } = await post(body);
+    return { status: response.status, json };
+  } catch {
+    return null;
+  }
 }
 
 async function post(body) {
@@ -537,6 +543,9 @@ async function post(body) {
 }
 
 async function run() {
+  // 나란히 비교 중이면 먼저 닫는다 (서랍 줄 누르기도 여기로 온다). 검사에 걸리면 패널의 오류가 보이게
+  // 검사보다 앞에 둔다. 비교 계산 중에는 서랍이 계산을 막으니 폼 계산과 겹치지 않는다
+  closeCompare();
   const errors = validate();
   showErrors(errors);
   if (Object.keys(errors).length || state.loading) return;
@@ -744,7 +753,7 @@ const SPARK_H = 54;
  * 카드가 여러 개라 Chart.js 인스턴스를 늘리지 않게 SVG로 그린다 (Chart.js를 못 불러와도 보인다).
  * 좌표는 chartdata.js의 sparkline이 만들고, aria-label에 그래프의 마지막 수익률을 적는다.
  */
-function sparkBox(result, chart) {
+function sparkBox(result, chart, slotOf) {
   const line = sparkline(chart.series[result.symbol]?.return_pct, { height: SPARK_H });
   if (!line) return null;
   const s = result.summary;
@@ -806,7 +815,7 @@ function kvCell(label, value, { tone = "", light = false, sub = null } = {}) {
  * ① 머리(선 견본·코드·이름·분할 반영) ② 수익률 ③ XIRR·손익 한 줄 ④ 2열 칸 ⑤ 목록 ⑥ 작은 그래프.
  * v1·v2 카드의 항목과 글은 하나도 빼지 않는다 (손익은 ③ 한 곳에 둔다).
  */
-function card(result, params, chart) {
+function card(result, params, chart, slotOf) {
   const invest = params.currency;
   const s = result.summary;
   const cur = result.currency;
@@ -911,7 +920,7 @@ function card(result, params, chart) {
         underwaterText(s),
       ),
     ),
-    sparkBox(result, chart),
+    sparkBox(result, chart, slotOf),
   );
 }
 
@@ -1084,7 +1093,11 @@ function renderResult(data) {
     tabPanel(
       "summary",
       insightsSection(data),
-      h("div", { class: "cards" }, ...data.results.map((r) => card(r, data.params, data.chart))),
+      h(
+        "div",
+        { class: "cards" },
+        ...data.results.map((r) => card(r, data.params, data.chart, slotOf)),
+      ),
       compareTable(data),
       chartSection(data, slotOf),
     ),
@@ -1234,6 +1247,14 @@ function layoutPanel() {
  * 접혀 있으면 "조건 펼치기"를 누른 것처럼 편다 (Ctrl+K). 탭과 주소는 그대로다.
  * 버튼의 click()은 토글이라 이미 펼쳐져 있으면 접히므로 쓰지 않는다.
  */
+/**
+ * 나란히 비교(F-21) 동안 조건 패널·접힌 줄·처음 안내·결과를 CSS로 가린다. hidden 속성과 resultView는
+ * 건드리지 않으므로 클래스를 빼면 앞 화면(보던 탭, F-11 접힘)이 그대로 돌아온다.
+ */
+function setComparing(on) {
+  document.querySelector(".layout").classList.toggle("comparing", on);
+}
+
 function expandPanel() {
   if (!$("panel").hidden) return;
   resultView.expanded = true;
@@ -1409,7 +1430,16 @@ function init() {
   wireShortcut();
   wireCondBar();
   wireTheme();
-  initSaved({ load: openSaved, busy: () => state.loading });
+  initCompare({
+    card,
+    alerts,
+    notice,
+    send: sendBacktest,
+    setComparing,
+    returnFocus: () => $("saved-open").focus(),
+  });
+  // 폼 계산이나 비교 계산 중에는 서랍 줄 누르기·[고른 2개 비교]를 막는다
+  initSaved({ load: openSaved, busy: () => state.loading || compareBusy(), compare: openCompare });
   changed();
   if (fromUrl.codes.length) run();
 }
