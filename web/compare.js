@@ -89,7 +89,7 @@ export function openCompare(items) {
   view.cols.replaceChildren(...session.columns.map((c) => c.section));
   app.setComparing(true);
   $("compare").hidden = false;
-  view.title.focus(); // 결과 자리 맨 위라 focus()가 스크롤도 한다 (머리 줄 아래는 scroll-margin-top)
+  view.title.focus(); // 결과 자리 맨 위라 focus()가 스크롤도 한다 (머리 줄에 가리지 않게 html scroll-padding-top)
   for (const c of session.columns) request(c);
 }
 
@@ -131,8 +131,18 @@ function request(col) {
   setColumn(col, { loading: true });
   app.send(col.body).then((reply) => {
     if (session?.gen !== gen || col.ticket !== ticket) return;
-    setColumn(col, columnState(reply));
+    setColumn(col, readReply(reply));
   });
+}
+
+/** 답 → 칸 상태. 답 모양이 틀려 던져도 칸이 "계산하는 중…"에 머물지 않게 그리기 실패로 바꾼다. */
+function readReply(reply) {
+  try {
+    return columnState(reply);
+  } catch (error) {
+    console.error(error);
+    return DRAW_FAILED;
+  }
 }
 
 function setColumn(col, state) {

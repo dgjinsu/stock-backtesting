@@ -1244,10 +1244,6 @@ function layoutPanel() {
 }
 
 /**
- * 접혀 있으면 "조건 펼치기"를 누른 것처럼 편다 (Ctrl+K). 탭과 주소는 그대로다.
- * 버튼의 click()은 토글이라 이미 펼쳐져 있으면 접히므로 쓰지 않는다.
- */
-/**
  * 나란히 비교(F-21) 동안 조건 패널·접힌 줄·처음 안내·결과를 CSS로 가린다. hidden 속성과 resultView는
  * 건드리지 않으므로 클래스를 빼면 앞 화면(보던 탭, F-11 접힘)이 그대로 돌아온다.
  */
@@ -1255,6 +1251,10 @@ function setComparing(on) {
   document.querySelector(".layout").classList.toggle("comparing", on);
 }
 
+/**
+ * 접혀 있으면 "조건 펼치기"를 누른 것처럼 편다 (Ctrl+K). 탭과 주소는 그대로다.
+ * 버튼의 click()은 토글이라 이미 펼쳐져 있으면 접히므로 쓰지 않는다.
+ */
 function expandPanel() {
   if (!$("panel").hidden) return;
   resultView.expanded = true;
