@@ -10,6 +10,7 @@ import {
   advancedTags,
   advancedText,
   condLine,
+  eachText,
   freqText,
   fx,
   fxIncluded,
@@ -29,6 +30,7 @@ import {
   shownMoney,
   shownPrice,
   signedMoney,
+  spanText,
   times,
 } from "../../web/format.js";
 import { ALL_START } from "../../web/conditions.js";
@@ -710,4 +712,66 @@ test("advancedTags: 접힌 조건 줄(condLine)이 붙이는 고급 조건 글�
     condLine(all),
     `${LINE} · ${SWITCH_TAG} · 수수료 0.25% · 양도세 반영 · ${FX_OFF_TAG}`,
   );
+});
+
+// ---------- 기간 글과 주기·금액 글 (이슈 #92): 결과 머리 제목과 저장한 조건 한 줄이 같이 쓴다 ----------
+// spanText(params): "5년", "3년 6개월", 시작일이 ALL_START 이하면 "상장 이후 전체".
+// eachText(params): "매월 1일 200만원". params는 API 응답의 params(요청 그대로)다.
+
+const SPAN_CASES = [
+  { id: "예시 조건은 5년", params: PARAMS, want: "5년" },
+  { id: "년과 개월", params: { ...PARAMS, start: "2023-05-25" }, want: "3년 6개월" },
+  { id: "개월만", params: { ...PARAMS, start: "2026-03-25" }, want: "8개월" },
+  {
+    id: "시작일이 전체면 상장 이후 전체",
+    params: { ...PARAMS, start: ALL_START },
+    want: "상장 이후 전체",
+  },
+  {
+    id: "시작일이 전체보다 앞이어도 상장 이후 전체",
+    params: { ...PARAMS, start: "1970-01-01" },
+    want: "상장 이후 전체",
+  },
+];
+
+for (const { id, params, want } of SPAN_CASES) {
+  test(`spanText: ${id}`, () => {
+    assert.equal(spanText(params), want);
+  });
+}
+
+const EACH_CASES = [
+  { id: "예시 조건은 매월 1일 200만원", params: PARAMS, want: "매월 1일 200만원" },
+  {
+    id: "매주 월요일 50만원",
+    params: { ...PARAMS, freq: "weekly", anchor: 0, amount: 500_000 },
+    want: "매주 월요일 50만원",
+  },
+  { id: "매월 말일", params: { ...PARAMS, anchor: 31 }, want: "매월 말일 200만원" },
+  {
+    id: "매일 10만원",
+    params: { ...PARAMS, freq: "daily", anchor: null, amount: 100_000 },
+    want: "매일 10만원",
+  },
+  {
+    id: "달러는 통화 기호와 소수 2자리",
+    params: { ...PARAMS, amount: 1500, currency: "USD" },
+    want: "매월 1일 $1,500.00",
+  },
+];
+
+for (const { id, params, want } of EACH_CASES) {
+  test(`eachText: ${id}`, () => {
+    assert.equal(eachText(params), want);
+  });
+}
+
+test("spanText·eachText: 결과 머리 제목의 둘째·셋째 조각과 같다", () => {
+  const params = { ...PARAMS, ...RULE, rule: "ma_dip" };
+  assert.equal(
+    headTitle(params, 2),
+    `2개 종목 · ${eachText(params)} · ${spanText(params)} · ${MA_DIP_TAG}`,
+  );
+  const all = { ...PARAMS, start: ALL_START };
+  assert.equal(headTitle(all, 1), `1개 종목 · ${eachText(all)} · ${spanText(all)}`);
 });

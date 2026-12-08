@@ -58,6 +58,26 @@
           ><span class="dot" aria-hidden="true"></span
           ><span id="data-status-text">Yahoo Finance</span></span
         >
+        <div class="saved-wrap">
+          <button
+            type="button"
+            class="ghost saved-open"
+            id="saved-open"
+            aria-expanded="false"
+            aria-controls="saved-drawer"
+            aria-haspopup="dialog"
+          >
+            <span>저장한 조건</span> <span class="saved-count mono" id="saved-count">0</span>
+          </button>
+          <div
+            class="saved-drawer"
+            id="saved-drawer"
+            role="dialog"
+            aria-label="저장한 조건"
+            tabindex="-1"
+            hidden
+          ></div>
+        </div>
         <button type="button" class="icon-btn" id="theme-toggle" aria-label="라이트 모드로 바꾸기">
           <svg
             class="when-light"
