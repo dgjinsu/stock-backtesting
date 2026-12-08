@@ -154,7 +154,7 @@ export function compareAxis(charts, must, maxPoints = COMPARE_MAX_POINTS) {
 
 /**
  * 나란히 비교 수익률 그래프 모델. sides는 [{ name, data }] 두 칸이고 data는 /api/backtest 응답이거나
- * 계산하지 못했으면 null이다. slotOf는 compareSlots의 Map, hidden은 숨긴 선 key(`칸:종목`)의 Set이다.
+ * 계산하지 못했으면 null이다. slots는 compareSlots의 Map(종목 → 색 자리), hidden은 숨긴 선 key(`칸:종목`)의 Set이다.
  * 두 칸 모두 null이면 null.
  *
  * - labels: 두 칸 날짜를 합친 축. 줄여도 칸마다 첫날·마지막 날·종목별 최고·최저 날은 남긴다.
@@ -163,7 +163,7 @@ export function compareAxis(charts, must, maxPoints = COMPARE_MAX_POINTS) {
  * - legend: 계산된 칸마다 한 줄. 숨긴 항목도 hidden: true로 남고 마지막 값을 적는다.
  * - notes: 날짜를 골라 그렸으면 COMPARE_SAMPLED_NOTE, 이어서 한 칸만 실패했으면 sideFailedNote.
  */
-export function compareChart(sides, slotOf, hidden = new Set(), maxPoints = COMPARE_MAX_POINTS) {
+export function compareChart(sides, slots, hidden = new Set(), maxPoints = COMPARE_MAX_POINTS) {
   const computed = sides.map((side, index) => ({ ...side, index })).filter((s) => s.data);
   if (!computed.length) return null;
   const must = [];
@@ -182,7 +182,7 @@ export function compareChart(sides, slotOf, hidden = new Set(), maxPoints = COMP
     for (const { symbol } of data.results) {
       if (!series[symbol]) continue;
       const key = `${side}:${symbol}`;
-      const slot = slotOf.get(symbol) ?? 0;
+      const slot = slots.get(symbol) ?? 0;
       const dash = SIDE_DASHES[side];
       const values = series[symbol].return_pct;
       const off = hidden.has(key);

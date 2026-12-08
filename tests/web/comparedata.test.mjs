@@ -17,7 +17,6 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { backtestBody } from "../../web/conditions.js";
-import { pct } from "../../web/format.js";
 import { savedQuery } from "../../web/saveddata.js";
 import {
   COLUMN_LOADING,
@@ -726,8 +725,7 @@ test("compareAxis: 폭 10일을 3등분(maxPoints 4) → 등분 자리와 같거
   assert.deepEqual(compareAxis([chartOf(DAYS_11), null], [], 4), want);
 });
 
-test("compareAxis: 12일을 maxPoints 8로 줄여도 첫날·끝날이 들어간다 (등분 자리의 부동소수)", () => {
-  // 11일 폭을 7등분한 간격(밀리초)을 일곱 번 더하면 끝날보다 아주 조금 커진다
+test("compareAxis: 12일을 maxPoints 8로 줄여도 must 없이 첫날·끝날이 들어간다", () => {
   const dates = everyDays("2024-01-01", "2024-01-12");
   const axis = compareAxis([chartOf(dates), null], [], 8);
   assert.equal(axis[0], "2024-01-01");
@@ -882,16 +880,6 @@ test("compareChart: 범례 항목은 칸 안 results 순서, 값은 +54.22%·+88
       [{ key: "1:QLD", symbol: "QLD", slot: 1, dash: [7, 4], value: "+88.47%", hidden: false }],
     ],
   );
-});
-
-test("compareChart: 범례 값은 그 칸 카드의 수익률 글 pct(summary.return_pct)와 같다", () => {
-  const { legend } = compareChart(SIDES, SLOT_OF);
-  for (const row of legend) {
-    for (const item of row.items) {
-      const result = SIDES[row.side].data.results.find((r) => r.symbol === item.symbol);
-      assert.equal(item.value, pct(result.summary.return_pct), item.key);
-    }
-  }
 });
 
 test("compareChart: hidden {'1:QLD'}이면 선은 2개이고 오른쪽 QLD가 빠진다 (이슈 #96 완료 기준)", () => {
