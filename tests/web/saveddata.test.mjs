@@ -662,6 +662,8 @@ const BAD_BEST = [
   { id: "배열", value: [BEST_QLD] },
   { id: "symbol 없음", value: { return_pct: 88.19, xirr_pct: 25.75 } },
   { id: "return_pct가 글", value: { symbol: "QLD", return_pct: "88.19", xirr_pct: 25.75 } },
+  { id: "xirr_pct가 글", value: { symbol: "QLD", return_pct: 88.19, xirr_pct: "25.75" } },
+  { id: "xirr_pct 없음", value: { symbol: "QLD", return_pct: 88.19 } },
   { id: "없음", value: undefined },
 ];
 
@@ -841,6 +843,19 @@ test("writeSaved: setItem이 QuotaExceededError를 던지면 실패(STORAGE_FULL
   const storage = fakeStorage({}, { setError: quotaError() });
   assert.deepEqual(writeSaved(storage, [A]), { ok: false, reason: STORAGE_FULL });
 });
+
+// 브라우저마다 공간 참 예외가 다르다: Firefox 옛 판은 이름이, 옛 WebKit은 code 22만 맞는다
+const QUOTA_ERRORS = [
+  { id: "이름 NS_ERROR_DOM_QUOTA_REACHED", error: { name: "NS_ERROR_DOM_QUOTA_REACHED" } },
+  { id: "code 22", error: { name: "Error", code: 22 } },
+];
+
+for (const { id, error } of QUOTA_ERRORS) {
+  test(`writeSaved: setItem이 ${id}인 예외를 던지면 실패(STORAGE_FULL)`, () => {
+    const storage = fakeStorage({}, { setError: error });
+    assert.deepEqual(writeSaved(storage, [A]), { ok: false, reason: STORAGE_FULL });
+  });
+}
 
 test("writeSaved: setItem이 다른 예외(SecurityError)를 던지면 실패(STORAGE_OFF)", () => {
   const storage = fakeStorage({}, { setError: securityError() });

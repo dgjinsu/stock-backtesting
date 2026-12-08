@@ -2490,6 +2490,11 @@ select.field,
 .saved-pop[hidden] {
   display: none;
 }
+.saved-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
 .saved-head,
 .saved-pop-title {
   font-size: 15px;

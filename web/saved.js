@@ -49,6 +49,29 @@ const app = { load: () => {}, busy: () => false };
  */
 const drawer = { open: false, items: [], menu: null, confirm: null, renaming: null, notice: "" };
 
+/**
+ * 서랍의 고정 부분: 다시 그리는 본문, 알림 줄, 안내. 알림 줄(role="alert")은 처음 한 번만 만들고 글이
+ * 바뀔 때만 고친다. 다시 그릴 때마다 새로 만들면 메뉴를 열고 닫을 때마다 같은 알림을 또 읽는다.
+ */
+let parts = null;
+
+function drawerParts() {
+  if (!parts) {
+    parts = {
+      body: h("div", { class: "saved-body" }),
+      notice: h("p", { class: "saved-error", role: "alert", hidden: true }),
+    };
+    const note = h("p", { class: "saved-note", text: DRAWER_NOTE });
+    $("saved-drawer").replaceChildren(parts.body, parts.notice, note);
+  }
+  return parts;
+}
+
+/** 알림 줄을 지운다. 저장소를 쓸 수 없다는 알림은 서랍을 닫을 때까지 남긴다 (빈 안내 대신 보이는 것이다). */
+function clearNotice() {
+  if (drawer.notice !== STORAGE_OFF) drawer.notice = "";
+}
+
 function setCount(n) {
   $("saved-count").textContent = String(n);
 }
@@ -122,12 +145,13 @@ function renderDrawer(focusKey) {
   // 저장소를 읽지 못했으면 "없습니다" 대신 알림 줄의 이유만 보인다
   const empty =
     drawer.notice === STORAGE_OFF ? null : h("p", { class: "saved-empty", text: EMPTY_SAVED });
-  panel.replaceChildren(
+  const { body, notice } = drawerParts();
+  body.replaceChildren(
     h("div", { class: "saved-head" }, "저장한 조건 ", h("span", { class: "mono", text: n }), "개"),
     n ? h("ul", { class: "saved-list" }, ...rows) : empty,
-    h("p", { class: "saved-error", role: "alert", hidden: !drawer.notice, text: drawer.notice }),
-    h("p", { class: "saved-note", text: DRAWER_NOTE }),
   );
+  if (notice.textContent !== drawer.notice) notice.textContent = drawer.notice;
+  notice.hidden = !drawer.notice;
   if (!key) return;
   const target = panel.querySelector(`[data-focus="${CSS.escape(key)}"]`);
   if (!target) return;
@@ -242,6 +266,7 @@ function openItem(query) {
 }
 
 function toggleMenu(query) {
+  clearNotice(); // "계산하는 중입니다" 같은 지난 알림이 남지 않게
   drawer.menu = drawer.menu === query ? null : query;
   drawer.confirm = null;
   drawer.renaming = null;
@@ -249,6 +274,7 @@ function toggleMenu(query) {
 }
 
 function startRename(query) {
+  clearNotice();
   drawer.renaming = query;
   drawer.menu = null;
   drawer.confirm = null;
