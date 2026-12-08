@@ -1,11 +1,11 @@
 // 적립식 백테스트 화면: 조건 패널, 검색, 입력 검사, 주소 공유, 결과(카드·비교 표·알림·안내),
-// 결과 탭과 조건 패널 접기(F-11), 매수 규칙(F-17), 양도세 어림 스위치(F-20).
+// 결과 탭과 조건 패널 접기(F-11), 매수 규칙(F-17), 양도세 어림 스위치(F-20), 조건 저장(F-21, saved.js).
 // 계산은 서버(/api/backtest)가 하고 여기서는 입력을 받고 결과를 그린다 (아키텍처 1절).
 
 import {
   ALL_START,
   BUY_RULES,
-  DEFAULT_RULE,
+  COND_DEFAULTS,
   DEFAULT_TAB,
   MAX_SYMBOLS,
   RESULT_TABS,
@@ -43,6 +43,7 @@ import {
 } from "./format.js";
 import { highlights, summaryParts } from "./insights.js";
 import { isSearchShortcut, searchScrollDelta, shortcutAria, shortcutLabel } from "./keys.js";
+import { initSaved, saveButton } from "./saved.js";
 import { clearStrategy, showStrategy, strategyPanel } from "./strategy.js";
 import {
   SORT_HINT,
@@ -72,16 +73,7 @@ const state = {
   symbols: [], // { code, name, slot }
   start: "",
   end: "",
-  freq: "monthly",
-  monthDay: 1,
-  weekDay: 0,
-  amount: 2_000_000,
-  currency: "KRW",
-  fractional: true,
-  fee: 0,
-  tax: false, // 해외주식 양도세 어림 (F-20)
-  includeFx: true, // 환율 변동 포함 (F-24). 끄면 주소 fx=0, 계산하기를 눌러야 결과에 들어간다
-  rule: DEFAULT_RULE, // 매수 규칙 (F-17). 이평선 기간·기준 종목은 늘 200일·QQQ (결정 d43)
+  ...COND_DEFAULTS, // 주기·금액·통화·매수 규칙(F-17)·고급 설정(양도세 F-20, 환율 변동 포함 F-24)
   loading: false,
   serverErrors: {},
   badSymbols: new Map(), // code → 이유
@@ -670,13 +662,8 @@ function header(data) {
   return h(
     "div",
     { class: "res-head" },
-    h(
-      "div",
-      {},
-      h("h2", { text: title }),
-      h("p", { text: sub }),
-    ),
-    h("div", { class: "actions" }, copy, csvButton(data)),
+    h("div", {}, h("h2", { text: title }), h("p", { text: sub })),
+    h("div", { class: "actions" }, saveButton(data, resultView.shown), copy, csvButton(data)),
   );
 }
 
@@ -1097,11 +1084,7 @@ function renderResult(data) {
     tabPanel(
       "summary",
       insightsSection(data),
-      h(
-        "div",
-        { class: "cards" },
-        ...data.results.map((r) => card(r, data.params, data.chart)),
-      ),
+      h("div", { class: "cards" }, ...data.results.map((r) => card(r, data.params, data.chart))),
       compareTable(data),
       chartSection(data, slotOf),
     ),
@@ -1390,28 +1373,35 @@ function wireTheme() {
 /** 처음 빈 자리 문구 (첫 계산이 실패로 끝나면 되돌린다). */
 let EMPTY_IDLE = [];
 
+/**
+ * 조건(readQuery 모양)을 폼에 넣는다. 주소에서 열 때와 저장한 조건 불러오기(F-21)가 같이 쓴다.
+ * 끝날짜가 없으면 오늘, 시작일이 없으면 그 5년 전이고, 나머지 칸은 found에 있는 것만 바꾼다.
+ * 종목은 비우고 다시 넣는다 (색 자리도 처음부터). 보던 탭(resultView.tab)은 건드리지 않는다.
+ */
+function applyCond(found) {
+  state.end = found.end ?? todayKst();
+  state.start = found.start ?? shiftYears(state.end, 5);
+  for (const key of Object.keys(COND_DEFAULTS)) {
+    if (key in found) state[key] = found[key];
+  }
+  state.symbols = [];
+  state.badSymbols = new Map();
+  state.staleSymbols = new Map();
+  state.serverErrors = {};
+  for (const code of found.codes) addSymbol(code);
+}
+
+/** 저장한 조건으로 계산한다 (F-21). 탭은 보던 탭 그대로라 주소에도 그 탭이 남는다. */
+function openSaved(saved) {
+  applyCond(saved);
+  changed();
+  run();
+}
+
 function init() {
   EMPTY_IDLE = [...$("empty").childNodes].map((node) => node.cloneNode(true));
   const fromUrl = readQuery(location.search);
-  state.end = fromUrl.end ?? todayKst();
-  state.start = fromUrl.start ?? shiftYears(state.end, 5);
-  const keys = [
-    "freq",
-    "monthDay",
-    "weekDay",
-    "amount",
-    "currency",
-    "rule",
-    "fractional",
-    "fee",
-    "tax",
-    "includeFx",
-  ];
-  for (const key of keys) {
-    if (key in fromUrl) state[key] = fromUrl[key];
-  }
-  const codes = fromUrl.codes.length ? fromUrl.codes : DEFAULT_SYMBOLS;
-  for (const code of codes) addSymbol(code);
+  applyCond({ ...fromUrl, codes: fromUrl.codes.length ? fromUrl.codes : DEFAULT_SYMBOLS });
   // 주소에 종목과 탭이 있으면 계산이 끝난 뒤 그 탭을 연다 (없으면 처음 계산은 요약)
   if (fromUrl.codes.length && fromUrl.tab) resultView.tab = fromUrl.tab;
   wireForm();
@@ -1419,6 +1409,7 @@ function init() {
   wireShortcut();
   wireCondBar();
   wireTheme();
+  initSaved({ load: openSaved, busy: () => state.loading });
   changed();
   if (fromUrl.codes.length) run();
 }

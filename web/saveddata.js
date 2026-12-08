@@ -69,7 +69,11 @@ export function bestOf(results) {
     const value = result?.summary?.return_pct;
     if (!Number.isFinite(value) || (best && value <= best.return_pct)) continue;
     const xirr = result.summary.xirr_pct;
-    best = { symbol: result.symbol, return_pct: value, xirr_pct: Number.isFinite(xirr) ? xirr : null };
+    best = {
+      symbol: result.symbol,
+      return_pct: value,
+      xirr_pct: Number.isFinite(xirr) ? xirr : null,
+    };
   }
   return best;
 }
@@ -205,9 +209,7 @@ export function savedDateText(savedAt, now) {
   const today = todayKst(now);
   if (savedAt === today) return "오늘 저장";
   if (savedAt === todayKst(now - DAY_MS)) return "어제 저장";
-  return savedAt.slice(0, 4) === today.slice(0, 4)
-    ? `${savedAt.slice(5)} 저장`
-    : `${savedAt} 저장`;
+  return savedAt.slice(0, 4) === today.slice(0, 4) ? `${savedAt.slice(5)} 저장` : `${savedAt} 저장`;
 }
 
 /** 서랍 줄 하나에 그릴 값. */
