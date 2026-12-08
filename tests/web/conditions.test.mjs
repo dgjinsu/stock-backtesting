@@ -27,6 +27,11 @@ import {
   todayKst,
   validate,
 } from "../../web/conditions.js";
+// 이슈 #92에서 더하는 export(COND_DEFAULTS)는 이름공간으로 읽는다. 아직 없을 때 이 파일의 다른
+// 테스트까지 import 실패로 멈추지 않게 하려는 것이다.
+import * as conditionsModule from "../../web/conditions.js";
+
+const { COND_DEFAULTS } = conditionsModule;
 
 const BASE = {
   codes: ["QQQ", "QLD"],
@@ -755,3 +760,80 @@ test("backtestBody: 평소 요청에는 include_daily를 싣지 않는다 (daily
   assert.equal("include_daily" in backtestBody(BASE), false);
   assert.equal(dailyBody(BASE, ["QLD"]).include_daily, true);
 });
+
+// ---------- 조건 패널 기본값 (이슈 #92) ----------
+// COND_DEFAULTS는 조건 패널 처음 값이다 (app.js state 초깃값에서 옮김). 종목·날짜·탭은 기본값이 없다.
+// 저장한 조건을 불러올 때 readQuery가 돌려주지 않은 칸을 이 값으로 채운다.
+
+/** 이슈 #92 완료 기준의 종목과 기간. */
+const SPAN = { codes: ["QQQ", "QLD"], start: "2021-11-25", end: "2026-11-24" };
+
+/** COND_DEFAULTS. export가 없으면 그 자리에서 실패한다 (Object.isFrozen(undefined)는 true라서). */
+function defaults() {
+  assert.equal(typeof COND_DEFAULTS, "object", "conditions.js에 COND_DEFAULTS export가 없다");
+  assert.notEqual(COND_DEFAULTS, null);
+  return COND_DEFAULTS;
+}
+
+test("COND_DEFAULTS: 매월 1일 200만원 원화, 소수점, 수수료 0, 양도세 끔, 환율 포함, 기본 규칙", () => {
+  assert.deepEqual(
+    { ...COND_DEFAULTS },
+    {
+      freq: "monthly",
+      monthDay: 1,
+      weekDay: 0,
+      amount: 2_000_000,
+      currency: "KRW",
+      fractional: true,
+      fee: 0,
+      tax: false,
+      includeFx: true,
+      rule: DEFAULT_RULE,
+    },
+  );
+});
+
+test("COND_DEFAULTS: 얼려 두어 바꿀 수 없다", () => {
+  assert.equal(Object.isFrozen(defaults()), true);
+});
+
+test("toQuery: 기본값 조건은 주기·날·금액·통화만 있고 규칙·고급 설정 키가 없다 (v1 주소)", () => {
+  const query = toQuery({ ...SPAN, ...COND_DEFAULTS });
+  assert.equal(query, V1_QUERY);
+  assert.deepEqual(
+    [...new URLSearchParams(query).keys()],
+    ["s", "from", "to", "freq", "day", "amt", "cur"],
+  );
+});
+
+test("toQuery: 기본값 조건에 요약 탭을 얹어도 tab 키가 없다", () => {
+  assert.equal(toQuery({ ...SPAN, ...COND_DEFAULTS, tab: DEFAULT_TAB }), V1_QUERY);
+});
+
+test("backtestBody: 기본값 조건은 예시 조건(BASE)과 같은 요청", () => {
+  assert.deepEqual(backtestBody({ ...SPAN, ...COND_DEFAULTS }), backtestBody(BASE));
+});
+
+const DEFAULTS_ROUND_TRIPS = [
+  { id: "기본값 조건", change: {} },
+  {
+    id: "매주 수요일·레버리지 전환·정수 주·수수료·양도세·환율 제외",
+    change: {
+      freq: "weekly",
+      weekDay: 2,
+      rule: "switch",
+      fractional: false,
+      fee: 0.25,
+      tax: true,
+      includeFx: false,
+    },
+  },
+  { id: "매일 달러", change: { freq: "daily", amount: 1500, currency: "USD" } },
+];
+
+for (const { id, change } of DEFAULTS_ROUND_TRIPS) {
+  test(`readQuery: 주소에서 읽은 값을 COND_DEFAULTS에 얹으면 그 조건이 돌아온다 - ${id}`, () => {
+    const cond = { ...SPAN, ...defaults(), ...change };
+    assert.deepEqual({ ...COND_DEFAULTS, ...readQuery(toQuery(cond)) }, cond);
+  });
+}
