@@ -2,6 +2,8 @@
 // 표시 글(조건 한 줄·대표 결과·저장 날짜·기본 이름), 불러올 조건, 저장소 감싸기. node --test로 돈다.
 // 함수 이름·반환 모양·규칙은 이슈 #92의 설계 메모(architect)를 따른다. 이름 최대 길이는 메모대로 MAX_NAME
 // 상수로 쓰고, 그 값(80)은 한 테스트에서만 본다.
+// 비교에 고르기(F-21 2/4, 이슈 #94: MAX_PICK·PICK_LIMIT·togglePick·prunePicks·pickedItems)는 이슈 #94의
+// 설계 메모를 따른다. 고른 것은 query 배열이다.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -38,6 +40,8 @@ import {
   updateSaved,
   writeSaved,
 } from "../../web/saveddata.js";
+// 고르기(이슈 #94)는 모듈 전체로 받아 부른다. 이름으로 받으면 그 이름이 없을 때 이 파일 전체가 깨진다.
+import * as saveddata from "../../web/saveddata.js";
 
 const MINUS = "−"; // U+2212 (format.js MINUS)
 
@@ -804,6 +808,160 @@ test("removeSaved: 받은 목록을 바꾸지 않는다", () => {
   const removed = removeSaved(items, A.query);
   assert.notEqual(removed, items);
   assert.deepEqual(items, [A, B]);
+});
+
+// ---------- 비교에 고르기 (F-21 2/4, 이슈 #94) ----------
+
+/** 목록 연산용 항목 A·B·C의 query. 고른 것은 query 배열이다. */
+const QA = A.query;
+const QB = B.query;
+const QC = C.query;
+
+test("MAX_PICK: 비교에 고르는 조건은 2개까지", () => {
+  assert.equal(saveddata.MAX_PICK, 2);
+});
+
+test("PICK_LIMIT: 이슈 #94의 글 그대로", () => {
+  assert.equal(
+    saveddata.PICK_LIMIT,
+    "2개까지 고를 수 있습니다. 고른 것 하나를 풀고 다시 골라 주세요.",
+  );
+});
+
+const TOGGLE_CASES = [
+  {
+    id: "[] + a → [a]",
+    picked: [],
+    query: QA,
+    want: { picked: [QA], refused: false },
+  },
+  {
+    id: "[a] + b → [a, b]",
+    picked: [QA],
+    query: QB,
+    want: { picked: [QA, QB], refused: false },
+  },
+  {
+    id: "[a, b] + c → 그대로 [a, b]이고 refused",
+    picked: [QA, QB],
+    query: QC,
+    want: { picked: [QA, QB], refused: true },
+  },
+  {
+    id: "[a, b] + a → a를 풀어 [b]",
+    picked: [QA, QB],
+    query: QA,
+    want: { picked: [QB], refused: false },
+  },
+  {
+    id: "[a, b] + b → b를 풀어 [a]",
+    picked: [QA, QB],
+    query: QB,
+    want: { picked: [QA], refused: false },
+  },
+  {
+    id: "[a] + a → []",
+    picked: [QA],
+    query: QA,
+    want: { picked: [], refused: false },
+  },
+];
+
+for (const { id, picked, query, want } of TOGGLE_CASES) {
+  test(`togglePick: ${id}`, () => {
+    // 복사본을 넘긴다: 받은 배열을 바꾸는 구현이 표를 고쳐 아래 '그대로' 시험을 비껴가지 않게
+    assert.deepEqual(saveddata.togglePick([...picked], query), want);
+  });
+}
+
+for (const { id, picked, query } of TOGGLE_CASES) {
+  test(`togglePick: 받은 배열은 그대로이고 새 배열을 돌려준다 - ${id}`, () => {
+    const given = Object.freeze([...picked]);
+    const { picked: next } = saveddata.togglePick(given, query);
+    assert.deepEqual(given, picked);
+    assert.notEqual(next, given);
+  });
+}
+
+test("togglePick: 거절할 때도 받은 배열과 다른 배열(내용은 같은 복사본)을 돌려준다", () => {
+  const given = [QA, QB];
+  const result = saveddata.togglePick(given, QC);
+  assert.equal(result.refused, true);
+  assert.notEqual(result.picked, given);
+  assert.deepEqual(result.picked, [QA, QB]);
+  assert.deepEqual(given, [QA, QB]);
+});
+
+const PRUNE_CASES = [
+  {
+    id: "[a, b]와 목록 [b, c] → [b] (이슈 #94 완료 기준)",
+    picked: [QA, QB],
+    items: [B, C],
+    want: [QB],
+  },
+  {
+    id: "모두 목록에 있으면 그대로",
+    picked: [QA, QB],
+    items: [A, B, C],
+    want: [QA, QB],
+  },
+  {
+    id: "순서는 고른 순서 그대로 (목록 순서로 바꾸지 않는다)",
+    picked: [QC, QA],
+    items: [A, B, C],
+    want: [QC, QA],
+  },
+  { id: "목록이 비면 빈 배열", picked: [QA, QB], items: [], want: [] },
+  { id: "고른 것이 없으면 빈 배열", picked: [], items: [A, B], want: [] },
+];
+
+for (const { id, picked, items, want } of PRUNE_CASES) {
+  test(`prunePicks: ${id}`, () => {
+    assert.deepEqual(saveddata.prunePicks([...picked], [...items]), want);
+  });
+}
+
+test("prunePicks: 받은 배열과 목록을 바꾸지 않는다", () => {
+  const picked = Object.freeze([QA, QB]);
+  const items = Object.freeze([B, C]);
+  saveddata.prunePicks(picked, items);
+  assert.deepEqual(picked, [QA, QB]);
+  assert.deepEqual(items, [B, C]);
+});
+
+const PICKED_CASES = [
+  {
+    id: "목록 [x, y, z], 고른 것 [z, x] → [x, z] (서랍 목록 순서, 이슈 #94 완료 기준)",
+    items: [A, B, C],
+    picked: [QC, QA],
+    want: [A, C],
+  },
+  {
+    id: "고른 순서가 목록 순서와 같으면 그대로",
+    items: [A, B, C],
+    picked: [QA, QB],
+    want: [A, B],
+  },
+  {
+    id: "목록에 없는 query는 건너뛴다",
+    items: [A, B],
+    picked: [QC, QA],
+    want: [A],
+  },
+  { id: "고른 것이 없으면 빈 배열", items: [A, B, C], picked: [], want: [] },
+];
+
+for (const { id, items, picked, want } of PICKED_CASES) {
+  test(`pickedItems: ${id}`, () => {
+    assert.deepEqual(saveddata.pickedItems([...items], [...picked]), want);
+  });
+}
+
+test("pickedItems: 저장 항목을 그대로 돌려준다 (name·query·saved_at·best)", () => {
+  assert.deepEqual(saveddata.pickedItems([A, SAVED_ITEM, B], [SAVED_ITEM.query, QB]), [
+    SAVED_ITEM,
+    B,
+  ]);
 });
 
 // ---------- 저장소 감싸기 ----------
