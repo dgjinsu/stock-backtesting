@@ -1081,7 +1081,8 @@ select.field,
   gap: 4px 8px;
   min-width: 0;
 }
-.card-head h3 {
+.card-head h3,
+.card-head h4 {
   margin: 0;
   font-size: 15px;
   font-weight: 800;
