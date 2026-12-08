@@ -2748,3 +2748,26 @@ select.field,
   padding: 32px 0;
   text-align: center;
 }
+/* 수익률 그래프 (F-21 3/4): 두 칸 위에 넓게 하나. 범례는 칸마다 한 줄(줄 머리 + 종목 버튼)이고,
+   줄 머리 폭을 맞춰 두 줄의 종목 버튼이 같은 자리에서 시작한다 */
+.compare-legends {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 12px;
+}
+/* 계산 중에는 범례 두 줄(32px 버튼 두 줄과 틈) 자리를 비워 두어, 그린 뒤 칸이 덜 밀리게 한다 */
+.compare-chart .box-body[aria-busy="true"] .compare-legends {
+  min-height: calc(2 * 32px + 6px);
+}
+.compare-legend-row {
+  display: contents;
+}
+.compare-legend-head {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--muted);
+}
