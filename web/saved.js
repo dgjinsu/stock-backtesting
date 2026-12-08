@@ -171,6 +171,7 @@ function syncDrawer() {
 /**
  * 저장소에서 목록을 다시 읽어 서랍 상태와 머리 개수에 넣는다. 없어진 조건은 고른 것에서 뺀다. 알림은
  * base의 동작 알림을 두고 저장소 칸만 읽기 결과로 맞춘다 (다른 탭이 저장해도 떠 있던 알림이 남는다).
+ * 읽은 결과(readSaved)를 돌려준다.
  */
 function reloadDrawer(base = drawer.notice) {
   const read = readSaved(storage());
@@ -178,6 +179,7 @@ function reloadDrawer(base = drawer.notice) {
   drawer.notice = noticeAfterRead(base, read);
   picked = prunePicks(picked, drawer.items);
   setCount(read.items.length);
+  return read;
 }
 
 function outside(event) {
@@ -412,14 +414,12 @@ function startCompare() {
     paintNotice();
     return;
   }
-  const read = readSaved(storage());
-  // 고른 것을 먼저 빼면(reloadDrawer) 지워진 것이 있었는지 알 수 없어 picksForCompare가 판정한다
-  const result = picksForCompare(read, picked);
-  drawer.items = read.items;
-  drawer.notice = { ...noticeAfterRead(drawer.notice, read), action: result.action };
-  picked = result.picked;
-  setCount(read.items.length);
+  // reloadDrawer가 지워진 것을 고른 것에서 빼므로, 빠진 것이 있었는지는 빼기 전 값으로 판정한다
+  const before = picked;
+  const read = reloadDrawer();
+  const result = picksForCompare(read, before);
   if (!result.items) {
+    setAction(result.action);
     drawer.renaming = null;
     renderDrawer(TO_DRAWER);
     return;
