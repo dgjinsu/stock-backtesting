@@ -14,7 +14,9 @@ import {
   EMPTY_SAVED,
   LOAD_BUSY,
   MAX_NAME,
+  MAX_PICK,
   MAX_SAVED,
+  PICK_LIMIT,
   SAVED_DONE,
   SAVED_KEY,
   SAVED_VERSION,
@@ -27,6 +29,8 @@ import {
   cleanName,
   defaultName,
   parseSaved,
+  pickedItems,
+  prunePicks,
   readSaved,
   removeSaved,
   renameSaved,
@@ -37,11 +41,10 @@ import {
   savedQuery,
   savedRow,
   serializeSaved,
+  togglePick,
   updateSaved,
   writeSaved,
 } from "../../web/saveddata.js";
-// 고르기(이슈 #94)는 모듈 전체로 받아 부른다. 이름으로 받으면 그 이름이 없을 때 이 파일 전체가 깨진다.
-import * as saveddata from "../../web/saveddata.js";
 
 const MINUS = "−"; // U+2212 (format.js MINUS)
 
@@ -818,14 +821,11 @@ const QB = B.query;
 const QC = C.query;
 
 test("MAX_PICK: 비교에 고르는 조건은 2개까지", () => {
-  assert.equal(saveddata.MAX_PICK, 2);
+  assert.equal(MAX_PICK, 2);
 });
 
 test("PICK_LIMIT: 이슈 #94의 글 그대로", () => {
-  assert.equal(
-    saveddata.PICK_LIMIT,
-    "2개까지 고를 수 있습니다. 고른 것 하나를 풀고 다시 골라 주세요.",
-  );
+  assert.equal(PICK_LIMIT, "2개까지 고를 수 있습니다. 고른 것 하나를 풀고 다시 골라 주세요.");
 });
 
 const TOGGLE_CASES = [
@@ -870,14 +870,14 @@ const TOGGLE_CASES = [
 for (const { id, picked, query, want } of TOGGLE_CASES) {
   test(`togglePick: ${id}`, () => {
     // 복사본을 넘긴다: 받은 배열을 바꾸는 구현이 표를 고쳐 아래 '그대로' 시험을 비껴가지 않게
-    assert.deepEqual(saveddata.togglePick([...picked], query), want);
+    assert.deepEqual(togglePick([...picked], query), want);
   });
 }
 
 for (const { id, picked, query } of TOGGLE_CASES) {
   test(`togglePick: 받은 배열은 그대로이고 새 배열을 돌려준다 - ${id}`, () => {
     const given = Object.freeze([...picked]);
-    const { picked: next } = saveddata.togglePick(given, query);
+    const { picked: next } = togglePick(given, query);
     assert.deepEqual(given, picked);
     assert.notEqual(next, given);
   });
@@ -885,7 +885,7 @@ for (const { id, picked, query } of TOGGLE_CASES) {
 
 test("togglePick: 거절할 때도 받은 배열과 다른 배열(내용은 같은 복사본)을 돌려준다", () => {
   const given = [QA, QB];
-  const result = saveddata.togglePick(given, QC);
+  const result = togglePick(given, QC);
   assert.equal(result.refused, true);
   assert.notEqual(result.picked, given);
   assert.deepEqual(result.picked, [QA, QB]);
@@ -917,14 +917,14 @@ const PRUNE_CASES = [
 
 for (const { id, picked, items, want } of PRUNE_CASES) {
   test(`prunePicks: ${id}`, () => {
-    assert.deepEqual(saveddata.prunePicks([...picked], [...items]), want);
+    assert.deepEqual(prunePicks([...picked], [...items]), want);
   });
 }
 
 test("prunePicks: 받은 배열과 목록을 바꾸지 않는다", () => {
   const picked = Object.freeze([QA, QB]);
   const items = Object.freeze([B, C]);
-  saveddata.prunePicks(picked, items);
+  prunePicks(picked, items);
   assert.deepEqual(picked, [QA, QB]);
   assert.deepEqual(items, [B, C]);
 });
@@ -953,15 +953,12 @@ const PICKED_CASES = [
 
 for (const { id, items, picked, want } of PICKED_CASES) {
   test(`pickedItems: ${id}`, () => {
-    assert.deepEqual(saveddata.pickedItems([...items], [...picked]), want);
+    assert.deepEqual(pickedItems([...items], [...picked]), want);
   });
 }
 
 test("pickedItems: 저장 항목을 그대로 돌려준다 (name·query·saved_at·best)", () => {
-  assert.deepEqual(saveddata.pickedItems([A, SAVED_ITEM, B], [SAVED_ITEM.query, QB]), [
-    SAVED_ITEM,
-    B,
-  ]);
+  assert.deepEqual(pickedItems([A, SAVED_ITEM, B], [SAVED_ITEM.query, QB]), [SAVED_ITEM, B]);
 });
 
 // ---------- 저장소 감싸기 ----------
