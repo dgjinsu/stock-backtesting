@@ -18,6 +18,8 @@ import {
   MAX_NAME,
   MAX_PICK,
   MAX_SAVED,
+  NO_NOTICE,
+  PICK_GONE,
   PICK_LIMIT,
   SAVED_DONE,
   SAVED_KEY,
@@ -30,8 +32,11 @@ import {
   bestText,
   cleanName,
   defaultName,
+  noticeAfterRead,
+  noticeAfterWrite,
   parseSaved,
   pickedItems,
+  picksForCompare,
   prunePicks,
   readSaved,
   removeSaved,
@@ -47,11 +52,6 @@ import {
   updateSaved,
   writeSaved,
 } from "../../web/saveddata.js";
-import * as saveddata from "../../web/saveddata.js";
-
-// 이슈 #98에서 더하는 이름. 없는 이름을 위 목록으로 import하면 파일 전체가 SyntaxError로 멈추므로
-// 구현 전에는 네임스페이스에서 꺼낸다 (없으면 undefined). 구현한 뒤 위 import 목록으로 옮긴다.
-const { NO_NOTICE, PICK_GONE, noticeAfterRead, noticeAfterWrite, picksForCompare } = saveddata;
 
 const MINUS = "−"; // U+2212 (format.js MINUS)
 
@@ -1211,6 +1211,14 @@ test("noticeAfterWrite: setItem SecurityError로 못 지운 결과는 저장소 
   const result = updateSaved(storage, (items) => removeSaved(items, A.query));
   assert.equal(result.reason, STORAGE_OFF);
   assert.deepEqual(result.items, [A]);
+  assert.deepEqual(noticeAfterWrite(result), { storage: STORAGE_OFF, action: "" });
+});
+
+test("noticeAfterWrite: getItem SecurityError로 읽지도 못한 결과는 저장소 칸이고 줄은 비었다", () => {
+  // 읽기부터 막힌 경우: 줄이 다 사라지고 저장소 알림만 보인다 (#98 설계 메모 추천)
+  const storage = fakeStorage({ [SAVED_KEY]: stored([A]) }, { getError: securityError() });
+  const result = updateSaved(storage, (items) => removeSaved(items, A.query));
+  assert.deepEqual(result.items, []);
   assert.deepEqual(noticeAfterWrite(result), { storage: STORAGE_OFF, action: "" });
 });
 

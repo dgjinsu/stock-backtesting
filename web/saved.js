@@ -13,14 +13,16 @@ import {
   LOAD_BUSY,
   MAX_NAME,
   MAX_PICK,
+  NO_NOTICE,
   PICK_LIMIT,
   SAVED_DONE,
   SAVED_KEY,
   SAVE_NOTE,
-  STORAGE_OFF,
   addSaved,
   defaultName,
-  pickedItems,
+  noticeAfterRead,
+  noticeAfterWrite,
+  picksForCompare,
   prunePicks,
   readSaved,
   removeSaved,
@@ -55,9 +57,20 @@ const app = { load: () => {}, busy: () => false, compare: () => {} };
 
 /**
  * 서랍 상태. menu는 메뉴를 연 줄, confirm은 [지우기]를 한 번 누른 줄, renaming은 이름을 바꾸는 줄의
- * query다. notice는 서랍 알림 줄 글이다.
+ * query다. notice는 서랍 알림 두 칸 {storage, action}이다 (saveddata.js NO_NOTICE): storage는 저장소를
+ * 쓸 수 없다는 알림, action은 방금 누른 것의 답이다. 한 칸에 담으면 서로 지운다 (이슈 #98).
  */
-const drawer = { open: false, items: [], menu: null, confirm: null, renaming: null, notice: "" };
+const drawer = {
+  open: false,
+  items: [],
+  menu: null,
+  confirm: null,
+  renaming: null,
+  notice: NO_NOTICE,
+};
+
+/** renderDrawer에 넘기면 포커스를 서랍 자체로 보낸다 (다 지웠을 때, 비교를 열지 못했을 때). */
+const TO_DRAWER = Symbol("서랍");
 
 /**
  * 비교에 고른 조건의 query (2개까지). 서랍을 닫아도 남고 새로고침하면 없어진다 (저장하지 않는다,
@@ -66,28 +79,30 @@ const drawer = { open: false, items: [], menu: null, confirm: null, renaming: nu
 let picked = [];
 
 /**
- * 서랍의 고정 부분: 다시 그리는 본문, 알림 줄, 안내. 알림 줄(role="alert")은 처음 한 번만 만들고 글이
- * 바뀔 때만 고친다. 다시 그릴 때마다 새로 만들면 메뉴를 열고 닫을 때마다 같은 알림을 또 읽는다.
+ * 서랍의 고정 부분: 다시 그리는 본문, 알림 두 줄(위가 방금 누른 것의 답, 아래가 저장소), 안내. 알림
+ * 줄(role="alert")은 처음 한 번만 만들고 글이 바뀔 때만 고친다. 다시 그릴 때마다 새로 만들면 메뉴를
+ * 열고 닫을 때마다 같은 알림을 또 읽는다.
  */
 let parts = null;
 
 function drawerParts() {
   if (!parts) {
-    parts = {
-      body: h("div", { class: "saved-body" }),
-      notice: h("p", { class: "saved-error", role: "alert", hidden: true }),
-    };
+    const alert = () => h("p", { class: "saved-error", role: "alert", hidden: true });
+    parts = { body: h("div", { class: "saved-body" }), action: alert(), storage: alert() };
     const note = h("p", { class: "saved-note", text: DRAWER_NOTE });
-    $("saved-drawer").replaceChildren(parts.body, parts.notice, note);
+    $("saved-drawer").replaceChildren(parts.body, parts.action, parts.storage, note);
   }
   return parts;
 }
 
-/** 알림 줄 글을 drawer.notice에 맞춘다. 글이 같으면 건드리지 않는다 (같은 알림을 또 읽지 않게). */
+/** 알림 두 줄을 drawer.notice에 맞춘다. 글이 같은 줄은 건드리지 않는다 (같은 알림을 또 읽지 않게). */
 function paintNotice() {
-  const { notice } = drawerParts();
-  if (notice.textContent !== drawer.notice) notice.textContent = drawer.notice;
-  notice.hidden = !drawer.notice;
+  const shown = drawerParts();
+  for (const key of ["action", "storage"]) {
+    const text = drawer.notice[key];
+    if (shown[key].textContent !== text) shown[key].textContent = text;
+    shown[key].hidden = !text;
+  }
 }
 
 /** [고른 2개 비교]는 정확히 2개를 골랐을 때만 누를 수 있다. 목록이 비어 버튼이 없으면 건너뛴다. */
@@ -96,9 +111,9 @@ function paintCompareButton() {
   if (button) button.disabled = picked.length !== MAX_PICK;
 }
 
-/** 알림 줄을 지운다. 저장소를 쓸 수 없다는 알림은 서랍을 닫을 때까지 남긴다 (빈 안내 대신 보이는 것이다). */
-function clearNotice() {
-  if (drawer.notice !== STORAGE_OFF) drawer.notice = "";
+/** 방금 누른 것의 답을 적는다 (""면 지운다). 저장소 알림은 그대로 둔다. */
+function setAction(text) {
+  drawer.notice = { ...drawer.notice, action: text };
 }
 
 function setCount(n) {
@@ -153,11 +168,14 @@ function syncDrawer() {
   renderDrawer();
 }
 
-/** 저장소에서 목록을 다시 읽어 서랍 상태와 머리 개수에 넣는다. 없어진 조건은 고른 것에서 뺀다. */
-function reloadDrawer() {
+/**
+ * 저장소에서 목록을 다시 읽어 서랍 상태와 머리 개수에 넣는다. 없어진 조건은 고른 것에서 뺀다. 알림은
+ * base의 동작 알림을 두고 저장소 칸만 읽기 결과로 맞춘다 (다른 탭이 저장해도 떠 있던 알림이 남는다).
+ */
+function reloadDrawer(base = drawer.notice) {
   const read = readSaved(storage());
   drawer.items = read.items;
-  drawer.notice = read.ok ? "" : read.reason;
+  drawer.notice = noticeAfterRead(base, read);
   picked = prunePicks(picked, drawer.items);
   setCount(read.items.length);
 }
@@ -174,9 +192,9 @@ function setDrawer(next, { focus = false } = {}) {
   panel.hidden = !next;
   button.setAttribute("aria-expanded", String(next));
   if (next) {
-    // 열 때마다 저장소를 다시 읽는다 (다른 탭에서 바꿨을 수 있다)
+    // 열 때마다 저장소를 다시 읽는다 (다른 탭에서 바꿨을 수 있다). 지난번 알림은 남기지 않는다
     Object.assign(drawer, { menu: null, confirm: null, renaming: null });
-    reloadDrawer();
+    reloadDrawer(NO_NOTICE);
     renderDrawer();
     document.addEventListener("pointerdown", outside);
     (panel.querySelector(".saved-main") ?? panel).focus();
@@ -187,7 +205,10 @@ function setDrawer(next, { focus = false } = {}) {
   }
 }
 
-/** 서랍을 다시 그린다. focusKey가 있으면 그 data-focus 요소로, 없으면 지금 포커스 자리로 돌아간다. */
+/**
+ * 서랍을 다시 그린다. focusKey가 TO_DRAWER면 서랍으로, 글이면 그 data-focus 요소로, 없으면 지금 포커스
+ * 자리로 돌아간다.
+ */
 function renderDrawer(focusKey) {
   const panel = $("saved-drawer");
   const active = document.activeElement;
@@ -195,9 +216,8 @@ function renderDrawer(focusKey) {
   const now = Date.now();
   const n = drawer.items.length;
   const rows = drawer.items.map((item, i) => row(savedRow(item, now), i));
-  // 저장소를 읽지 못했으면 "없습니다" 대신 알림 줄의 이유만 보인다
-  const empty =
-    drawer.notice === STORAGE_OFF ? null : h("p", { class: "saved-empty", text: EMPTY_SAVED });
+  // 저장소를 읽지 못했으면 "없습니다" 대신 저장소 알림 줄의 이유만 보인다
+  const empty = drawer.notice.storage ? null : h("p", { class: "saved-empty", text: EMPTY_SAVED });
   const head = h(
     "div",
     { class: "saved-head" },
@@ -222,8 +242,9 @@ function renderDrawer(focusKey) {
   );
   paintNotice();
   if (!key) return;
-  const target = panel.querySelector(`[data-focus="${CSS.escape(key)}"]`);
-  // 포커스가 있던 줄이 없어졌거나(지우기, 다른 탭) 그 버튼이 잠겼으면 서랍으로 옮긴다
+  const target =
+    key === TO_DRAWER ? null : panel.querySelector(`[data-focus="${CSS.escape(key)}"]`);
+  // 서랍으로 보내라고 했거나, 포커스가 있던 줄이 없어졌거나(다른 탭) 그 버튼이 잠겼으면 서랍으로 옮긴다
   if (!target || target.disabled) {
     panel.focus();
     return;
@@ -353,7 +374,7 @@ function renameForm(view, index) {
 
 function openItem(query) {
   if (app.busy()) {
-    drawer.notice = LOAD_BUSY;
+    setAction(LOAD_BUSY);
     renderDrawer(`main:${query}`);
     return;
   }
@@ -370,10 +391,10 @@ function onPick(query, box) {
   const { picked: next, refused } = togglePick(picked, query);
   if (refused) {
     box.checked = false;
-    drawer.notice = PICK_LIMIT;
+    setAction(PICK_LIMIT);
   } else {
     picked = next;
-    clearNotice();
+    setAction("");
     box.closest(".saved-row").classList.toggle("picked", picked.includes(query));
   }
   paintNotice();
@@ -382,27 +403,33 @@ function onPick(query, box) {
 
 /**
  * [고른 2개 비교]: 계산 중이면 알리기만 한다. 아니면 저장소를 다시 읽어(이름을 바꾸는 동안 다른 탭에서
- * 지웠을 수 있다) 고른 두 조건을 서랍 목록 순서로 넘긴다. 포커스는 비교 화면이 옮긴다.
+ * 지웠을 수 있다) 고른 두 조건을 서랍 목록 순서로 넘긴다. 포커스는 비교 화면이 옮긴다. 고른 것이
+ * 지워져 열지 못하면 까닭(PICK_GONE)을 알리고 포커스를 서랍으로 보낸다 (버튼은 잠긴다).
  */
 function startCompare() {
   if (app.busy()) {
-    drawer.notice = LOAD_BUSY;
+    setAction(LOAD_BUSY);
     paintNotice();
     return;
   }
-  reloadDrawer();
-  const items = pickedItems(drawer.items, picked);
-  if (items.length !== MAX_PICK) {
+  const read = readSaved(storage());
+  // 고른 것을 먼저 빼면(reloadDrawer) 지워진 것이 있었는지 알 수 없어 picksForCompare가 판정한다
+  const result = picksForCompare(read, picked);
+  drawer.items = read.items;
+  drawer.notice = { ...noticeAfterRead(drawer.notice, read), action: result.action };
+  picked = result.picked;
+  setCount(read.items.length);
+  if (!result.items) {
     drawer.renaming = null;
-    renderDrawer("compare");
+    renderDrawer(TO_DRAWER);
     return;
   }
   setDrawer(false);
-  app.compare(items.map(({ name, query }) => ({ name, query })));
+  app.compare(result.items.map(({ name, query }) => ({ name, query })));
 }
 
 function toggleMenu(query) {
-  clearNotice(); // "계산하는 중입니다" 같은 지난 알림이 남지 않게
+  setAction(""); // "계산하는 중입니다" 같은 지난 알림이 남지 않게
   drawer.menu = drawer.menu === query ? null : query;
   drawer.confirm = null;
   drawer.renaming = null;
@@ -410,7 +437,7 @@ function toggleMenu(query) {
 }
 
 function startRename(query) {
-  clearNotice();
+  setAction("");
   drawer.renaming = query;
   drawer.menu = null;
   drawer.confirm = null;
@@ -425,6 +452,7 @@ function endRename(query) {
 /** 지우기: 처음 누르면 "지우기 확인"으로 바꾸고, 한 번 더 누르면 지운다. 지운 뒤 포커스는 다음 줄. */
 function remove(query, index) {
   if (drawer.confirm !== query) {
+    setAction("");
     drawer.confirm = query;
     renderDrawer(`remove:${query}`);
     return;
@@ -437,15 +465,18 @@ function remove(query, index) {
     renderDrawer(`menu:${query}`);
     return;
   }
-  // 포커스는 다음 줄, 없으면 앞 줄, 다 지웠으면 서랍 (renderDrawer가 없는 줄이면 서랍으로 옮긴다)
+  // 포커스는 다음 줄, 없으면 앞 줄, 다 지웠으면 서랍
   const next = drawer.items[index] ?? drawer.items[index - 1];
-  renderDrawer(next ? `main:${next.query}` : `remove:${query}`);
+  renderDrawer(next ? `main:${next.query}` : TO_DRAWER);
 }
 
-/** 바꾼 결과를 서랍에 반영한다. 실패하면 알림 줄에 이유를 적고 저장소에 있는 목록을 그린다. */
+/**
+ * 바꾼 결과를 서랍에 반영한다. 실패하면 알림 줄에 이유를 적고(저장소를 쓸 수 없으면 저장소 줄, 공간이
+ * 차면 동작 줄) 저장소에 있는 목록을 그린다.
+ */
 function commit(result) {
   drawer.items = result.items;
-  drawer.notice = result.ok ? "" : result.reason;
+  drawer.notice = noticeAfterWrite(result);
   picked = prunePicks(picked, drawer.items);
   setCount(result.items.length);
   return result.ok;

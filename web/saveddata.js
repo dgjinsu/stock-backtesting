@@ -38,9 +38,11 @@ export const MAX_NAME = 80;
 
 export const SAVE_NOTE =
   "이 브라우저(localStorage)에만 저장됩니다. 브라우저 기록을 지우면 함께 사라집니다.";
+/** 시안 v2 서랍 안내의 첫 문장 뒤에 고르기 안내 한 문장을 끼웠다 (이슈 #98, 결정 보드 d93 ④). */
 export const DRAWER_NOTE =
-  "줄을 누르면 그 조건으로 바로 계산합니다. 이름 바꾸기·지우기는 줄 오른쪽 메뉴에서. " +
-  "브라우저 기록을 지우면 함께 사라집니다.";
+  "줄을 누르면 그 조건으로 바로 계산합니다. " +
+  "줄 앞 체크로 2개를 고르면 [고른 2개 비교]로 나란히 볼 수 있습니다. " +
+  "이름 바꾸기·지우기는 줄 오른쪽 메뉴에서. 브라우저 기록을 지우면 함께 사라집니다.";
 export const EMPTY_SAVED =
   "저장한 조건이 없습니다. 결과 위 [조건 저장]으로 지금 조건을 남길 수 있습니다.";
 export const SAVED_DONE = "저장했습니다";
@@ -175,6 +177,8 @@ export function removeSaved(items, query) {
 /** 나란히 비교에 고를 수 있는 조건 수. */
 export const MAX_PICK = 2;
 export const PICK_LIMIT = "2개까지 고를 수 있습니다. 고른 것 하나를 풀고 다시 골라 주세요.";
+export const PICK_GONE =
+  "고른 조건이 다른 탭에서 지워져 비교를 열지 못했습니다. 2개를 다시 골라 주세요.";
 
 /**
  * 고르기를 켜거나 끈다. picked는 고른 query 배열이다. 늘 새 배열을 돌려주고 받은 배열은 바꾸지 않는다.
@@ -195,6 +199,41 @@ export function prunePicks(picked, items) {
 /** 고른 항목을 서랍 목록 순서로 (위 줄이 먼저). 비교 칸 순서다. */
 export function pickedItems(items, picked) {
   return items.filter((item) => picked.includes(item.query));
+}
+
+/**
+ * [고른 2개 비교]를 누른 뒤 다시 읽은 목록(read, readSaved 결과)으로 판정한다. 목록에 없는 것은 고른
+ * 것에서 빼고, 2개가 남으면 items는 서랍 목록 순서의 두 항목이다. 아니면 items는 null이고, 빠진 것이
+ * 있고 읽기가 됐으면 action은 PICK_GONE이다 (읽기 실패는 저장소 알림이 알리고, "지워졌다"는 틀릴 수
+ * 있다). 받은 배열은 바꾸지 않는다.
+ */
+export function picksForCompare(read, picked) {
+  const kept = prunePicks(picked, read.items);
+  if (kept.length === MAX_PICK)
+    return { picked: kept, items: pickedItems(read.items, kept), action: "" };
+  const lost = kept.length < picked.length;
+  return { picked: kept, items: null, action: lost && read.ok ? PICK_GONE : "" };
+}
+
+// ---------- 서랍 알림 (이슈 #98) ----------
+
+/**
+ * 서랍 알림 두 칸. storage는 저장소를 쓸 수 없다는 알림(STORAGE_OFF), action은 방금 누른 것의 답
+ * (LOAD_BUSY·PICK_LIMIT·PICK_GONE·STORAGE_FULL)이다. 저장소 상태는 오래 가고 동작의 답은 다음에 누를
+ * 때 지우므로, 한 칸에 담으면 서로를 지운다. 아래 함수는 늘 새 객체를 돌려주고 받은 것은 바꾸지 않는다.
+ */
+export const NO_NOTICE = Object.freeze({ storage: "", action: "" });
+
+/** 저장소를 다시 읽은 뒤 (다른 탭 동기화, 이름 바꾸기 Esc): 저장소 칸만 읽기 결과로 맞추고 동작 칸은 둔다. */
+export function noticeAfterRead(notice, read) {
+  return { storage: read.ok ? "" : read.reason, action: notice.action };
+}
+
+/** 쓴 뒤 (updateSaved 결과): 성공이면 둘 다 비우고, 저장소를 쓸 수 없으면 저장소 칸, 그 밖은 동작 칸. */
+export function noticeAfterWrite(result) {
+  if (result.ok) return { storage: "", action: "" };
+  if (result.reason === STORAGE_OFF) return { storage: STORAGE_OFF, action: "" };
+  return { storage: "", action: result.reason };
 }
 
 // ---------- 표시 ----------
