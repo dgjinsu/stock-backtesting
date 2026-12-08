@@ -4,6 +4,8 @@
 // 상수로 쓰고, 그 값(80)은 한 테스트에서만 본다.
 // 비교에 고르기(F-21 2/4, 이슈 #94: MAX_PICK·PICK_LIMIT·togglePick·prunePicks·pickedItems)는 이슈 #94의
 // 설계 메모를 따른다. 고른 것은 query 배열이다.
+// 서랍 알림 두 칸(F-21 4/4, 이슈 #98: NO_NOTICE·noticeAfterRead·noticeAfterWrite)과 [고른 2개 비교]
+// 판정(PICK_GONE·picksForCompare)은 이슈 #98의 할 일과 완료 기준을 따른다.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -16,6 +18,8 @@ import {
   MAX_NAME,
   MAX_PICK,
   MAX_SAVED,
+  NO_NOTICE,
+  PICK_GONE,
   PICK_LIMIT,
   SAVED_DONE,
   SAVED_KEY,
@@ -28,8 +32,11 @@ import {
   bestText,
   cleanName,
   defaultName,
+  noticeAfterRead,
+  noticeAfterWrite,
   parseSaved,
   pickedItems,
+  picksForCompare,
   prunePicks,
   readSaved,
   removeSaved,
@@ -190,15 +197,10 @@ test("MAX_NAME: 이름은 80자까지 (설계 메모 '정한 것' 1, 기본 이�
   assert.equal(MAX_NAME, 80);
 });
 
-test("SAVE_NOTE·DRAWER_NOTE·EMPTY_SAVED·SAVED_DONE: 이슈 #92의 글 그대로", () => {
+test("SAVE_NOTE·EMPTY_SAVED·SAVED_DONE: 이슈 #92의 글 그대로", () => {
   assert.equal(
     SAVE_NOTE,
     "이 브라우저(localStorage)에만 저장됩니다. 브라우저 기록을 지우면 함께 사라집니다.",
-  );
-  assert.equal(
-    DRAWER_NOTE,
-    "줄을 누르면 그 조건으로 바로 계산합니다. 이름 바꾸기·지우기는 줄 오른쪽 메뉴에서. " +
-      "브라우저 기록을 지우면 함께 사라집니다.",
   );
   assert.equal(
     EMPTY_SAVED,
@@ -207,12 +209,22 @@ test("SAVE_NOTE·DRAWER_NOTE·EMPTY_SAVED·SAVED_DONE: 이슈 #92의 글 그대�
   assert.equal(SAVED_DONE, "저장했습니다");
 });
 
-test("STORAGE_OFF·STORAGE_FULL·LOAD_BUSY: 비지 않은 서로 다른 안내 글", () => {
-  for (const text of [STORAGE_OFF, STORAGE_FULL, LOAD_BUSY]) {
+test("DRAWER_NOTE: 이슈 #98의 글 그대로 (첫 문장 뒤에 줄 앞 체크로 고르기 안내)", () => {
+  assert.equal(
+    DRAWER_NOTE,
+    "줄을 누르면 그 조건으로 바로 계산합니다. " +
+      "줄 앞 체크로 2개를 고르면 [고른 2개 비교]로 나란히 볼 수 있습니다. " +
+      "이름 바꾸기·지우기는 줄 오른쪽 메뉴에서. 브라우저 기록을 지우면 함께 사라집니다.",
+  );
+});
+
+test("STORAGE_OFF·STORAGE_FULL·LOAD_BUSY·PICK_LIMIT·PICK_GONE: 비지 않은 서로 다른 안내 글", () => {
+  const texts = [STORAGE_OFF, STORAGE_FULL, LOAD_BUSY, PICK_LIMIT, PICK_GONE];
+  for (const text of texts) {
     assert.equal(typeof text, "string");
     assert.ok(text.trim().length > 0);
   }
-  assert.equal(new Set([STORAGE_OFF, STORAGE_FULL, LOAD_BUSY]).size, 3);
+  assert.equal(new Set(texts).size, texts.length);
 });
 
 // ---------- 저장 query: toQuery에서 tab만 뺀 글 ----------
@@ -828,6 +840,13 @@ test("PICK_LIMIT: 이슈 #94의 글 그대로", () => {
   assert.equal(PICK_LIMIT, "2개까지 고를 수 있습니다. 고른 것 하나를 풀고 다시 골라 주세요.");
 });
 
+test("PICK_GONE: 이슈 #98의 글 그대로", () => {
+  assert.equal(
+    PICK_GONE,
+    "고른 조건이 다른 탭에서 지워져 비교를 열지 못했습니다. 2개를 다시 골라 주세요.",
+  );
+});
+
 const TOGGLE_CASES = [
   {
     id: "[] + a → [a]",
@@ -961,6 +980,62 @@ test("pickedItems: 저장 항목을 그대로 돌려준다 (name·query·saved_a
   assert.deepEqual(pickedItems([A, SAVED_ITEM, B], [SAVED_ITEM.query, QB]), [SAVED_ITEM, B]);
 });
 
+// ---------- [고른 2개 비교] 판정 (F-21 4/4, 이슈 #98) ----------
+
+/** 저장소를 읽지 못했을 때 readSaved가 돌려주는 모양 (아래 readSaved 시험과 같다). */
+const READ_OFF = { ok: false, items: [], reason: STORAGE_OFF };
+
+const COMPARE_CASES = [
+  {
+    id: "둘 다 남으면 서랍 목록 순서의 두 항목이고 알림이 없다",
+    read: { ok: true, items: [B, C, A] },
+    picked: [QA, QB],
+    want: { picked: [QA, QB], items: [B, A], action: "" },
+  },
+  {
+    id: "고른 것 하나가 지워졌으면 남은 하나만 고른 채 열지 않고 PICK_GONE",
+    read: { ok: true, items: [A, C] },
+    picked: [QA, QB],
+    want: { picked: [QA], items: null, action: PICK_GONE },
+  },
+  {
+    id: "고른 것 둘 다 지워졌으면 고른 것이 비고 PICK_GONE",
+    read: { ok: true, items: [C] },
+    picked: [QA, QB],
+    want: { picked: [], items: null, action: PICK_GONE },
+  },
+  {
+    id: "읽기가 실패하면 고른 것이 비고 action은 빈 글 (저장소 칸이 알린다)",
+    read: READ_OFF,
+    picked: [QA, QB],
+    want: { picked: [], items: null, action: "" },
+  },
+  {
+    id: "1개만 골랐고 빠진 것이 없으면 열지 않고 알림도 없다",
+    read: { ok: true, items: [A, B] },
+    picked: [QA],
+    want: { picked: [QA], items: null, action: "" },
+  },
+];
+
+for (const { id, read, picked, want } of COMPARE_CASES) {
+  test(`picksForCompare: ${id}`, () => {
+    assert.deepEqual(picksForCompare({ ...read, items: [...read.items] }, [...picked]), want);
+  });
+}
+
+test("picksForCompare: 받은 읽기 결과와 고른 배열(얼림)은 그대로다", () => {
+  const picked = Object.freeze([QA, QB]);
+  const read = Object.freeze({ ok: true, items: Object.freeze([B, C, A]) });
+  const gone = Object.freeze({ ok: true, items: Object.freeze([A, C]) });
+
+  assert.deepEqual(picksForCompare(read, picked), { picked: [QA, QB], items: [B, A], action: "" });
+  assert.deepEqual(picksForCompare(gone, picked).picked, [QA]);
+  assert.deepEqual(picked, [QA, QB]);
+  assert.deepEqual(read, { ok: true, items: [B, C, A] });
+  assert.deepEqual(gone, { ok: true, items: [A, C] });
+});
+
 // ---------- 저장소 감싸기 ----------
 
 test("readSaved: 저장한 것이 없으면 성공과 빈 목록", () => {
@@ -1066,4 +1141,90 @@ test("updateSaved: storage가 null이면 실패(STORAGE_OFF)", () => {
   const result = updateSaved(null, (items) => addSaved(items, A));
   assert.equal(result.ok, false);
   assert.equal(result.reason, STORAGE_OFF);
+});
+
+// ---------- 서랍 알림 두 칸 {storage, action} (F-21 4/4, 이슈 #98) ----------
+
+/** 다시 읽기가 된 결과 (readSaved 모양). 실패 모양 READ_OFF는 [고른 2개 비교] 판정에 있다. */
+const READ_OK = { ok: true, items: [A] };
+
+test("NO_NOTICE: 저장소 칸과 동작 칸이 모두 빈 글이고 얼려 있다", () => {
+  assert.deepEqual(NO_NOTICE, { storage: "", action: "" });
+  assert.equal(Object.isFrozen(NO_NOTICE), true);
+});
+
+const AFTER_READ_CASES = [
+  {
+    id: "계산 중 알림은 다시 읽어도 남는다 (다른 탭 동기화가 지우지 않는다)",
+    notice: { storage: "", action: LOAD_BUSY },
+    read: READ_OK,
+    want: { storage: "", action: LOAD_BUSY },
+  },
+  {
+    id: "공간 참 알림도 다시 읽어도 남는다",
+    notice: { storage: "", action: STORAGE_FULL },
+    read: READ_OK,
+    want: { storage: "", action: STORAGE_FULL },
+  },
+  {
+    id: "저장소 알림은 다시 읽기가 되면 지운다",
+    notice: { storage: STORAGE_OFF, action: "" },
+    read: READ_OK,
+    want: { storage: "", action: "" },
+  },
+  {
+    id: "읽기가 실패하면 저장소 칸만 STORAGE_OFF이고 2개까지 알림은 남는다",
+    notice: { storage: "", action: PICK_LIMIT },
+    read: READ_OFF,
+    want: { storage: STORAGE_OFF, action: PICK_LIMIT },
+  },
+];
+
+for (const { id, notice, read, want } of AFTER_READ_CASES) {
+  test(`noticeAfterRead: ${id}`, () => {
+    assert.deepEqual(noticeAfterRead({ ...notice }, { ...read, items: [...read.items] }), want);
+  });
+}
+
+test("noticeAfterRead: 얼린 notice(NO_NOTICE 등)를 넣어도 던지지 않고 다른 새 객체를 돌려준다", () => {
+  const busy = Object.freeze({ storage: "", action: LOAD_BUSY });
+  const kept = noticeAfterRead(busy, READ_OK);
+  assert.deepEqual(kept, { storage: "", action: LOAD_BUSY });
+  assert.notEqual(kept, busy);
+
+  // 서랍을 열 때: noticeAfterRead(NO_NOTICE, read)
+  const opened = noticeAfterRead(NO_NOTICE, READ_OFF);
+  assert.deepEqual(opened, { storage: STORAGE_OFF, action: "" });
+  assert.notEqual(opened, NO_NOTICE);
+  assert.deepEqual(NO_NOTICE, { storage: "", action: "" });
+});
+
+test("noticeAfterWrite: 쓰기 성공이면 두 칸 모두 빈 글 (얼린 NO_NOTICE가 아닌 새 객체)", () => {
+  const next = noticeAfterWrite(Object.freeze({ ok: true, items: Object.freeze([A]) }));
+  assert.deepEqual(next, { storage: "", action: "" });
+  assert.notEqual(next, NO_NOTICE);
+});
+
+test("noticeAfterWrite: setItem SecurityError로 못 지운 결과는 저장소 칸이고 줄 [A]는 남는다", () => {
+  // 읽기는 되고 쓰기만 막힌 경우: 줄이 남은 채 저장소 알림이 뜬다 (이슈 #98 배경 2)
+  const storage = fakeStorage({ [SAVED_KEY]: stored([A]) }, { setError: securityError() });
+  const result = updateSaved(storage, (items) => removeSaved(items, A.query));
+  assert.equal(result.reason, STORAGE_OFF);
+  assert.deepEqual(result.items, [A]);
+  assert.deepEqual(noticeAfterWrite(result), { storage: STORAGE_OFF, action: "" });
+});
+
+test("noticeAfterWrite: getItem SecurityError로 읽지도 못한 결과는 저장소 칸이고 줄은 비었다", () => {
+  // 읽기부터 막힌 경우: 줄이 다 사라지고 저장소 알림만 보인다 (#98 설계 메모 추천)
+  const storage = fakeStorage({ [SAVED_KEY]: stored([A]) }, { getError: securityError() });
+  const result = updateSaved(storage, (items) => removeSaved(items, A.query));
+  assert.deepEqual(result.items, []);
+  assert.deepEqual(noticeAfterWrite(result), { storage: STORAGE_OFF, action: "" });
+});
+
+test("noticeAfterWrite: setItem QuotaExceededError로 못 바꾼 이름은 동작 칸 STORAGE_FULL", () => {
+  const storage = fakeStorage({ [SAVED_KEY]: stored([A, B]) }, { setError: quotaError() });
+  const result = updateSaved(storage, (items) => renameSaved(items, A.query, "새 이름"));
+  assert.equal(result.reason, STORAGE_FULL);
+  assert.deepEqual(noticeAfterWrite(result), { storage: "", action: STORAGE_FULL });
 });

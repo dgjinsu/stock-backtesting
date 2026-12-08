@@ -58,7 +58,8 @@ const MISSING = `${MISSING_LEAD} 아래 두 칸의 카드는 그대로 볼 수 �
 
 /**
  * 콜백을 받는다.
- * - card(result, params, chart, slotOf), alerts(data), notice(data): 요약 화면과 같은 부품
+ * - card(result, params, chart, slotOf, heading), alerts(data), notice(data): 요약 화면과 같은 부품.
+ *   칸 이름이 h3이라 카드 종목 제목은 h4로 받는다 (이슈 #98)
  * - send(body): POST /api/backtest. 연결 실패면 null, 아니면 { status, json }. 던지지 않는다
  * - setComparing(on): 조건 패널·접힌 줄·처음 안내·결과를 가렸다 되돌린다
  * - returnFocus(): [비교 닫기] 뒤 포커스 자리 ([저장한 조건 N])
@@ -236,7 +237,7 @@ function drawColumn(col) {
     h(
       "div",
       { class: "cards" },
-      ...data.results.map((r) => app.card(r, data.params, data.chart, slotOf)),
+      ...data.results.map((r) => app.card(r, data.params, data.chart, slotOf, "h4")),
     ),
     app.notice(data),
   );

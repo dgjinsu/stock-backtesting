@@ -814,8 +814,9 @@ function kvCell(label, value, { tone = "", light = false, sub = null } = {}) {
  * 종목 카드 (F-06, 리디자인 B 배치, 결정 d51). 위에서부터
  * ① 머리(선 견본·코드·이름·분할 반영) ② 수익률 ③ XIRR·손익 한 줄 ④ 2열 칸 ⑤ 목록 ⑥ 작은 그래프.
  * v1·v2 카드의 항목과 글은 하나도 빼지 않는다 (손익은 ③ 한 곳에 둔다).
+ * heading은 종목 제목 태그다. 요약 탭은 h3, 나란히 비교 칸(제목이 h3인 칸 안)은 h4다 (이슈 #98).
  */
-function card(result, params, chart, slotOf) {
+function card(result, params, chart, slotOf, heading = "h3") {
   const invest = params.currency;
   const s = result.summary;
   const cur = result.currency;
@@ -842,7 +843,7 @@ function card(result, params, chart, slotOf) {
       "header",
       { class: "card-head" },
       swatch(slotOf(result.symbol), 18),
-      h("h3", { class: "mono", text: result.symbol }),
+      h(heading, { class: "mono", text: result.symbol }),
       h("span", { class: "nm", title: result.name, text: result.name }),
       notes ? h("span", { class: "note mono", text: notes }) : null,
     ),
