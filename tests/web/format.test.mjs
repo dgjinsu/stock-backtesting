@@ -10,6 +10,7 @@ import {
   advancedTags,
   advancedText,
   condLine,
+  eachText,
   freqText,
   fx,
   fxIncluded,
@@ -29,14 +30,10 @@ import {
   shownMoney,
   shownPrice,
   signedMoney,
+  spanText,
   times,
 } from "../../web/format.js";
-// 이슈 #92에서 더하는 export(spanText·eachText)는 이름공간으로 읽는다. 아직 없을 때 이 파일의 다른
-// 테스트까지 import 실패로 멈추지 않게 하려는 것이다.
-import * as formatModule from "../../web/format.js";
 import { ALL_START } from "../../web/conditions.js";
-
-const { spanText, eachText } = formatModule;
 
 const EXPECTED = JSON.parse(
   readFileSync(new URL("../fixtures/expected.json", import.meta.url), "utf8"),

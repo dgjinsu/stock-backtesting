@@ -217,16 +217,26 @@ export function condLine(params) {
     .join(" · ");
 }
 
+/** 기간 글: "5년", "3년 6개월". 시작일이 "전체"(상장일부터)면 "상장 이후 전체". params는 API params 모양이다. */
+export function spanText(params) {
+  return params.start <= ALL_START ? "상장 이후 전체" : period(params.start, params.end);
+}
+
+/** 주기와 회당 금액: "매월 1일 200만원", "매주 월요일 $1,500". params는 API params 모양이다. */
+export function eachText(params) {
+  return `${freqText(params.freq, params.anchor)} ${money(params.amount, params.currency)}`;
+}
+
 /**
  * 결과 머리 줄 제목: "2개 종목 · 매월 1일 200만원 · 5년". 기본이 아닌 매수 규칙(F-17)이면 끝에
  * " · 이평선 아래 2배·위 절반 (200일선)"을, 환율 변동을 뺐으면(F-24) 그 뒤에 " · 환율 제외"를 붙인다.
  * count는 결과가 나온 종목 수다.
  */
 export function headTitle(params, count) {
-  const span = params.start <= ALL_START ? "상장 이후 전체" : period(params.start, params.end);
-  const each = `${freqText(params.freq, params.anchor)} ${money(params.amount, params.currency)}`;
   const fxOff = fxIncluded(params) ? null : FX_OFF_TAG;
-  return [`${count}개 종목`, each, span, ruleTag(params), fxOff].filter(Boolean).join(" · ");
+  return [`${count}개 종목`, eachText(params), spanText(params), ruleTag(params), fxOff]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 /**

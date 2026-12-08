@@ -37,6 +37,24 @@ export const BUY_RULES = [
 ];
 export const DEFAULT_RULE = "none";
 const RULE_KEYS = BUY_RULES.map((r) => r.key);
+
+/**
+ * 조건 패널 기본값 (종목·기간 밖의 칸). 처음 화면(app.js state)과 저장한 조건 불러오기(F-21)가 같이 쓴다.
+ * tax는 해외주식 양도세 어림(F-20), includeFx는 환율 변동 포함(F-24, 끄면 주소 fx=0), rule은 매수
+ * 규칙(F-17. 이평선 기간·기준 종목은 늘 200일·QQQ, 결정 d43)이다.
+ */
+export const COND_DEFAULTS = Object.freeze({
+  freq: "monthly",
+  monthDay: 1,
+  weekDay: 0,
+  amount: 2_000_000,
+  currency: "KRW",
+  fractional: true,
+  fee: 0,
+  tax: false,
+  includeFx: true,
+  rule: DEFAULT_RULE,
+});
 /** 기본이 아닌 규칙에서 정수 주만을 골랐을 때의 안내 (계산 규칙 9-6: 규칙은 소수점 매수로 계산). */
 export const RULE_FRACTIONAL_NOTE = "매수 규칙은 소수점 매수로 계산합니다";
 

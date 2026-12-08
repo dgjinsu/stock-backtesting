@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import {
   BUY_RULES,
+  COND_DEFAULTS,
   DEFAULT_RULE,
   DEFAULT_TAB,
   MAX_SYMBOLS,
@@ -27,11 +28,6 @@ import {
   todayKst,
   validate,
 } from "../../web/conditions.js";
-// 이슈 #92에서 더하는 export(COND_DEFAULTS)는 이름공간으로 읽는다. 아직 없을 때 이 파일의 다른
-// 테스트까지 import 실패로 멈추지 않게 하려는 것이다.
-import * as conditionsModule from "../../web/conditions.js";
-
-const { COND_DEFAULTS } = conditionsModule;
 
 const BASE = {
   codes: ["QQQ", "QLD"],
@@ -768,13 +764,6 @@ test("backtestBody: 평소 요청에는 include_daily를 싣지 않는다 (daily
 /** 이슈 #92 완료 기준의 종목과 기간. */
 const SPAN = { codes: ["QQQ", "QLD"], start: "2021-11-25", end: "2026-11-24" };
 
-/** COND_DEFAULTS. export가 없으면 그 자리에서 실패한다 (Object.isFrozen(undefined)는 true라서). */
-function defaults() {
-  assert.equal(typeof COND_DEFAULTS, "object", "conditions.js에 COND_DEFAULTS export가 없다");
-  assert.notEqual(COND_DEFAULTS, null);
-  return COND_DEFAULTS;
-}
-
 test("COND_DEFAULTS: 매월 1일 200만원 원화, 소수점, 수수료 0, 양도세 끔, 환율 포함, 기본 규칙", () => {
   assert.deepEqual(
     { ...COND_DEFAULTS },
@@ -794,7 +783,7 @@ test("COND_DEFAULTS: 매월 1일 200만원 원화, 소수점, 수수료 0, 양�
 });
 
 test("COND_DEFAULTS: 얼려 두어 바꿀 수 없다", () => {
-  assert.equal(Object.isFrozen(defaults()), true);
+  assert.equal(Object.isFrozen(COND_DEFAULTS), true);
 });
 
 test("toQuery: 기본값 조건은 주기·날·금액·통화만 있고 규칙·고급 설정 키가 없다 (v1 주소)", () => {
@@ -833,7 +822,7 @@ const DEFAULTS_ROUND_TRIPS = [
 
 for (const { id, change } of DEFAULTS_ROUND_TRIPS) {
   test(`readQuery: 주소에서 읽은 값을 COND_DEFAULTS에 얹으면 그 조건이 돌아온다 - ${id}`, () => {
-    const cond = { ...SPAN, ...defaults(), ...change };
+    const cond = { ...SPAN, ...COND_DEFAULTS, ...change };
     assert.deepEqual({ ...COND_DEFAULTS, ...readQuery(toQuery(cond)) }, cond);
   });
 }
