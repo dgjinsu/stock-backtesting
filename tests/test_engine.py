@@ -2757,6 +2757,21 @@ def test_check_data_items_order_suspects_then_base_missing_then_cross_checks() -
     ]
 
 
+def test_check_data_base_missing_rows_follow_asset_order_with_empty_or_absent_base() -> None:
+    """8-3·8-4: 못 맞춤끼리는 이름순이 아니라 넣은 종목 순서다. 빈 기초 ETF Series(SOXX)와 아예 넘기지 않은 기초
+    ETF(XLK)는 둘 다 through가 None이다. 그날 맞춰 볼 수 없으니 큰 등락도 교차 확인이 되지 않는다."""
+    calm = [0.3, -0.2, 20.0, 0.1]
+    assets = [_synthetic(symbol, _pct_closes(calm)) for symbol in ("TECL", "SOXL", "SQQQ")]
+    empty_soxx = Series("SOXX", "USD", [], [])
+    result = engine.check_data(assets, {"SOXX": empty_soxx}, WIDE_START, WIDE_END)
+    assert result.items == [
+        engine.BaseMissing("TECL", "XLK", None),
+        engine.BaseMissing("SOXL", "SOXX", None),
+        engine.BaseMissing("SQQQ", "QQQ", None),
+    ]
+    assert result.moves == {}
+
+
 def test_check_data_moves_cover_cross_check_days_with_traded_assets_in_asset_order() -> None:
     """8-4: 교차 확인이 있는 날(최근 날짜부터)마다 그날 거래한 대상 종목 모두를 종목 순서로 담는다. 못 맞춤 종목
     (SOXL)도 들고, 그날 쉰 종목(3-11의 AAPL)은 빠진다."""
