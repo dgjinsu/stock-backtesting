@@ -38,15 +38,19 @@ from src.schemas import (
     AnalysisOut,
     BacktestRequest,
     BacktestResponse,
+    BaseMissingOut,
     BuyOut,
     ChartOut,
     ChartSeriesOut,
+    ChecksOut,
     Conditions,
     DailyOut,
+    DayCheckOut,
     DrawdownOut,
     Extreme,
     FieldError,
     Peak,
+    RangeCheckOut,
     ResultOut,
     SearchHitOut,
     StaleKind,
@@ -467,6 +471,53 @@ def _strategy_chart_out(chart: engine.StrategyChart, invest: str) -> StrategyCha
     )
 
 
+def _check_pct(value: float) -> float:
+    """데이터 점검 값(%·%p)은 원래 값에서 바로 소수 1자리로 (계산 규칙 5절). −0.0은 0.0으로 맞춘다.
+
+    2자리 _pct를 거치면 두 번 반올림이 된다 (예: QLD 2022-09-13 diff_pp 0.0479가 0.1).
+    """
+    return round(value, 1) + 0.0
+
+
+def _check_item_out(item: engine.CheckItem) -> DayCheckOut | RangeCheckOut | BaseMissingOut:
+    """점검 항목 하나를 응답 모양으로. 엔진 BaseMissing에는 kind가 없어 여기서 붙인다."""
+    if isinstance(item, engine.BaseMissing):
+        return BaseMissingOut(
+            kind="base_missing", symbol=item.symbol, base=item.base, through=item.through
+        )
+    if isinstance(item, engine.RangeCheck):
+        return RangeCheckOut(
+            kind=item.kind,
+            symbol=item.symbol,
+            start=item.start,
+            end=item.end,
+            days=item.days,
+            price=_maybe(item.price, 4),
+        )
+    return DayCheckOut(
+        kind=item.kind,
+        symbol=item.symbol,
+        date=item.date,
+        pct=_check_pct(item.pct),
+        split=item.split,
+        base=item.base,
+        leverage=item.leverage,
+        expected_pct=None if item.expected_pct is None else _check_pct(item.expected_pct),
+        diff_pp=None if item.diff_pp is None else _check_pct(item.diff_pp),
+    )
+
+
+def _checks_out(check: engine.DataCheck) -> ChecksOut:
+    """데이터 점검 (계산 규칙 8절). 항목과 moves 순서는 엔진 그대로 넣고 다시 정렬하지 않는다."""
+    return ChecksOut(
+        items=[_check_item_out(item) for item in check.items],
+        moves={
+            day.isoformat(): {symbol: _check_pct(pct) for symbol, pct in row.items()}
+            for day, row in check.moves.items()
+        },
+    )
+
+
 # ---------- 계산하기 ----------
 
 
@@ -487,7 +538,8 @@ class FxError(MarketError):
 def _series_task(
     market: Market, code: str, tasks: dict[str, "asyncio.Task[PriceHistory]"]
 ) -> "asyncio.Task[PriceHistory]":
-    """코드 하나를 받는 작업. 요청 하나에서 같은 코드(종목·환율·기준 종목)는 작업 하나를 나눠 기다린다.
+    """코드 하나를 받는 작업. 요청 하나에서 같은 코드(종목·환율·기준 종목·기초 ETF)는 작업 하나를
+    나눠 기다린다.
 
     실패해도 한 번만 부른다.
     """
@@ -552,18 +604,48 @@ def _switch_ref_out(
     )
 
 
+def _base_codes(symbols: Sequence[str]) -> list[str]:
+    """요청 종목 가운데 짝 표(계산 규칙 8-2)에 있는 것의 기초 ETF 코드. 처음 나온 순서로 한 번씩."""
+    codes = (engine.LEVERAGED_PAIRS[s][0] for s in symbols if s in engine.LEVERAGED_PAIRS)
+    return list(dict.fromkeys(codes))
+
+
+async def _await_bases(
+    base_tasks: Mapping[str, "asyncio.Task[PriceHistory]"],
+) -> dict[str, engine.Series]:
+    """받은 기초 ETF만 모은다 (데이터 점검, 결정 d98).
+
+    MarketError면 빼고 계산은 그대로 한다 (엔진이 base_missing으로 알린다). 그 밖의 예외는 기준 종목처럼
+    숨기지 않는다. 저장본이어도 stale에 넣지 않는다: 계산에 쓰지 않는다.
+    """
+    bases: dict[str, engine.Series] = {}
+    for code, task in base_tasks.items():
+        try:
+            history = await asyncio.shield(task)
+        except MarketError as error:
+            logger.info(
+                "기초 ETF %s를 받지 못해 데이터 점검에서 맞춰 보지 못합니다: %s", code, error
+            )
+            continue
+        bases[code] = _to_series(history)
+    return bases
+
+
 async def run_backtest(market: Market, request: BacktestRequest, today: date) -> BacktestResponse:
     """종목과 환율을 받고(동시에), 종목마다 계산하고, 그래프 날짜축을 맞춘다 (아키텍처 1절).
 
     엔진에는 끝날짜로 자르지 않은 전체 데이터를 넘긴다 (결정 d32). tax가 켜진 달러 투자면
     양도세용 USDKRW=X를 요청 하나에 한 번 받는다 (9-5). 매수 규칙(F-17)이 none이 아니면 9-6 같은
     예산 규칙으로 계산하고, switch면 기준 종목을 환율 없이 한 번 받는다. 기준 종목을 받지 못하면 모든
-    종목이 그 규칙으로 계산할 수 없으니 종목마다 오류다.
+    종목이 그 규칙으로 계산할 수 없으니 종목마다 오류다. 짝 표 종목이 있으면 데이터 점검(F-22)용 기초
+    ETF도 환율 없이 한 번 받고, 결과에 든 종목을 점검한다 (결정 d98).
     """
     params = _to_params(request, today)
     tasks: dict[str, asyncio.Task[PriceHistory]] = {}
     # 기준 종목이 요청 종목이면 그 종목의 _fetch가 같은 작업을 기다린다 (따로 부르지 않는다)
     ref_task = _series_task(market, request.switch_ref, tasks) if request.rule == "switch" else None
+    # 데이터 점검의 기초 ETF도 같은 tasks로 받아, 요청 종목·기준 종목과 같으면 한 번만 부른다
+    base_tasks = {code: _series_task(market, code, tasks) for code in _base_codes(request.symbols)}
     fetched = await asyncio.gather(
         *(_fetch_with_tax_fx(market, s, request, tasks) for s in request.symbols),
         return_exceptions=True,
@@ -578,10 +660,12 @@ async def run_backtest(market: Market, request: BacktestRequest, today: date) ->
             ref_error = f"기준 종목 {request.switch_ref}를 받지 못해 계산하지 못했습니다."
         else:
             ref, ref_stale = _to_series(ref_history), ref_history.stale
+    bases = await _await_bases(base_tasks)
 
     results: list[ResultOut] = []
     errors: list[SymbolError] = []
     simulated: dict[str, engine.SimResult] = {}
+    checked: list[engine.Series] = []  # 데이터 점검 대상: 결과에 든 종목, results 순서
     for symbol, outcome in zip(request.symbols, fetched, strict=True):
         if isinstance(outcome, MarketError):  # FxError 포함: 그 종목만 실패
             errors.append(SymbolError(symbol=symbol, message=str(outcome)))
@@ -609,6 +693,7 @@ async def run_backtest(market: Market, request: BacktestRequest, today: date) ->
             errors.append(SymbolError(symbol=symbol, message=str(error)))
             continue
         simulated[symbol] = sim
+        checked.append(asset)
         stale_sources = _stale_sources(history, fx_history, won_history, params.end)
         switch_ref = (
             None
@@ -632,6 +717,7 @@ async def run_backtest(market: Market, request: BacktestRequest, today: date) ->
         params=request,
         results=results,
         chart=_chart_out(engine.build_chart(simulated), request.currency),
+        checks=_checks_out(engine.check_data(checked, bases, params.start, params.end)),
         errors=errors,
     )
 
