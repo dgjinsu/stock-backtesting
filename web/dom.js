@@ -186,6 +186,11 @@ const ALERT_ICONS = {
   info: ["M12 11v6", "M12 7.5v.5", "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z"],
 };
 
+/** F-10 알림 아이콘 (18px). bad·warn은 삼각형, info는 원. alertBox와 app.js alerts·checkBox가 쓴다. */
+export function alertIcon(kind) {
+  return icon(ALERT_ICONS[kind] ?? ALERT_ICONS.bad, 18);
+}
+
 /**
  * F-10 알림 상자 (app.js alerts와 같은 마크업). kind는 bad(빨강)·warn(노랑)·info(파랑), title은 굵게,
  * detail은 그 뒤 글, extra는 상자 안 끝에 더할 요소(다시 시도 버튼 등)다. 빨강은 role="alert".
@@ -194,7 +199,7 @@ export function alertBox(kind, { title, detail }, ...extra) {
   return h(
     "div",
     { class: `alert ${kind}`, role: kind === "bad" ? "alert" : null },
-    icon(ALERT_ICONS[kind] ?? ALERT_ICONS.bad, 18),
+    alertIcon(kind),
     h("div", {}, h("strong", { text: title }), detail ? ` ${detail}` : null, ...extra),
   );
 }
