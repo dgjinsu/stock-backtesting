@@ -1,10 +1,13 @@
 """계산 엔진(src/engine.py)을 기준값과 계산 규칙으로 확인한다. 네트워크 없이 fixture만 쓴다."""
 
+import ast
 import math
+import sys
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -2022,3 +2025,849 @@ def test_simulate_fx_off_without_buy_days_in_period_raises_engine_error(method: 
     params = _v2_params(start=date(2030, 1, 1), end=date(2030, 2, 1), include_fx=False)
     with pytest.raises(EngineError, match="매수일"):
         _simulate_or_ma_dip(method, asset, fx, params)
+
+
+# ---------- 이슈 #100: 데이터 점검 (F-22, 계산 규칙 8절, 결정 d98) ----------
+
+# 8-2 짝 표 19줄: 종목 → (기초 ETF, 배수). 인버스는 배수가 음수다
+PAIR_TABLE: dict[str, tuple[str, int]] = {
+    "QLD": ("QQQ", 2),
+    "TQQQ": ("QQQ", 3),
+    "PSQ": ("QQQ", -1),
+    "QID": ("QQQ", -2),
+    "SQQQ": ("QQQ", -3),
+    "SSO": ("SPY", 2),
+    "UPRO": ("SPY", 3),
+    "SPXL": ("SPY", 3),
+    "SH": ("SPY", -1),
+    "SDS": ("SPY", -2),
+    "SPXU": ("SPY", -3),
+    "SPXS": ("SPY", -3),
+    "SOXL": ("SOXX", 3),
+    "SOXS": ("SOXX", -3),
+    "TECL": ("XLK", 3),
+    "TECS": ("XLK", -3),
+    "122630.KS": ("069500.KS", 2),
+    "114800.KS": ("069500.KS", -1),
+    "252670.KS": ("069500.KS", -2),
+}
+# 8-5 기준값 표의 기간 (9-8과 같다)
+CHECK_START, CHECK_END = date(2021, 11, 25), date(2026, 11, 24)
+# 8-5 기준값 표 (fixture QLD, QQQ × 2): 날짜 → (QLD 등락 %, QQQ × 2 %, 차이 %p). 반올림 전 값, 최근 날짜부터
+QLD_CROSS_CHECKS: dict[date, tuple[float, float, float]] = {
+    date(2026, 11, 23): (13.2084, 13.9962, 0.7878),
+    date(2026, 11, 20): (-10.8616, -11.3450, 0.4834),
+    date(2026, 11, 5): (-12.7279, -12.9778, 0.2499),
+    date(2025, 4, 9): (23.4929, 24.0062, 0.5132),
+    date(2025, 4, 4): (-12.2127, -12.4218, 0.2091),
+    date(2025, 4, 3): (-10.6889, -10.7067, 0.0178),
+    date(2022, 11, 10): (14.7766, 14.7577, 0.0189),
+    date(2022, 9, 13): (-11.0153, -10.9674, 0.0479),
+}
+CROSS_CHECK_DAYS = list(QLD_CROSS_CHECKS)
+# 8-5 표 아래 글: TQQQ 2026-11-20 (등락 %, QQQ × 3 %, 차이 %p)과 가장 큰 차이 (날짜, %p)
+TQQQ_2026_11_20 = (-15.9355, -17.0175, 1.0820)
+TQQQ_MAX_DIFF = (date(2026, 11, 23), 1.8196)
+# 8-5 표 아래 글: fixture 다섯 종목을 이 순서로 같이 넣었을 때 2026-11-20 그날 등락 (자기 앞 거래일 기준 %)
+FIVE_SYMBOLS = ("QQQ", "QLD", "TQQQ", "SOXL", "005930.KS")
+MOVES_2026_11_20 = {
+    "QQQ": -5.6725,
+    "QLD": -10.8616,
+    "TQQQ": -15.9355,
+    "SOXL": -31.8322,
+    "005930.KS": -7.0086,
+}
+# 점검 값(%, %p)의 허용 오차 (이슈 #100 완료 기준: 원래 값 ±0.0001)
+CHECK_TOL = 1e-4
+
+# 합성 시리즈. 구간을 보지 않는 사례는 넓은 기간으로 점검한다
+WIDE_START, WIDE_END = date(2000, 1, 1), date(2030, 12, 31)
+SYN_MON = date(2026, 3, 2)  # 월요일
+SYN_DAYS = _weekdays(SYN_MON, date(2026, 3, 31))  # [0] 3-02(월) … [4] 3-06(금), [5] 3-09(월) …
+
+
+def _synthetic(
+    symbol: str,
+    closes: Sequence[float],
+    first: date = SYN_MON,
+    skip: Collection[date] = frozenset(),
+) -> Series:
+    """종가 목록을 first부터 이어지는 평일(skip은 뺀다)에 하나씩 붙인 합성 시리즈 (통화 USD)."""
+    days: list[date] = []
+    day = first
+    while len(days) < len(closes):
+        if day.weekday() < 5 and day not in skip:
+            days.append(day)
+        day += timedelta(days=1)
+    return Series(symbol, "USD", days, [float(c) for c in closes])
+
+
+def _pct_closes(pcts: Sequence[float], first: float = 100.0) -> list[float]:
+    """첫 종가 first 뒤에 하루 등락(%)을 차례로 이어 붙인 종가 목록. 합성 입력을 등락으로 적으려고 쓴다."""
+    closes = [first]
+    for pct in pcts:
+        closes.append(closes[-1] * (1 + pct / 100))
+    return closes
+
+
+def _check(
+    assets: Sequence[Series],
+    bases: Sequence[Series] = (),
+    start: date = WIDE_START,
+    end: date = WIDE_END,
+) -> "engine.DataCheck":
+    """check_data를 부른다. bases는 코드 → Series로 바꿔 넘긴다."""
+    return engine.check_data(list(assets), {b.symbol: b for b in bases}, start, end)
+
+
+def _fixture_check(
+    symbols: Sequence[str],
+    start: date = CHECK_START,
+    end: date = CHECK_END,
+    qqq: Series | None = None,
+) -> "engine.DataCheck":
+    """fixture 종목을 기초 ETF QQQ만 받은 채로 점검한다. qqq를 주면 fixture QQQ 대신 그것을 넘긴다."""
+    base = load_series("QQQ") if qqq is None else qqq
+    return engine.check_data([load_series(s) for s in symbols], {"QQQ": base}, start, end)
+
+
+def _approx(value: float) -> Any:
+    return pytest.approx(value, abs=CHECK_TOL)
+
+
+def _day_check(
+    kind: str,
+    symbol: str,
+    day: date,
+    pct: float,
+    *,
+    split: str | None = None,
+    base: str | None = None,
+    leverage: int | None = None,
+    expected_pct: float | None = None,
+    diff_pp: float | None = None,
+) -> Any:
+    """기대하는 DayCheck. %·%p 값은 ±0.0001로 비교한다."""
+    return engine.DayCheck(
+        kind=kind,
+        symbol=symbol,
+        date=day,
+        pct=_approx(pct),
+        split=split,
+        base=base,
+        leverage=leverage,
+        expected_pct=None if expected_pct is None else _approx(expected_pct),
+        diff_pp=None if diff_pp is None else _approx(diff_pp),
+    )
+
+
+def _key(item: Any) -> tuple[str, str, object]:
+    """순서를 보려고 항목을 (종류, 종목, 날짜)로 줄인다. 구간 항목은 끝 날짜, 못 맞춤은 (base_missing, 종목, 기초 ETF)."""
+    if isinstance(item, engine.BaseMissing):
+        return ("base_missing", item.symbol, item.base)
+    if isinstance(item, engine.RangeCheck):
+        return (item.kind, item.symbol, item.end)
+    return (item.kind, item.symbol, item.date)
+
+
+def _one(result: Any, kind: str, symbol: str, day: date) -> Any:
+    """(종류, 종목, 날짜)가 같은 항목 하나를 꺼낸다."""
+    found = [item for item in result.items if _key(item) == (kind, symbol, day)]
+    assert len(found) == 1, [_key(item) for item in result.items]
+    return found[0]
+
+
+# 짝 표와 엔진 경계
+
+
+def test_leveraged_pairs_match_section8_pair_table() -> None:
+    """8-2 짝 표 19줄 (결정 d98). main이 받을 기초 ETF를 고를 때도 이 상수를 본다."""
+    assert dict(engine.LEVERAGED_PAIRS) == PAIR_TABLE
+
+
+def test_engine_imports_only_standard_library() -> None:
+    """docs/8 2절 모듈 경계: engine은 표준 라이브러리만 import한다 (이슈 #100은 bisect_left 하나만 더한다)."""
+    tree = ast.parse(Path(str(engine.__file__)).read_text(encoding="utf-8"))
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            modules.add("." if node.level else (node.module or "").split(".")[0])
+    assert modules <= sys.stdlib_module_names, sorted(modules - sys.stdlib_module_names)
+
+
+# fixture: 8-5 기준값
+
+
+@pytest.mark.parametrize(
+    "start", [CHECK_START, date(1970, 1, 2)], ids=["start-2021-11-25", "start-1970-01-02"]
+)
+def test_check_data_qld_fixture_lists_eight_cross_checks_newest_first(start: date) -> None:
+    """8-5: QLD를 QQQ와 맞춰 보면 의심 항목 없이 교차 확인 8개뿐이고 최근 날짜부터다. 시작일을 1970-01-02로
+    당겨도(fixture 2020-12-31 ~ 2026-11-23 전체) 같은 8개다."""
+    result = _fixture_check(["QLD"], start=start)
+    assert [_key(item) for item in result.items] == [
+        ("cross_check", "QLD", day) for day in CROSS_CHECK_DAYS
+    ]
+
+
+@pytest.mark.parametrize("day", CROSS_CHECK_DAYS, ids=[day.isoformat() for day in CROSS_CHECK_DAYS])
+def test_check_data_qld_fixture_cross_check_values_match_section8_table(day: date) -> None:
+    """8-5 기준값 표: 그날 QLD 등락, QQQ × 2, 차이 %p (반올림 전 값, ±0.0001). 기초 ETF QQQ, 배수 2, 분할 표기 없음."""
+    pct, expected_pct, diff_pp = QLD_CROSS_CHECKS[day]
+    item = _one(_fixture_check(["QLD"]), "cross_check", "QLD", day)
+    assert item == _day_check(
+        "cross_check",
+        "QLD",
+        day,
+        pct,
+        base="QQQ",
+        leverage=2,
+        expected_pct=expected_pct,
+        diff_pp=diff_pp,
+    )
+
+
+def test_check_data_tqqq_fixture_same_eight_days_are_cross_checks_without_mismatch() -> None:
+    """8-5 표 아래 글: TQQQ도 같은 8일이 교차 확인이고 어긋남은 없다. 가장 큰 차이는 2026-11-23의 1.8196%p다."""
+    result = _fixture_check(["TQQQ"])
+    assert [_key(item) for item in result.items] == [
+        ("cross_check", "TQQQ", day) for day in CROSS_CHECK_DAYS
+    ]
+    max_day, max_diff = TQQQ_MAX_DIFF
+    assert _one(result, "cross_check", "TQQQ", max_day).diff_pp == _approx(max_diff)
+    assert max(item.diff_pp for item in result.items) == _approx(max_diff)
+
+
+def test_check_data_tqqq_fixture_2026_11_20_matches_triple_qqq() -> None:
+    """8-5 표 아래 글: TQQQ 2026-11-20은 −15.9355 / QQQ × 3 −17.0175 / 차이 1.0820%p다."""
+    pct, expected_pct, diff_pp = TQQQ_2026_11_20
+    day = date(2026, 11, 20)
+    item = _one(_fixture_check(["TQQQ"]), "cross_check", "TQQQ", day)
+    assert item == _day_check(
+        "cross_check",
+        "TQQQ",
+        day,
+        pct,
+        base="QQQ",
+        leverage=3,
+        expected_pct=expected_pct,
+        diff_pp=diff_pp,
+    )
+
+
+def test_check_data_five_fixtures_moves_on_2026_11_20_follow_asset_order() -> None:
+    """8-4: 교차 확인이 있는 날마다 그날 거래한 대상 종목 모두의 자기 등락을 종목 순서로 담는다. 기초 ETF이기도 한
+    QQQ와 짝 표 밖 005930.KS, 못 맞춤 SOXL도 든다."""
+    moves = _fixture_check(FIVE_SYMBOLS).moves[date(2026, 11, 20)]
+    assert list(moves.items()) == [
+        (symbol, _approx(pct)) for symbol, pct in MOVES_2026_11_20.items()
+    ]
+
+
+def test_check_data_five_fixtures_moves_keys_are_cross_check_days_newest_first() -> None:
+    """설계 메모: moves 키는 교차 확인이 있는 날짜이고 최근 날짜부터다 (QLD·TQQQ 모두 같은 8일)."""
+    assert list(_fixture_check(FIVE_SYMBOLS).moves) == CROSS_CHECK_DAYS
+
+
+def test_check_data_five_fixtures_soxl_without_soxx_is_single_base_missing() -> None:
+    """8-3: SOXL의 기초 ETF SOXX를 받지 못했으면(bases에 없음) 못 맞춤 한 줄이고 through는 없다. 분할·빈 구간·같은
+    값은 그대로 보지만 fixture SOXL에는 없다."""
+    items = _fixture_check(FIVE_SYMBOLS).items
+    assert [item for item in items if item.symbol == "SOXL"] == [
+        engine.BaseMissing(symbol="SOXL", base="SOXX", through=None)
+    ]
+
+
+def test_check_data_five_fixtures_cross_checks_are_qld_and_tqqq_sixteen() -> None:
+    """교차 확인은 QLD·TQQQ 16개다. 의심이 없으니 못 맞춤(SOXL)이 먼저고, 교차 확인은 최근 날짜부터, 같은 날은 종목
+    순서(QLD → TQQQ)다. 짝 표 밖 QQQ·005930.KS에는 큰 등락을 걸지 않는다."""
+    keys = [_key(item) for item in _fixture_check(FIVE_SYMBOLS).items]
+    assert keys == [("base_missing", "SOXL", "SOXX")] + [
+        ("cross_check", symbol, day) for day in CROSS_CHECK_DAYS for symbol in ("QLD", "TQQQ")
+    ]
+
+
+@pytest.mark.parametrize("symbol", FIVE_SYMBOLS, ids=FIVE_SYMBOLS)
+def test_check_data_fixture_full_range_has_no_split_gap_or_flat(symbol: str) -> None:
+    """8-5 표 아래 글: fixture 전체 구간에 분할 의심·빈 구간·같은 값이 없다 (같은 값은 QLD 최대 2일, 삼성 4일)."""
+    result = _fixture_check([symbol], start=date(1970, 1, 2))
+    kinds = [_key(item)[0] for item in result.items]
+    assert [kind for kind in kinds if kind in {"split", "gap", "flat"}] == []
+
+
+def test_check_data_samsung_chuseok_five_weekday_gap_is_not_reported() -> None:
+    """8-5 표 아래 글: 005930.KS 2025 추석은 2025-10-02 다음 거래일이 2025-10-10이라 사이 평일이 5일이다.
+    빈 구간은 평일 6일부터라 뜨지 않는다."""
+    samsung = load_series("005930.KS")
+    k = samsung.dates.index(date(2025, 10, 2))
+    assert samsung.dates[k + 1] == date(2025, 10, 10)  # fixture 확인
+    result = engine.check_data([samsung], {}, date(2025, 9, 1), date(2025, 10, 31))
+    assert result.items == []
+
+
+# fixture: 기초 ETF 데이터가 모자랄 때 (8-3)
+
+
+def _qqq_through(last: date) -> Series:
+    """fixture QQQ를 last까지로 자른 새 Series (오래된 저장본). load_series 목록은 그대로 둔다."""
+    qqq = load_series("QQQ")
+    k = bisect_right(qqq.dates, last)
+    return replace(qqq, dates=qqq.dates[:k], close=qqq.close[:k])
+
+
+def test_check_data_base_ending_before_eval_day_reports_base_missing_through_its_last_day() -> None:
+    """8-3: 기초 ETF가 점검 구간 끝(QLD 평가일 2026-11-23)보다 먼저 끝나면 못 맞춤이고 through는 기초 ETF 마지막
+    날이다. 2026-11-23은 맞춰 볼 수 없어 교차 확인이 7개다. 못 맞춤이 교차 확인보다 앞이다."""
+    result = _fixture_check(["QLD"], qqq=_qqq_through(date(2026, 11, 20)))
+    assert result.items[0] == engine.BaseMissing(
+        symbol="QLD", base="QQQ", through=date(2026, 11, 20)
+    )
+    assert [_key(item) for item in result.items[1:]] == [
+        ("cross_check", "QLD", day) for day in CROSS_CHECK_DAYS if day != date(2026, 11, 23)
+    ]
+
+
+def test_check_data_base_ending_on_eval_day_is_not_base_missing() -> None:
+    """끝날짜를 2026-11-20으로 당기면 QLD 평가일과 기초 ETF 마지막 날이 같아 못 맞춤이 아니다. 끝날짜 뒤
+    2026-11-23은 보지 않는다 (8-1)."""
+    end = date(2026, 11, 20)
+    result = _fixture_check(["QLD"], end=end, qqq=_qqq_through(end))
+    assert [_key(item) for item in result.items] == [
+        ("cross_check", "QLD", day) for day in CROSS_CHECK_DAYS if day <= end
+    ]
+
+
+def test_check_data_base_starting_late_is_not_reported_and_earlier_days_are_not_matched() -> None:
+    """8-3: 앞쪽이 늦게 시작하는 기초 ETF는 알리지 않는다 (짝 표의 기초 ETF는 모두 짝보다 먼저 상장했다). QQQ가
+    2023년부터만 있으면 그 앞 교차 확인(2022-11-10, 2022-09-13)만 빠진다."""
+    qqq = load_series("QQQ")
+    k = bisect_left(qqq.dates, date(2023, 1, 1))
+    late = replace(qqq, dates=qqq.dates[k:], close=qqq.close[k:])
+    result = _fixture_check(["QLD"], qqq=late)
+    assert [_key(item) for item in result.items] == [
+        ("cross_check", "QLD", day) for day in CROSS_CHECK_DAYS if day.year >= 2023
+    ]
+
+
+# 합성: 분할 의심 (8-3)
+
+# id → (앞 거래일 100 다음 종가, 분할 표기 또는 None, 자기 등락 %)
+SPLIT_CASES: dict[str, tuple[float, str | None, float]] = {
+    "ratio-0.501-2to1": (50.1, "2:1", -49.9),
+    "ratio-0.474-none": (47.4, None, -52.6),
+    "ratio-10.4-1to10": (1040.0, "1:10", 940.0),
+    "ratio-0.05-20to1": (5.0, "20:1", -95.0),
+    "ratio-2.0-1to2": (200.0, "1:2", 100.0),
+    # 두 k에 걸린다: 10.48은 10과 4.8%, 11과 4.7% / 0.0512는 1/19와 2.7%, 1/20과 2.4% 차이
+    "ratio-10.48-nearest-1to11": (1048.0, "1:11", 948.0),
+    "ratio-0.0512-nearest-20to1": (5.12, "20:1", -94.88),
+}
+
+
+@pytest.mark.parametrize("case", list(SPLIT_CASES), ids=list(SPLIT_CASES))
+def test_check_data_split_ratio_near_k_is_split_with_nearest_label(case: str) -> None:
+    """8-3 분할 의심: 오늘 ÷ 앞 거래일 종가가 1/k 또는 k(k = 2~20)와 ±5%(비율 기준) 안이면 걸린다. 1/k 쪽은 "k:1",
+    k 쪽은 "1:k"이고 여러 k에 걸리면 차이가 가장 작은 k다 (작은 k부터 처음 걸린 것이 아니다). 0.474는 1/2과 5.2%
+    차이라 아니다. 짝 표 밖 종목에도 건다."""
+    close, label, pct = SPLIT_CASES[case]
+    result = _check([_synthetic("AAPL", [100.0, close])])
+    want = [] if label is None else [_day_check("split", "AAPL", SYN_DAYS[1], pct, split=label)]
+    assert result.items == want
+
+
+def test_check_data_inverse_pair_matching_base_is_not_split() -> None:
+    """8-3 분할 빼기: SQQQ −49.5%(비율 0.505)는 분할 후보지만 QQQ +16.5% × −3과 3%p 안에서 맞으니 분할이 아니다.
+    |−49.5| ≥ 15라 교차 확인이다."""
+    sqqq = _synthetic("SQQQ", _pct_closes([-49.5]))
+    qqq = _synthetic("QQQ", _pct_closes([16.5]))
+    assert _check([sqqq], [qqq]).items == [
+        _day_check(
+            "cross_check",
+            "SQQQ",
+            SYN_DAYS[1],
+            -49.5,
+            base="QQQ",
+            leverage=-3,
+            expected_pct=-49.5,
+            diff_pp=0.0,
+        )
+    ]
+
+
+def test_check_data_inverse_pair_without_base_is_split_and_base_missing() -> None:
+    """8-3: 같은 SQQQ인데 기초 ETF를 못 받았으면 맞춰 볼 수 없어 분할 "2:1"이고 못 맞춤(through 없음)도 생긴다.
+    의심이 먼저다."""
+    sqqq = _synthetic("SQQQ", _pct_closes([-49.5]))
+    assert _check([sqqq]).items == [
+        _day_check("split", "SQQQ", SYN_DAYS[1], -49.5, split="2:1"),
+        engine.BaseMissing(symbol="SQQQ", base="QQQ", through=None),
+    ]
+
+
+def test_check_data_paired_split_off_base_is_one_split_item_with_base_values() -> None:
+    """8-3: 한 종목·날짜에는 의심 항목 하나다. QLD −50%가 QQQ +0.5% × 2와 51%p 어긋나도 분할이 어긋남보다 먼저라
+    split 하나만 두고, 맞춰 본 값(기초 ETF, 배수, 기대 등락, 차이)을 같이 싣는다."""
+    qld = _synthetic("QLD", _pct_closes([-50.0]))
+    qqq = _synthetic("QQQ", _pct_closes([0.5]))
+    assert _check([qld], [qqq]).items == [
+        _day_check(
+            "split",
+            "QLD",
+            SYN_DAYS[1],
+            -50.0,
+            split="2:1",
+            base="QQQ",
+            leverage=2,
+            expected_pct=1.0,
+            diff_pp=51.0,
+        )
+    ]
+
+
+def test_check_data_split_pct_uses_own_previous_day_and_base_values_use_intersection() -> None:
+    """8-1: split의 pct는 자기 등락(104 → 52, −50%)이고 함께 적는 기초 ETF 값은 맞춘 등락이다. QQQ가 쉰 다음 날
+    QLD는 교집합 앞 날 100 → 52(−48%)로 QQQ +1% × 2와 50%p 어긋난다 (diff_pp ≠ |pct − expected_pct|)."""
+    qld = _synthetic("QLD", [100.0, 100.0, 104.0, 52.0])
+    qqq = _synthetic("QQQ", [100.0, 100.0, 101.0], skip={SYN_DAYS[2]})
+    assert _check([qld], [qqq]).items == [
+        _day_check(
+            "split",
+            "QLD",
+            SYN_DAYS[3],
+            -50.0,
+            split="2:1",
+            base="QQQ",
+            leverage=2,
+            expected_pct=2.0,
+            diff_pp=50.0,
+        )
+    ]
+
+
+# 합성: 어긋남 (8-3)
+
+# id → (QLD %, QQQ %, 기대 등락 = QQQ × 2, 차이 %p 또는 None이면 항목 없음)
+MISMATCH_CASES: dict[str, tuple[float, float, float, float | None]] = {
+    "qld+1.0-qqq+2.6-diff4.2": (1.0, 2.6, 5.2, 4.2),
+    "qld+4.99-qqq+1.0-diff2.99-none": (4.99, 1.0, 2.0, None),
+    "qld+5.01-qqq+1.0-diff3.01": (5.01, 1.0, 2.0, 3.01),
+    "qld-0.99-qqq+1.0-diff2.99-none": (-0.99, 1.0, 2.0, None),
+    "qld-1.01-qqq+1.0-diff3.01": (-1.01, 1.0, 2.0, 3.01),
+}
+
+
+@pytest.mark.parametrize("case", list(MISMATCH_CASES), ids=list(MISMATCH_CASES))
+def test_check_data_paired_day_off_base_by_more_than_3pp_is_mismatch(case: str) -> None:
+    """8-3 어긋남: 짝 표 종목은 크기와 상관없이 모든 날 기초 ETF × 배수와 맞춰 본다. 차이가 3%p를 넘으면 어긋남이다
+    (QLD +1.0%·QQQ +2.6%는 4.2%p). 경계는 2.99%p 없음, 3.01%p 어긋남으로 비켜 둔다."""
+    qld_pct, qqq_pct, expected_pct, diff_pp = MISMATCH_CASES[case]
+    qld = _synthetic("QLD", _pct_closes([qld_pct]))
+    qqq = _synthetic("QQQ", _pct_closes([qqq_pct]))
+    want = (
+        []
+        if diff_pp is None
+        else [
+            _day_check(
+                "mismatch",
+                "QLD",
+                SYN_DAYS[1],
+                qld_pct,
+                base="QQQ",
+                leverage=2,
+                expected_pct=expected_pct,
+                diff_pp=diff_pp,
+            )
+        ]
+    )
+    assert _check([qld], [qqq]).items == want
+
+
+# 합성: 큰 등락과 교차 확인 (8-3)
+
+# id → (종목, 종목 %, QQQ %, 교차 확인인가). 교차 확인 사례는 종목 % = QQQ % × 배수라 차이가 0이다
+BIG_MOVE_CASES: dict[str, tuple[str, float, float, bool]] = {
+    "qld+10.01-cross-check": ("QLD", 10.01, 5.005, True),
+    "qld-10.01-cross-check": ("QLD", -10.01, -5.005, True),
+    "qld+9.99-none": ("QLD", 9.99, 4.995, False),
+    "qld-9.99-none": ("QLD", -9.99, -4.995, False),
+    "sqqq+15.03-cross-check": ("SQQQ", 15.03, -5.01, True),
+    "sqqq+14.97-none": ("SQQQ", 14.97, -4.99, False),
+    "unpaired-aapl-20-none": ("AAPL", -20.0, -10.0, False),
+}
+
+
+@pytest.mark.parametrize("case", list(BIG_MOVE_CASES), ids=list(BIG_MOVE_CASES))
+def test_check_data_big_move_from_abs_leverage_times_5pct_is_cross_check(case: str) -> None:
+    """8-3 교차 확인: 짝 표 종목의 맞춘 등락이 |배수| × 5% 이상(QLD ±10%, SQQQ ±15%, 오른 날도)이고 기초 ETF × 배수와
+    3%p 안이면 교차 확인이다. 경계는 10.01/9.99로 비켜 둔다. 짝 표 밖 종목은 −20%여도 아무 항목이 없다."""
+    symbol, pct, qqq_pct, cross_check = BIG_MOVE_CASES[case]
+    asset = _synthetic(symbol, _pct_closes([pct]))
+    qqq = _synthetic("QQQ", _pct_closes([qqq_pct]))
+    want = (
+        [
+            _day_check(
+                "cross_check",
+                symbol,
+                SYN_DAYS[1],
+                pct,
+                base="QQQ",
+                leverage=PAIR_TABLE[symbol][1],
+                expected_pct=pct,
+                diff_pp=0.0,
+            )
+        ]
+        if cross_check
+        else []
+    )
+    assert _check([asset], [qqq]).items == want
+
+
+# 합성: 빈 구간과 같은 값 (8-3)
+
+GAP_FRIDAY = date(2026, 1, 2)  # 이 금요일 다음 거래일을 바꿔 빈 구간을 만든다
+
+
+def _gap_series(after: date) -> Series:
+    """2025-12-29(월)부터 평일마다 종가가 1씩 오르는 합성 시리즈 (1월 1일은 쉰다). 2026-01-02(금) 다음 거래일이
+    after다."""
+    skip = {date(2026, 1, 1), *_weekdays(date(2026, 1, 5), after - timedelta(days=1))}
+    return _synthetic("AAPL", [100.0 + i for i in range(8)], first=date(2025, 12, 29), skip=skip)
+
+
+@pytest.mark.parametrize(
+    ("after", "days"),
+    [(date(2026, 1, 12), None), (date(2026, 1, 13), 6)],
+    ids=["fri-0102-to-mon-0112-5-weekdays-none", "fri-0102-to-tue-0113-6-weekdays-gap"],
+)
+def test_check_data_gap_from_six_empty_weekdays_is_reported(after: date, days: int | None) -> None:
+    """8-3 빈 구간: 이어진 두 거래일 사이에 평일(월~금)이 5일 넘게 비면 걸린다. start·end는 빈 구간 앞·뒤 거래일,
+    days는 사이 빈 평일 수(양 끝 뺌)다. 2026-01-02(금) → 01-12(월)은 평일 5일이라 아니다."""
+    result = _check([_gap_series(after)])
+    want = (
+        []
+        if days is None
+        else [engine.RangeCheck(kind="gap", symbol="AAPL", start=GAP_FRIDAY, end=after, days=days)]
+    )
+    assert result.items == want
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "reported"),
+    [
+        (date(2026, 1, 7), WIDE_END, True),
+        (date(2026, 1, 13), WIDE_END, True),
+        (date(2026, 1, 14), WIDE_END, False),
+        (WIDE_START, date(2026, 1, 13), True),
+        (WIDE_START, date(2026, 1, 12), False),
+    ],
+    ids=[
+        "start-inside-gap-keeps-it",
+        "start-on-next-trading-day-keeps-it",
+        "start-after-next-trading-day-drops-it",
+        "end-on-next-trading-day-keeps-it",
+        "end-inside-gap-drops-it",
+    ],
+)
+def test_check_data_gap_counts_when_next_trading_day_is_in_window(
+    start: date, end: date, reported: bool
+) -> None:
+    """8-3·설계 메모: 빈 구간은 뒤 거래일(2026-01-13)이 [시작일, 평가일] 안이면 넣고, 앞 거래일(2026-01-02)은 시작일
+    앞이어도 그대로 start다. 끝날짜가 빈 구간 안이면 평가일이 앞 거래일이라 넣지 않는다."""
+    after = date(2026, 1, 13)
+    result = _check([_gap_series(after)], start=start, end=end)
+    gap = engine.RangeCheck(kind="gap", symbol="AAPL", start=GAP_FRIDAY, end=after, days=6)
+    assert result.items == ([gap] if reported else [])
+
+
+@pytest.mark.parametrize("run", [5, 6, 7], ids=["5-days-none", "6-days-flat", "7-days-flat"])
+def test_check_data_flat_from_six_equal_closes_is_reported(run: int) -> None:
+    """8-3 같은 값: 종가가 ==로 같은 날이 6거래일 이상 이어지면 걸린다. start·end는 첫·마지막 거래일, days는 거래일
+    수(양 끝 포함), price는 그 종가(종목 통화)다. 5거래일은 아니다."""
+    closes = [100.0, 101.0, *[102.5] * run, 103.0]
+    result = _check([_synthetic("AAPL", closes)])
+    flat = engine.RangeCheck(
+        kind="flat",
+        symbol="AAPL",
+        start=SYN_DAYS[2],
+        end=SYN_DAYS[1 + run],
+        days=run,
+        price=_approx(102.5),
+    )
+    assert result.items == ([] if run < 6 else [flat])
+
+
+@pytest.mark.parametrize(
+    ("run", "start", "end", "want"),
+    [
+        (6, SYN_DAYS[2], WIDE_END, (SYN_DAYS[2], SYN_DAYS[7], 6)),
+        (6, SYN_DAYS[3], WIDE_END, None),
+        (6, WIDE_START, SYN_DAYS[6], None),
+        (7, SYN_DAYS[3], WIDE_END, (SYN_DAYS[3], SYN_DAYS[8], 6)),
+    ],
+    ids=[
+        "run6-start-on-first-day-flat",
+        "run6-start-on-second-day-none",
+        "run6-end-on-fifth-day-none",
+        "run7-start-on-second-day-flat-from-start",
+    ],
+)
+def test_check_data_flat_counts_only_trading_days_inside_window(
+    run: int, start: date, end: date, want: tuple[date, date, int] | None
+) -> None:
+    """8-3·설계 메모: 같은 값은 [시작일, 평가일] 안의 거래일만 센다. 시작일이나 끝날짜가 가로지르면 잘려서, 6일이
+    5일로 줄면 빠지고 7일이 6일로 줄면 시작일부터 6일로 뜬다."""
+    closes = [100.0, 101.0, *[102.5] * run, 103.0]
+    result = _check([_synthetic("AAPL", closes)], start=start, end=end)
+    if want is None:
+        assert result.items == []
+    else:
+        first, last, days = want
+        assert result.items == [
+            engine.RangeCheck(
+                kind="flat",
+                symbol="AAPL",
+                start=first,
+                end=last,
+                days=days,
+                price=_approx(102.5),
+            )
+        ]
+
+
+# 합성: 점검 구간 (8-1)
+
+# QQQ·QLD 하루 등락 (SYN_DAYS[1] ~ [6]). 큰 등락은 [2] +12%, [5] −12%, [6] +14%이고 모든 날 QLD = QQQ × 2다
+WINDOW_QQQ = [0.5, 6.0, 0.5, 0.2, -6.0, 7.0]
+WINDOW_QLD = [1.0, 12.0, 1.0, 0.4, -12.0, 14.0]
+WINDOW_BIG = {SYN_DAYS[2]: 12.0, SYN_DAYS[5]: -12.0, SYN_DAYS[6]: 14.0}
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "days"),
+    [
+        (SYN_DAYS[0], SYN_DAYS[6], [SYN_DAYS[6], SYN_DAYS[5], SYN_DAYS[2]]),
+        (SYN_DAYS[3], SYN_DAYS[6], [SYN_DAYS[6], SYN_DAYS[5]]),
+        (SYN_DAYS[5], SYN_DAYS[6], [SYN_DAYS[6], SYN_DAYS[5]]),
+        (date(2026, 3, 7), SYN_DAYS[6], [SYN_DAYS[6], SYN_DAYS[5]]),
+        (SYN_DAYS[0], SYN_DAYS[5], [SYN_DAYS[5], SYN_DAYS[2]]),
+        (SYN_DAYS[0], date(2026, 3, 8), [SYN_DAYS[2]]),
+    ],
+    ids=[
+        "whole-window",
+        "start-day-after-big-day-drops-it",
+        "start-on-big-day-uses-close-before-start",
+        "start-on-saturday-keeps-monday-vs-friday-close",
+        "end-before-big-day-drops-it",
+        "end-on-sunday-drops-days-after",
+    ],
+)
+def test_check_data_window_keeps_first_day_move_and_drops_days_outside(
+    start: date, end: date, days: list[date]
+) -> None:
+    """8-1: 구간은 시작일 ~ 평가일(끝날짜 당일 또는 그 이전 마지막 거래일)이다. 시작일 전날의 큰 등락은 빠지고, 시작일
+    뒤 첫 거래일의 큰 등락은 시작일 앞 종가로 잡히며(3-09 월 −12%는 3-06 금 종가 기준), 끝날짜 뒤 날은 보지 않는다."""
+    qld = _synthetic("QLD", _pct_closes(WINDOW_QLD))
+    qqq = _synthetic("QQQ", _pct_closes(WINDOW_QQQ))
+    result = _check([qld], [qqq], start=start, end=end)
+    assert [_key(item) for item in result.items] == [("cross_check", "QLD", day) for day in days]
+    assert [item.pct for item in result.items] == [_approx(WINDOW_BIG[day]) for day in days]
+
+
+# 합성: 교집합 (8-1)
+
+
+@pytest.mark.parametrize(
+    ("qld", "qqq"),
+    [
+        (
+            _synthetic("QLD", [100.0, 101.0, 105.0, 107.1]),
+            _synthetic("QQQ", [100.0, 100.0, 103.0], skip={SYN_DAYS[2]}),
+        ),
+        (
+            _synthetic("QLD", [100.0, 101.0, 107.1], skip={SYN_DAYS[2]}),
+            _synthetic("QQQ", [100.0, 100.0, 101.5, 103.0]),
+        ),
+    ],
+    ids=["base-skips-a-day", "asset-skips-a-day"],
+)
+def test_check_data_one_side_skipped_day_compares_two_day_moves_without_mismatch(
+    qld: Series, qqq: Series
+) -> None:
+    """8-1 맞춘 등락: 두 종목 날짜의 교집합에서 잰다. 한쪽만 하루 쉰 다음 날(3-05)은 두 종목 모두 3-03부터의
+    이틀치(QLD +6.04%, QQQ +3% × 2)로 맞춰 봐서 어긋남이 아니다. 쉰 쪽 앞 날을 섞으면 3%p 넘게 어긋난다."""
+    assert _check([qld], [qqq]).items == []
+
+
+def test_check_data_cross_check_pct_uses_intersection_while_moves_use_own_previous_day() -> None:
+    """8-1: 교차 확인의 pct는 맞춘 등락(QQQ가 쉰 3-04를 건너뛴 이틀치 100 → 112, +12%), moves는 자기 등락
+    (104 → 112, +7.6923%)이다. 둘은 한쪽만 쉰 다음 날에만 다르다."""
+    qld = _synthetic("QLD", [100.0, 100.0, 104.0, 112.0])
+    qqq = _synthetic("QQQ", [100.0, 100.0, 106.0], skip={SYN_DAYS[2]})
+    result = _check([qld], [qqq])
+    assert result.items == [
+        _day_check(
+            "cross_check",
+            "QLD",
+            SYN_DAYS[3],
+            12.0,
+            base="QQQ",
+            leverage=2,
+            expected_pct=12.0,
+            diff_pp=0.0,
+        )
+    ]
+    assert result.moves == {SYN_DAYS[3]: {"QLD": _approx(7.6923)}}
+
+
+# 합성: 순서와 그날 등락 (8-4)
+
+# 종목 순서는 일부러 이름순이 아니다. QQQ만 받고 SOXX는 받지 않았다 (SYN_DAYS[1] ~ [7] 하루 등락 %)
+ORDER_QQQ = [0.1, 0.2, 2.6, 0.3, 6.0, 0.4, 5.5]
+ORDER_PCTS: dict[str, list[float]] = {
+    "TQQQ": [0.3, 0.6, 1.0, 0.9, 18.0, 1.2, 16.5],  # [3] 어긋남, [5]·[7] 교차 확인
+    "QLD": [0.2, 0.4, 1.0, 0.6, 12.0, 0.8, 11.0],  # [3] 어긋남, [5]·[7] 교차 확인
+    "SOXL": [0.3, 0.3, 0.3, 0.3, 0.3, -50.0, 0.3],  # 못 맞춤, [6] 분할
+    "AAPL": [0.3, 0.3, -50.0, 0.3, 0.3, 0.3],  # [3] 분할, [7]에는 쉰다
+}
+
+
+def _order_inputs() -> tuple[list[Series], list[Series]]:
+    """순서 사례의 (대상 종목 목록, 기초 ETF 목록). 부를 때마다 새 Series다."""
+    assets = [_synthetic(symbol, _pct_closes(pcts)) for symbol, pcts in ORDER_PCTS.items()]
+    return assets, [_synthetic("QQQ", _pct_closes(ORDER_QQQ))]
+
+
+def test_check_data_items_order_suspects_then_base_missing_then_cross_checks() -> None:
+    """8-4: 의심(분할·어긋남·빈 구간·같은 값)을 최근 날짜부터, 그다음 못 맞춤(종목 순서), 마지막에 교차 확인(최근
+    날짜부터)이다. 같은 날짜는 이름순이 아니라 넣은 종목 순서다."""
+    assets, bases = _order_inputs()
+    d = SYN_DAYS
+    assert [_key(item) for item in _check(assets, bases).items] == [
+        ("split", "SOXL", d[6]),
+        ("mismatch", "TQQQ", d[3]),
+        ("mismatch", "QLD", d[3]),
+        ("split", "AAPL", d[3]),
+        ("base_missing", "SOXL", "SOXX"),
+        ("cross_check", "TQQQ", d[7]),
+        ("cross_check", "QLD", d[7]),
+        ("cross_check", "TQQQ", d[5]),
+        ("cross_check", "QLD", d[5]),
+    ]
+
+
+def test_check_data_moves_cover_cross_check_days_with_traded_assets_in_asset_order() -> None:
+    """8-4: 교차 확인이 있는 날(최근 날짜부터)마다 그날 거래한 대상 종목 모두를 종목 순서로 담는다. 못 맞춤 종목
+    (SOXL)도 들고, 그날 쉰 종목(3-11의 AAPL)은 빠진다."""
+    assets, bases = _order_inputs()
+    moves = _check(assets, bases).moves
+    assert list(moves) == [SYN_DAYS[7], SYN_DAYS[5]]
+    assert list(moves[SYN_DAYS[7]].items()) == [
+        ("TQQQ", _approx(16.5)),
+        ("QLD", _approx(11.0)),
+        ("SOXL", _approx(0.3)),
+    ]
+    assert list(moves[SYN_DAYS[5]].items()) == [
+        ("TQQQ", _approx(18.0)),
+        ("QLD", _approx(12.0)),
+        ("SOXL", _approx(0.3)),
+        ("AAPL", _approx(0.3)),
+    ]
+
+
+# 같은 종목·날짜 2026-03-17: 2026-03-06(금) 다음 거래일이라 사이 평일이 6일(3-09 ~ 3-16)이다
+SAME_DAY = date(2026, 3, 17)
+SAME_DAY_FIRST = date(2026, 2, 27)
+SAME_DAY_SKIP = frozenset(_weekdays(date(2026, 3, 9), date(2026, 3, 16)))
+# id → (대상 종목, 기초 ETF, 그날 항목 종류 순서)
+SAME_DAY_CASES: dict[str, tuple[list[Series], list[Series], list[str]]] = {
+    "split-before-gap": (
+        [
+            _synthetic(
+                "AAPL",
+                [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 52.5, 53.0],
+                SAME_DAY_FIRST,
+                SAME_DAY_SKIP,
+            )
+        ],
+        [],
+        ["split", "gap"],
+    ),
+    "mismatch-before-gap": (
+        [
+            _synthetic(
+                "QLD",
+                _pct_closes([0.2, 0.4, 0.6, 0.8, 1.0, 1.0, 0.4]),
+                SAME_DAY_FIRST,
+                SAME_DAY_SKIP,
+            )
+        ],
+        [
+            _synthetic(
+                "QQQ",
+                _pct_closes([0.1, 0.2, 0.3, 0.4, 0.5, 2.6, 0.2]),
+                SAME_DAY_FIRST,
+                SAME_DAY_SKIP,
+            )
+        ],
+        ["mismatch", "gap"],
+    ),
+    "gap-before-flat": (
+        [_synthetic("AAPL", [100.0, *[102.5] * 6, 103.0], SAME_DAY_FIRST, SAME_DAY_SKIP)],
+        [],
+        ["gap", "flat"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(SAME_DAY_CASES), ids=list(SAME_DAY_CASES))
+def test_check_data_same_symbol_and_day_orders_split_mismatch_gap_flat(case: str) -> None:
+    """8-4: 같은 종목·날짜는 분할·어긋남·빈 구간·같은 값 순이다 (구간 항목은 끝 날짜로 잰다). 빈 구간 뒤 첫 거래일에
+    분할이나 어긋남이 있거나, 같은 값 6거래일이 빈 구간 뒤 첫 거래일에 끝나는 경우다."""
+    assets, bases, kinds = SAME_DAY_CASES[case]
+    symbol = assets[0].symbol
+    assert [_key(item) for item in _check(assets, bases).items] == [
+        (kind, symbol, SAME_DAY) for kind in kinds
+    ]
+
+
+# 실패 경로와 입력
+
+
+def test_check_data_same_symbol_twice_raises_value_error() -> None:
+    """설계 메모: 같은 종목 코드가 두 번 들어오면 입력 계약 위반이라 ValueError다 (메시지에 그 코드가 든다).
+    main에서는 schemas가 먼저 막는다."""
+    qld = load_series("QLD")
+    with pytest.raises(ValueError, match="QLD"):
+        engine.check_data([qld, qld], {"QQQ": load_series("QQQ")}, CHECK_START, CHECK_END)
+
+
+def test_check_data_keeps_input_series_unchanged() -> None:
+    """docs/8 2절·설계 메모: 입력 목록을 바꾸지 않는다 (Series는 frozen이어도 dates·close 목록은 바꿀 수 있다)."""
+    assets, bases = _order_inputs()
+    base_map = {b.symbol: b for b in bases}
+    before = [(s.symbol, list(s.dates), list(s.close)) for s in [*assets, *bases]]
+    engine.check_data(assets, base_map, WIDE_START, WIDE_END)
+    assert [(s.symbol, s.dates, s.close) for s in [*assets, *bases]] == before
+    assert [s.symbol for s in assets] == list(ORDER_PCTS)
+    assert list(base_map) == ["QQQ"]
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(date(2027, 1, 1), date(2027, 12, 31)), (date(2019, 1, 1), date(2020, 6, 30))],
+    ids=["window-after-last-day", "window-before-first-day"],
+)
+def test_check_data_window_without_trading_days_has_no_items(start: date, end: date) -> None:
+    """구간 안에 거래일이 없으면 그 종목은 건너뛴다 (설계 메모 hi < lo). 항목도 moves도 없다."""
+    result = _fixture_check(["QLD", "TQQQ"], start=start, end=end)
+    assert result.items == []
+    assert result.moves == {}
+
+
+def test_check_data_without_assets_is_empty() -> None:
+    """8-1: 점검할 종목이 없으면(모두 계산하지 못했으면) 빈 결과다. 기초 ETF 자체는 점검하지 않는다."""
+    result = engine.check_data([], {"QQQ": load_series("QQQ")}, CHECK_START, CHECK_END)
+    assert result.items == []
+    assert result.moves == {}
