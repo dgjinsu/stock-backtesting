@@ -53,6 +53,15 @@
 
 Windows에서 저장소 루트에서 한다. 빌드 도구(PyInstaller)는 개발 도구와 따로 `requirements-build.txt`에 있고, 빌드 전용 venv(`.venv-build`)에 깐다. 개발용 `.venv`에는 pytest 같은 도구가 있어 exe에 엉뚱한 라이브러리가 묶일 수 있어서, 빌드 스크립트는 개발 도구가 보이면 멈춘다.
 
+가장 쉬운 방법은 저장소 폴더의 `exe만들기.bat`을 탐색기에서 더블클릭하는 것이다. 아래 명령을 차례로 한다.
+
+- 처음 한 번은 `.venv-build`를 만들고 빌드 도구를 깐다. 이때는 40초쯤, 그다음부터는 30초쯤 걸린다 (2026-12-09 이 저장소의 PC에서 잰 값).
+- 다 되면 탐색기가 `dist` 폴더를 열어 `stock-backtesting.exe`를 골라 보여 준다. 검은 창은 아무 키나 누르면 닫힌다.
+- 실패하면 까닭을 창에 남기고 기다린다. 켜 둔 `stock-backtesting.exe`가 있으면 닫고 다시 한다 (켜져 있으면 덮어쓰지 못한다). 빌드 도구 설치가 계속 실패하면 `.venv-build` 폴더를 지우고 다시 한다.
+- 빌드하는 PC에는 Python 3.12 이상이 있어야 한다. 만든 exe는 파이썬 없이 돈다.
+
+명령으로 하려면:
+
 ```powershell
 python -m venv .venv-build
 .\.venv-build\Scripts\python -m pip install -r requirements-build.txt
