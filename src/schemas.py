@@ -8,7 +8,7 @@ import re
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9.\-=^]{1,20}$")
 MAX_SYMBOLS = 8
@@ -299,10 +299,78 @@ class SymbolError(BaseModel):
     message: str
 
 
+# ---------- 데이터 점검 (F-22, 계산 규칙 8절) ----------
+
+DayCheckKind = Literal["split", "mismatch", "cross_check"]
+RangeCheckKind = Literal["gap", "flat"]
+
+
+class DayCheckOut(BaseModel):
+    """하루 항목 (계산 규칙 8-3). pct는 그날 등락(%)이다.
+
+    split은 kind가 split일 때만 분할·병합 표기("2:1", "1:2")이고 나머지는 null이다. base·leverage·
+    expected_pct(기초 ETF 등락 × 배수)·diff_pp(차이 %p, 0 이상)는 기초 ETF와 맞춰 봤을 때만 있고,
+    맞춰 보지 못한 split은 넷 다 null이다.
+    """
+
+    kind: DayCheckKind
+    symbol: str
+    date: date
+    pct: float
+    split: str | None
+    base: str | None
+    leverage: int | None
+    expected_pct: float | None
+    diff_pp: float | None
+
+
+class RangeCheckOut(BaseModel):
+    """구간 항목 (계산 규칙 8-3).
+
+    gap: start·end는 빈 구간 앞뒤 거래일, days는 그사이 빈 평일 수이고 price는 null이다.
+    flat: start·end는 같은 종가의 첫·마지막 거래일, days는 거래일 수, price는 그 종가(종목 통화)다.
+    """
+
+    kind: RangeCheckKind
+    symbol: str
+    start: date
+    end: date
+    days: int
+    price: float | None
+
+
+class BaseMissingOut(BaseModel):
+    """짝 표 종목을 기초 ETF와 맞춰 보지 못함 (계산 규칙 8-3).
+
+    through는 기초 ETF가 구간 끝보다 먼저 끝났을 때 그 마지막 날이고, 받지 못했으면 null이다.
+    """
+
+    kind: Literal["base_missing"]
+    symbol: str
+    base: str
+    through: date | None
+
+
+CheckItemOut = Annotated[DayCheckOut | RangeCheckOut | BaseMissingOut, Field(discriminator="kind")]
+
+
+class ChecksOut(BaseModel):
+    """받은 주가 점검 (F-22). 결과에 든 종목만 본다.
+
+    items는 의심(split·mismatch·gap·flat) → 맞춰 보지 못함 → 교차 확인 순이고, 각각 최근 날짜부터,
+    같은 날은 종목 순서다 (계산 규칙 8-4). moves는 교차 확인이 있는 날짜("YYYY-MM-DD", 최근부터)마다
+    그날 거래한 결과 종목의 등락(%)이다. %·%p 값은 원래 값에서 바로 소수 1자리로 반올림한다 (5절).
+    """
+
+    items: list[CheckItemOut]
+    moves: dict[str, dict[str, float]]
+
+
 class BacktestResponse(BaseModel):
     params: BacktestRequest
     results: list[ResultOut]
     chart: ChartOut
+    checks: ChecksOut  # 데이터 점검 (F-22). /api/strategy에는 없다
     errors: list[SymbolError]
 
 
