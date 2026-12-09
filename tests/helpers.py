@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
@@ -134,22 +135,54 @@ def yahoo_payload(symbol: str) -> dict[str, Any]:
     return raw
 
 
-def payload_from(symbol: str, first_day: date) -> dict[str, Any]:
-    """저장한 응답에서 first_day(1절 날짜 규칙) 이전 행을 뺀 사본. 데이터가 늦게 시작하는 경우를 만든다."""
+def _row_days(result: dict[str, Any]) -> list[date]:
+    """응답 행마다 1절 날짜 규칙(gmtoffset에 3시간을 더함)으로 정한 날짜. market.py와 같은 규칙이다."""
+    offset = result["meta"].get("gmtoffset", 0)
+    return [
+        (datetime.fromtimestamp(ts, UTC) + timedelta(seconds=offset + 3 * 3600)).date()
+        for ts in result["timestamp"]
+    ]
+
+
+def _payload_keeping(symbol: str, keep_day: Callable[[date], bool]) -> dict[str, Any]:
+    """저장한 응답에서 날짜(1절 날짜 규칙)가 keep_day를 만족하는 행만 남긴 사본."""
     raw = yahoo_payload(symbol)
     result = raw["chart"]["result"][0]
-    offset = result["meta"].get("gmtoffset", 0)
-    keep = [
-        i
-        for i, ts in enumerate(result["timestamp"])
-        if (datetime.fromtimestamp(ts, UTC) + timedelta(seconds=offset + 3 * 3600)).date()
-        >= first_day
-    ]
+    keep = [i for i, day in enumerate(_row_days(result)) if keep_day(day)]
     result["timestamp"] = [result["timestamp"][i] for i in keep]
     for blocks in result["indicators"].values():
         for block in blocks:
             for name, values in block.items():
                 block[name] = [values[i] for i in keep]
+    return raw
+
+
+def payload_from(symbol: str, first_day: date) -> dict[str, Any]:
+    """저장한 응답에서 first_day(1절 날짜 규칙) 이전 행을 뺀 사본. 데이터가 늦게 시작하는 경우를 만든다."""
+    return _payload_keeping(symbol, lambda day: day >= first_day)
+
+
+def payload_until(symbol: str, last_day: date) -> dict[str, Any]:
+    """저장한 응답에서 last_day(1절 날짜 규칙) 뒤 행을 뺀 사본 (payload_from의 끝 쪽 짝).
+
+    데이터가 일찍 끝나는 경우(오래된 저장본, 기초 ETF가 종목보다 먼저 끝남)를 만든다."""
+    return _payload_keeping(symbol, lambda day: day <= last_day)
+
+
+def payload_with_closes(symbol: str, closes: Mapping[date, float | None]) -> dict[str, Any]:
+    """저장한 응답에서 closes에 든 날짜(1절 날짜 규칙)의 종가만 바꾼 사본. 합성 점검 항목을 만들 때 쓴다.
+
+    None이면 그날 행의 종가를 비워 market.py가 건너뛴다 (거래가 없는 날이 된다). 같은 날 행이 둘이면 둘 다
+    바꾼다. 응답에 없는 날짜를 주면 KeyError."""
+    raw = yahoo_payload(symbol)
+    result = raw["chart"]["result"][0]
+    rows: dict[date, list[int]] = {}
+    for i, day in enumerate(_row_days(result)):
+        rows.setdefault(day, []).append(i)
+    close = result["indicators"]["quote"][0]["close"]
+    for day, value in closes.items():
+        for i in rows[day]:
+            close[i] = value
     return raw
 
 

@@ -31,6 +31,8 @@ from tests.helpers import (
     load_expected,
     load_series,
     payload_from,
+    payload_until,
+    payload_with_closes,
     yahoo_payload,
 )
 
@@ -1161,6 +1163,39 @@ _, D32_END, D32_CUT_LAST_MONTH, D32_CUT_COUNT = MONTH_END_CASES[
 LATE_FIRST_DAY = date(2023, 3, 1)  # 늦게 시작한 종목: payload_from으로 이날부터만 남긴다
 BACKTEST_SPEED_LIMIT_S = 1.0  # 기능 명세 비기능 요구 "속도", 이슈 #35
 
+# 데이터 점검 checks (F-22, 계산 규칙 8절, 이슈 #101). 9-8 응답과 속도 테스트, 아래 "데이터 점검" 절이 같이 쓴다.
+# 8-5 기준값 표의 "응답 (1자리)" 열: fixture QLD를 QQQ × 2와 맞춘 교차 확인 8일 → (pct, expected_pct, diff_pp),
+# 최근 날짜부터. 원래 값에서 바로 1자리로 줄인 값이다. 2022-09-13 차이 0.0479는 0.0이고, 2자리 0.05를 거치면
+# 0.1이 된다 (#101 댓글)
+QLD_CHECKS: dict[str, tuple[float, float, float]] = {
+    "2026-11-23": (13.2, 14.0, 0.8),
+    "2026-11-20": (-10.9, -11.3, 0.5),
+    "2026-11-05": (-12.7, -13.0, 0.2),
+    "2025-04-09": (23.5, 24.0, 0.5),
+    "2025-04-04": (-12.2, -12.4, 0.2),
+    "2025-04-03": (-10.7, -10.7, 0.0),
+    "2022-11-10": (14.8, 14.8, 0.0),
+    "2022-09-13": (-11.0, -11.0, 0.0),
+}
+CHECK_DAYS = list(QLD_CHECKS)  # 8-5 표 아래 글: TQQQ도 같은 8일이다
+# 이슈 #101 완료 기준: TQQQ 2026-11-20 (8-5 표 아래 글 −15.9355 / −17.0175 / 1.0820을 1자리로), 배수 3
+TQQQ_2026_11_20 = (-15.9, -17.0, 1.1)
+# #101 댓글: 두 번 줄이면 갈리는 값. TQQQ 2022-09-13 QQQ × 3 −16.4510은 바로 줄이면 −16.5 (2자리 −16.45를 거치면
+# −16.4), QQQ 2025-04-03 그날 등락 −5.3534는 −5.4 (−5.35를 거치면 −5.3, 계산 규칙 5절 응답 자리수 예)
+TQQQ_2022_09_13_EXPECTED_PCT = -16.5
+QQQ_2025_04_03_MOVE = -5.4
+# 이슈 #101 완료 기준: 4종목 요청의 moves["2026-11-20"] (8-5 표 아래 글의 그날 등락을 1자리로). 종목 순서다
+MOVES_2026_11_20 = {"QQQ": -5.7, "QLD": -10.9, "TQQQ": -15.9, "SOXL": -31.8}
+QLD_BASE_MISSING = {"kind": "base_missing", "symbol": "QLD", "base": "QQQ", "through": None}
+TQQQ_BASE_MISSING = {"kind": "base_missing", "symbol": "TQQQ", "base": "QQQ", "through": None}
+SOXL_BASE_MISSING = {"kind": "base_missing", "symbol": "SOXL", "base": "SOXX", "through": None}
+NO_CHECKS: dict[str, Any] = {"items": [], "moves": {}}
+QQQ_NOT_FOUND = "'QQQ' 종목을 찾을 수 없습니다."
+SHORT_QQQ_LAST_DAY = date(2026, 11, 20)  # 기초 ETF QQQ를 이날까지만 준다 (QLD 평가일은 11-23)
+CHECKS_MAX_BYTES = 10_000  # 이슈 #101: 4종목 5년 매일 응답의 checks JSON은 10KB 안
+# 상세 설계 4절: 그 응답 전체는 약 1.2MB다. 이슈 #101: checks를 더해도 거의 같다 (±5%로 본다)
+SPEED_RESPONSE_BYTES = 1_200_000
+
 
 def _backtest(client: TestClient, **changes: Any) -> dict[str, Any]:
     """9-8 조건(양도세 켬)으로 POST /api/backtest를 부르고 200인지 본 뒤 본문을 돌려준다."""
@@ -1170,22 +1205,67 @@ def _backtest(client: TestClient, **changes: Any) -> dict[str, Any]:
     return body
 
 
-@pytest.fixture(scope="module")
-def v2_backtest_raw(tmp_path_factory: pytest.TempPathFactory) -> bytes:
-    """9-8 요청(V2_BACKTEST, 양도세 켬)의 /api/backtest 응답 본문. 모듈에서 서버 하나로 한 번만 받는다 (이슈 #63).
+def _check_keys(checks: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """순서를 보려고 checks.items를 (kind, symbol, 날짜)로 줄인다. 구간 항목은 끝 날짜, 못 맞춤은 기초 ETF 코드다."""
+    keys: list[tuple[str, str, str]] = []
+    for item in checks["items"]:
+        if item["kind"] == "base_missing":
+            keys.append((item["kind"], item["symbol"], item["base"]))
+        elif item["kind"] in ("gap", "flat"):
+            keys.append((item["kind"], item["symbol"], item["end"]))
+        else:
+            keys.append((item["kind"], item["symbol"], item["date"]))
+    return keys
 
-    고칠 수 없는 bytes로 들고 있다. 서버 상태(Yahoo 호출 수, 캐시, 시계)를 보는 테스트는 api를 쓴다."""
+
+def _check_item(checks: dict[str, Any], kind: str, symbol: str, day: str) -> dict[str, Any]:
+    """(kind, symbol, 날짜)가 같은 하루 항목 하나를 꺼낸다."""
+    found = [
+        item
+        for item in checks["items"]
+        if (item["kind"], item["symbol"], item.get("date")) == (kind, symbol, day)
+    ]
+    assert len(found) == 1, _check_keys(checks)
+    item: dict[str, Any] = found[0]
+    return item
+
+
+def _cross_check(
+    symbol: str, day: str, values: tuple[float, float, float], *, leverage: int
+) -> dict[str, Any]:
+    """응답의 교차 확인 한 줄 (이슈 #101 kind별 칸, 기초 ETF QQQ). values는 1자리 (pct, expected_pct, diff_pp)."""
+    pct, expected_pct, diff_pp = values
+    return {
+        "kind": "cross_check",
+        "symbol": symbol,
+        "date": day,
+        "pct": pct,
+        "split": None,
+        "base": "QQQ",
+        "leverage": leverage,
+        "expected_pct": expected_pct,
+        "diff_pp": diff_pp,
+    }
+
+
+@pytest.fixture(scope="module")
+def v2_backtest_raw(tmp_path_factory: pytest.TempPathFactory) -> tuple[bytes, Counter[str]]:
+    """9-8 요청(V2_BACKTEST, 양도세 켬)의 /api/backtest 응답 본문과 그 요청의 Yahoo 호출 수. 모듈에서 서버 하나로
+    한 번만 받는다 (이슈 #63).
+
+    고칠 수 없는 bytes로 들고 있다. 그 밖의 서버 상태(캐시, 시계)를 보는 테스트는 api를 쓴다."""
     with _serve(tmp_path_factory.mktemp("v2-backtest")) as server:
         response = server.client.post("/api/backtest", json=V2_BACKTEST)
+        calls = _called(server.yahoo)
     assert response.status_code == 200, response.text
     content: bytes = response.content
-    return content
+    return content, calls
 
 
 @pytest.fixture
-def v2_backtest(v2_backtest_raw: bytes) -> dict[str, Any]:
+def v2_backtest(v2_backtest_raw: tuple[bytes, Counter[str]]) -> dict[str, Any]:
     """9-8 /api/backtest 응답을 테스트마다 새 dict로 준다. 한 테스트가 고쳐도 다른 테스트에 번지지 않는다."""
-    body: dict[str, Any] = json.loads(v2_backtest_raw)
+    body: dict[str, Any] = json.loads(v2_backtest_raw[0])
     return body
 
 
@@ -1484,11 +1564,12 @@ def test_backtest_late_symbol_first_year_has_null_price_change(api: Api) -> None
 def test_backtest_four_symbols_five_years_daily_with_tax_from_saved_data_within_one_second(
     api: Api, rule: str
 ) -> None:
-    """비기능 "속도" (이슈 #35·#36): 저장본으로 4종목 5년 매일 10만원, 원화, 양도세 켬 요청 하나가 1초 안.
+    """비기능 "속도" (이슈 #35·#36·#101): 저장본으로 4종목 5년 매일 10만원, 원화, 양도세 켬 요청 하나가 1초 안.
     매수 규칙은 기본(none)과 레버리지 전환(switch, 기준 종목 QQQ) 둘 다 잰다.
 
-    v2 지표·분석·낙폭 열을 다 담은 응답을 잰다. 첫 요청은 저장본을 채우고 첫 호출 준비를 떠맡으므로 재지 않고,
-    client.post 앞뒤만 잰다. 재는 동안 Yahoo를 부르지 않는다.
+    v2 지표·분석·낙폭 열과 데이터 점검(checks)을 다 담은 응답을 잰다. 첫 요청은 저장본을 채우고 첫 호출 준비를
+    떠맡으므로 재지 않고, client.post 앞뒤만 잰다. fixture에 SOXX가 없어 재는 요청도 SOXL의 기초 ETF SOXX를 다시
+    부르고 404를 받는다 (못 받은 코드는 저장본이 없다, 결정 d98 4). 그 밖에는 Yahoo를 부르지 않는다.
     """
     request = {
         **EXAMPLE,
@@ -1520,7 +1601,19 @@ def test_backtest_four_symbols_five_years_daily_with_tax_from_saved_data_within_
             assert result["switch_ref"] is not None, result["symbol"]
     for symbol, series in body["chart"]["series"].items():
         assert "drawdown" in series, symbol
-    assert len(api.yahoo.calls) == calls  # 저장본만 썼다
+    # 잰 응답이 이슈 #101의 점검을 담았는지: SOXL은 기초 ETF SOXX를 못 받아 못 맞춤이 맨 앞이고, 그 뒤 QLD·TQQQ
+    # 교차 확인 16개가 최근 날짜부터 종목 순서다 (8-4). 그날 등락은 4종목 모두 종목 순서다
+    checks = body["checks"]
+    assert checks["items"][0] == SOXL_BASE_MISSING
+    assert _check_keys(checks)[1:] == [
+        ("cross_check", symbol, day) for day in CHECK_DAYS for symbol in ("QLD", "TQQQ")
+    ]
+    assert list(checks["moves"]["2026-11-20"].items()) == list(MOVES_2026_11_20.items())
+    checks_bytes = len(json.dumps(checks, ensure_ascii=False, separators=(",", ":")).encode())
+    assert checks_bytes < CHECKS_MAX_BYTES, checks_bytes
+    assert len(response.content) == pytest.approx(SPEED_RESPONSE_BYTES, rel=0.05)
+    measured_calls = Counter(path.rsplit("/", 1)[-1] for path in api.yahoo.calls[calls:])
+    assert measured_calls == Counter({"SOXX": 1})  # SOXX 한 번 말고는 저장본만 썼다
     assert elapsed < BACKTEST_SPEED_LIMIT_S, f"{elapsed:.2f}s"
 
 
@@ -1726,13 +1819,13 @@ def test_backtest_ma_days_reaches_engine(api: Api) -> None:
 @pytest.mark.parametrize("rule", NON_SWITCH_RULES, ids=NON_SWITCH_RULES)
 def test_backtest_non_switch_rule_ignores_unknown_switch_ref(api: Api, rule: str) -> None:
     """기준 종목은 switch일 때만 받는다. 다른 규칙에 없는 switch_ref(ZZZZ)를 줘도 부르지 않고 오류도 없으며
-    switch_ref는 null이다."""
+    switch_ref는 null이다. QQQ는 QLD의 기초 ETF라 데이터 점검에 쓰려고 한 번 받는다 (결정 d98 4, 이슈 #101)."""
     body = _backtest(api.client, rule=rule, switch_ref="ZZZZ")
     assert body["errors"] == []
     qld = _result(body, "QLD")
     assert qld["switch_ref"] is None
     assert qld["summary"]["value"] == pytest.approx(V2["strategies"][rule]["value"], abs=1)
-    assert _called(api.yahoo) == Counter({"QLD": 1, "USDKRW=X": 1})
+    assert _called(api.yahoo) == Counter({"QLD": 1, "USDKRW=X": 1, "QQQ": 1})
 
 
 # 호출 횟수
@@ -2320,10 +2413,11 @@ def fx_off_strategy(fx_off_strategy_raw: tuple[bytes, Counter[str]]) -> dict[str
 def test_backtest_fx_off_echoes_params_and_still_fetches_usdkrw_once(
     fx_off_backtest: dict[str, Any], fx_off_backtest_raw: tuple[bytes, Counter[str]]
 ) -> None:
-    """끄더라도 USDKRW=X는 매수에 쓰니 한 번 받는다. params.include_fx는 보낸 false 그대로다."""
+    """끄더라도 USDKRW=X는 매수에 쓰니 한 번 받는다. params.include_fx는 보낸 false 그대로다. QLD의 기초 ETF
+    QQQ도 데이터 점검에 쓰려고 한 번 받는다 (결정 d98 4, 이슈 #101)."""
     assert fx_off_backtest["errors"] == []
     assert fx_off_backtest["params"]["include_fx"] is False
-    assert fx_off_backtest_raw[1] == Counter({"QLD": 1, "USDKRW=X": 1})
+    assert fx_off_backtest_raw[1] == Counter({"QLD": 1, "USDKRW=X": 1, "QQQ": 1})
 
 
 def test_backtest_fx_off_summary_matches_v2_fx_off(fx_off_backtest: dict[str, Any]) -> None:
@@ -2497,11 +2591,12 @@ def test_strategy_same_currency_include_fx_false_equals_default_except_params(ap
 
 def test_backtest_fx_off_with_saved_usdkrw_lists_same_fx_source_as_fx_on(api: Api) -> None:
     """끄더라도 USDKRW=X는 매수에 쓰니 받는다 (한 번). 저장본이면 stale_sources의 fx 줄이 켬과 같다 (기준일은
-    평가 환율 날 2026-11-24). 저장본으로도 끔의 평가(eval_fx = avg_buy_fx)로 계산한다."""
+    평가 환율 날 2026-11-24). 저장본으로도 끔의 평가(eval_fx = avg_buy_fx)로 계산한다. QLD의 기초 ETF QQQ도
+    한 번 받는다 (결정 d98 4, 이슈 #101)."""
     fresh = _backtest(api.client, include_fx=False)  # 종목과 USDKRW=X 저장본을 채운다
     assert fresh["errors"] == []
     assert fresh["params"]["include_fx"] is False
-    assert _called(api.yahoo) == Counter({"QLD": 1, "USDKRW=X": 1})
+    assert _called(api.yahoo) == Counter({"QLD": 1, "USDKRW=X": 1, "QQQ": 1})
     assert _result(fresh, "QLD")["stale_sources"] == []
     api.clock.now += 7 * 3600
     api.yahoo.missing.add("USDKRW=X")
@@ -2542,3 +2637,455 @@ def test_strategy_fx_off_without_buy_days_in_period_returns_null_result(api: Api
     assert body["result"] is None
     assert [e["symbol"] for e in body["errors"]] == ["QLD"]
     assert "매수일" in body["errors"][0]["message"]
+
+
+# ---------- POST /api/backtest 데이터 점검 checks (F-22, 계산 규칙 8절, 이슈 #101) ----------
+
+# 상수(QLD_CHECKS 등)와 도우미(_check_keys 등)는 위 "POST /api/backtest v2 지표" 절에 있다. 속도 테스트도 같이 쓴다.
+
+# 합성 005930.KS (짝 표 밖, 이슈 #101 kind별 칸): 2026-08-04는 앞 거래일 종가의 절반(2:1 분할), 08-05는 다시 그
+# 종가(1:2 병합), 2026-09-07 ~ 09-15 평일 7일을 비우고(빈 구간 09-04 ~ 09-16), 2026-10-12 ~ 10-19 6거래일을 같은
+# 값으로 둔다. fixture 005930.KS에는 원래 분할·빈 구간·같은 값이 없다 (8-5 표 아래 글)
+SYNTHETIC_BEFORE_SPLIT = date(2026, 8, 3)
+SYNTHETIC_SPLIT, SYNTHETIC_MERGE = date(2026, 8, 4), date(2026, 8, 5)
+SYNTHETIC_GAP_DAYS = [date(2026, 9, d) for d in (7, 8, 9, 10, 11, 14, 15)]
+SYNTHETIC_FLAT_DAYS = [date(2026, 10, d) for d in (12, 13, 14, 15, 16, 19)]
+SYNTHETIC_FLAT_PRICE = 234_567.891234  # 응답 price는 종목 통화 가격과 같은 4자리: 234567.8912
+NO_BASE_VALUES = {"base": None, "leverage": None, "expected_pct": None, "diff_pp": None}
+
+
+def _qld_cross_checks(days: list[str]) -> list[dict[str, Any]]:
+    """그 날짜들의 QLD 교차 확인 줄 (8-5 표 "응답 (1자리)" 열), 주어진 순서대로."""
+    return [_cross_check("QLD", day, QLD_CHECKS[day], leverage=2) for day in days]
+
+
+def _korean_stock_with_split_gap_flat() -> dict[str, Any]:
+    """분할(2:1)·병합(1:2)·빈 구간·같은 값을 하나씩 넣은 005930.KS Yahoo 응답 (위 SYNTHETIC_* 상수)."""
+    series = load_series("005930.KS")
+    before = series.close[series.dates.index(SYNTHETIC_BEFORE_SPLIT)]
+    closes: dict[date, float | None] = {SYNTHETIC_SPLIT: before / 2, SYNTHETIC_MERGE: before}
+    closes |= dict.fromkeys(SYNTHETIC_GAP_DAYS, None)
+    closes |= dict.fromkeys(SYNTHETIC_FLAT_DAYS, SYNTHETIC_FLAT_PRICE)
+    return payload_with_closes("005930.KS", closes)
+
+
+# 9-8 조건 QLD 응답 (모듈 fixture v2_backtest, 한 번만 계산)
+
+
+def test_backtest_v2_reference_case_puts_checks_between_chart_and_errors(
+    v2_backtest: dict[str, Any],
+) -> None:
+    """응답 맨 위 칸 checks는 chart와 errors 사이이고 {items, moves}다. 결과는 QLD 하나이고, 기초 ETF QQQ는
+    계산에 쓰지 않아 stale_sources는 []다 (이슈 #101)."""
+    body = v2_backtest
+    assert list(body) == ["params", "results", "chart", "checks", "errors"]
+    assert list(body["checks"]) == ["items", "moves"]
+    assert body["errors"] == []
+    assert [r["symbol"] for r in body["results"]] == ["QLD"]
+    assert _result(body, "QLD")["stale_sources"] == []
+
+
+def test_backtest_v2_reference_case_fetches_base_etf_qqq_once(
+    v2_backtest_raw: tuple[bytes, Counter[str]],
+) -> None:
+    """결정 d98 4: 요청에 없는 기초 ETF(QLD → QQQ)는 따로 한 번 받는다. USDKRW=X는 QLD가 쓰는 한 번뿐이다."""
+    assert v2_backtest_raw[1] == Counter({"QLD": 1, "USDKRW=X": 1, "QQQ": 1})
+
+
+def test_backtest_v2_reference_case_checks_are_eight_qld_cross_checks_newest_first(
+    v2_backtest: dict[str, Any],
+) -> None:
+    """8-5: 의심 항목 없이 교차 확인 8개뿐이고, 순서는 엔진(#100)과 같은 최근 날짜부터다."""
+    assert _check_keys(v2_backtest["checks"]) == [("cross_check", "QLD", day) for day in CHECK_DAYS]
+
+
+@pytest.mark.parametrize("day", CHECK_DAYS, ids=CHECK_DAYS)
+def test_backtest_v2_reference_case_cross_check_row_rounds_once_to_section8_digits(
+    v2_backtest: dict[str, Any], day: str
+) -> None:
+    """8-5 표 "응답 (1자리)" 열: pct·expected_pct·diff_pp는 원래 값에서 바로 소수 1자리로 줄인다 (결정 d98 8).
+    2022-09-13 diff_pp는 0.0이다 (0.0479를 2자리 0.05로 먼저 줄이면 0.1, #101 댓글). split은 null, 기초 ETF QQQ,
+    배수 2."""
+    item = _check_item(v2_backtest["checks"], "cross_check", "QLD", day)
+    assert item == _cross_check("QLD", day, QLD_CHECKS[day], leverage=2)
+
+
+def test_backtest_v2_reference_case_2026_11_20_row_and_moves_match_issue(
+    v2_backtest: dict[str, Any],
+) -> None:
+    """이슈 #101 완료 기준의 2026-11-20 줄 그대로. moves 키는 교차 확인 날짜("YYYY-MM-DD")이고 최근 날짜부터,
+    2026-11-20은 QLD 하나다."""
+    checks = v2_backtest["checks"]
+    assert _check_item(checks, "cross_check", "QLD", "2026-11-20") == {
+        "kind": "cross_check",
+        "symbol": "QLD",
+        "date": "2026-11-20",
+        "pct": -10.9,
+        "split": None,
+        "base": "QQQ",
+        "leverage": 2,
+        "expected_pct": -11.3,
+        "diff_pp": 0.5,
+    }
+    assert list(checks["moves"]) == CHECK_DAYS
+    assert checks["moves"]["2026-11-20"] == {"QLD": -10.9}
+
+
+def test_backtest_fx_off_reference_case_checks_equal_fx_on(
+    fx_off_backtest: dict[str, Any], v2_backtest: dict[str, Any]
+) -> None:
+    """include_fx false여도 점검은 같다 (받은 주가만 본다, 이슈 #101). 두 9-8 응답은 모듈 fixture에서 한 번씩 받는다."""
+    assert fx_off_backtest["checks"] == v2_backtest["checks"]
+
+
+# 기초 ETF 받기 (결정 d98 4)
+
+
+def test_backtest_qqq_and_qld_uses_requested_qqq_as_base_and_moves_list_both_in_order(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """기초 ETF가 요청에 있으면 그 데이터를 쓰고 더 부르지 않는다. 교차 확인은 짝 표 종목 QLD뿐이고, moves 안쪽은
+    결과의 두 종목이 종목 순서다. QQQ 2025-04-03 −5.3534는 바로 줄여 −5.4다 (5절 응답 자리수, #101 댓글)."""
+    counts = _count_get_series(api, monkeypatch)
+    body = _backtest(api.client, symbols=["QQQ", "QLD"])
+    assert body["errors"] == []
+    want = Counter({"QQQ": 1, "QLD": 1, "USDKRW=X": 1})
+    assert _called(api.yahoo) == want
+    assert counts == want
+    checks = body["checks"]
+    assert _check_keys(checks) == [("cross_check", "QLD", day) for day in CHECK_DAYS]
+    assert list(checks["moves"]["2026-11-20"].items()) == [("QQQ", -5.7), ("QLD", -10.9)]
+    assert checks["moves"]["2025-04-03"]["QQQ"] == QQQ_2025_04_03_MOVE
+
+
+def test_backtest_qld_and_tqqq_fetch_base_qqq_once_and_list_same_day_qld_first(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """같은 기초 ETF(QQQ)를 쓰는 짝 표 종목이 둘이어도 한 번만 받는다. 교차 확인은 16개이고 같은 날짜는 종목 순서
+    (QLD 다음 TQQQ)다 (8-4). TQQQ는 배수 3이고 2026-11-20은 −15.9 / −17.0 / 1.1, 2022-09-13 QQQ × 3 −16.4510은
+    바로 줄여 −16.5다 (#101 댓글)."""
+    counts = _count_get_series(api, monkeypatch)
+    body = _backtest(api.client, symbols=["QLD", "TQQQ"])
+    assert body["errors"] == []
+    want = Counter({"QLD": 1, "TQQQ": 1, "USDKRW=X": 1, "QQQ": 1})
+    assert counts == want
+    assert _called(api.yahoo) == want
+    checks = body["checks"]
+    assert _check_keys(checks) == [
+        ("cross_check", symbol, day) for day in CHECK_DAYS for symbol in ("QLD", "TQQQ")
+    ]
+    tqqq = _check_item(checks, "cross_check", "TQQQ", "2026-11-20")
+    assert tqqq == _cross_check("TQQQ", "2026-11-20", TQQQ_2026_11_20, leverage=3)
+    tqqq_old = _check_item(checks, "cross_check", "TQQQ", "2022-09-13")
+    assert tqqq_old["expected_pct"] == TQQQ_2022_09_13_EXPECTED_PCT
+
+
+def test_backtest_tqqq_then_qld_lists_tqqq_first_in_items_and_moves(api: Api) -> None:
+    """점검에는 results 순서로 넘긴다 (이슈 #101): 요청이 TQQQ, QLD 순이면 같은 날짜는 TQQQ가 먼저이고 moves
+    안쪽도 TQQQ가 먼저다. 이름 순이나 짝 표 순서가 아니다."""
+    body = _backtest(api.client, symbols=["TQQQ", "QLD"])
+    assert body["errors"] == []
+    checks = body["checks"]
+    assert _check_keys(checks) == [
+        ("cross_check", symbol, day) for day in CHECK_DAYS for symbol in ("TQQQ", "QLD")
+    ]
+    assert list(checks["moves"]["2026-11-20"].items()) == [
+        ("TQQQ", MOVES_2026_11_20["TQQQ"]),
+        ("QLD", MOVES_2026_11_20["QLD"]),
+    ]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"rule": "switch", "switch_ref": "QQQ"}, {"rule": "ma_dip"}, {"tax": False}],
+    ids=["switch-qqq", "ma-dip", "tax-off"],
+)
+def test_backtest_rule_or_tax_keeps_checks_and_fetches_qqq_once(
+    api: Api, v2_backtest: dict[str, Any], changes: dict[str, Any]
+) -> None:
+    """점검은 rule·tax와 상관없이 9-8(none)과 같다 (이슈 #101). 레버리지 전환의 기준 종목 QQQ와 기초 ETF QQQ는
+    한 번만 부른다."""
+    body = _backtest(api.client, **changes)
+    assert body["errors"] == []
+    assert body["checks"] == v2_backtest["checks"]
+    assert _called(api.yahoo) == Counter({"QLD": 1, "USDKRW=X": 1, "QQQ": 1})
+
+
+def test_backtest_korean_stock_only_has_empty_checks_and_fetches_only_itself(api: Api) -> None:
+    """005930.KS는 짝 표 밖이라 기초 ETF를 받지 않고, fixture에는 분할·빈 구간·같은 값이 없다 (8-5)."""
+    body = _backtest(api.client, symbols=["005930.KS"])
+    assert body["errors"] == []
+    assert body["checks"] == NO_CHECKS
+    assert _called(api.yahoo) == Counter({"005930.KS": 1})
+
+
+# 기초 ETF를 못 받거나 짧을 때 (8-3, 결정 d98 4)
+
+
+@pytest.mark.parametrize(
+    ("symbols", "errors"),
+    [(["QLD"], []), (["QQQ", "QLD"], [{"symbol": "QQQ", "message": QQQ_NOT_FOUND}])],
+    ids=["qld-only", "qqq-and-qld"],
+)
+def test_backtest_base_etf_not_found_keeps_qld_result_and_reports_base_missing(
+    api: Api, v2_backtest: dict[str, Any], symbols: list[str], errors: list[dict[str, str]]
+) -> None:
+    """기초 ETF QQQ가 없어도(404) 계산은 그대로 한다. 기초 ETF로만 받은 것은 errors에 넣지 않고(요청 종목이면 지금
+    문구로 그 종목 줄 하나), 점검은 못 맞춤 한 줄(through null)과 빈 moves다. QLD 결과는 9-8 그대로다."""
+    api.yahoo.missing.add("QQQ")
+    body = _backtest(api.client, symbols=symbols)
+    assert body["errors"] == errors
+    assert body["results"] == v2_backtest["results"]
+    assert body["checks"] == {"items": [QLD_BASE_MISSING], "moves": {}}
+    assert _called(api.yahoo)["QQQ"] == 1
+
+
+def test_backtest_base_etf_not_found_for_two_pairs_fetches_it_once_and_lists_each_pair(
+    api: Api,
+) -> None:
+    """같은 기초 ETF는 못 받아도 한 번만 부른다 (못 받은 코드는 저장본이 없어 다시 부르면 Yahoo 호출이 는다).
+    못 맞춤은 짝 표 종목마다 한 줄씩 종목 순서다 (8-4). 두 종목 모두 계산한다."""
+    api.yahoo.missing.add("QQQ")
+    body = _backtest(api.client, symbols=["QLD", "TQQQ"])
+    assert body["errors"] == []
+    assert [r["symbol"] for r in body["results"]] == ["QLD", "TQQQ"]
+    assert body["checks"] == {"items": [QLD_BASE_MISSING, TQQQ_BASE_MISSING], "moves": {}}
+    assert _called(api.yahoo)["QQQ"] == 1
+
+
+def test_backtest_base_etf_ending_before_eval_day_lists_through_first_then_seven_cross_checks(
+    api: Api,
+) -> None:
+    """8-3: 기초 ETF QQQ가 QLD 평가일(2026-11-23)보다 먼저(2026-11-20) 끝나면 못 맞춤이 맨 앞이고 through는 그
+    마지막 날이다. 2026-11-23은 맞춰 볼 수 없어 교차 확인은 나머지 7개이고 값은 8-5 표 그대로다."""
+    api.yahoo.extra["QQQ"] = payload_until("QQQ", SHORT_QQQ_LAST_DAY)
+    body = _backtest(api.client)
+    assert body["errors"] == []
+    checks = body["checks"]
+    through = SHORT_QQQ_LAST_DAY.isoformat()
+    days = [day for day in CHECK_DAYS if day <= through]
+    assert len(days) == 7
+    assert checks["items"] == [{**QLD_BASE_MISSING, "through": through}, *_qld_cross_checks(days)]
+    assert list(checks["moves"]) == days
+
+
+def test_backtest_unexpected_base_etf_error_is_not_hidden(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """기초 ETF를 받다가 MarketError가 아닌 예외가 나면 숨기지 않는다 (기준 종목과 같다, 코드 컨벤션 2절)."""
+    market = api.client.app.state.market  # type: ignore[attr-defined]
+    original = market.get_series
+
+    async def broken(symbol: str) -> Any:
+        if symbol == "QQQ":
+            raise RuntimeError("코드 버그")
+        return await original(symbol)
+
+    monkeypatch.setattr(market, "get_series", broken)
+    with pytest.raises(RuntimeError, match="코드 버그"):
+        _backtest(api.client)
+
+
+def test_backtest_base_etf_not_found_is_logged_at_info(
+    api: Api, caplog: pytest.LogCaptureFixture
+) -> None:
+    """기초 ETF를 못 받으면 errors에 넣지 않고 logging.info로 남긴다 (이슈 #101)."""
+    api.yahoo.missing.add("QQQ")
+    with caplog.at_level(logging.INFO, logger="src.main"):
+        body = _backtest(api.client)
+    assert body["errors"] == []
+    lines = [
+        r.getMessage() for r in caplog.records if r.name == "src.main" and r.levelno == logging.INFO
+    ]
+    assert any("QQQ" in line for line in lines), lines
+
+
+# 저장본 (F-10, 결정 d98 4)
+
+
+def test_backtest_all_saved_after_six_hours_keeps_checks_and_leaves_qqq_out_of_stale_sources(
+    api: Api, v2_backtest: dict[str, Any]
+) -> None:
+    """6시간이 지나 Yahoo가 실패해 QLD·QQQ·USDKRW=X가 모두 저장본이어도 점검은 새로 받았을 때와 같다 (8-1: 저장본도
+    그대로 점검한다). 기초 ETF는 계산에 쓰지 않으니 QLD stale_sources에 QQQ 줄이 없다."""
+    fresh = _backtest(api.client)  # QLD·USDKRW=X·QQQ 저장본을 채운다
+    api.clock.now += 7 * 3600
+    api.yahoo.fail = True
+    saved = _backtest(api.client)
+    assert saved["errors"] == []
+    assert saved["checks"] == fresh["checks"] == v2_backtest["checks"]
+    qld = _result(saved, "QLD")
+    assert qld["stale"] is True
+    assert qld["stale_sources"] == [
+        {"symbol": "QLD", "kind": "price", "data_through": "2026-11-23"},
+        {"symbol": "USDKRW=X", "kind": "fx", "data_through": "2026-11-24"},
+    ]
+
+
+def test_backtest_saved_base_etf_only_keeps_result_fresh_and_checks_unchanged(
+    api: Api, v2_backtest: dict[str, Any]
+) -> None:
+    """기초 ETF만 저장본이면(6시간 뒤 QQQ만 Yahoo에 없음) 결과는 새로 받은 것이다: stale false, stale_sources [],
+    switch_ref null. 점검은 저장본 QQQ로 그대로 한다 (이슈 #101)."""
+    assert _backtest(api.client)["errors"] == []  # 저장본을 채운다
+    api.clock.now += 7 * 3600
+    api.yahoo.missing.add("QQQ")
+    body = _backtest(api.client)
+    assert body["errors"] == []
+    qld = _result(body, "QLD")
+    assert (qld["stale"], qld["stale_sources"], qld["switch_ref"]) == (False, [], None)
+    assert body["checks"] == v2_backtest["checks"]
+
+
+# 점검 대상은 결과에 나온 종목뿐이다 (8-1)
+
+
+@pytest.mark.parametrize(
+    ("changes", "fx_not_found", "fx_first_day"),
+    [
+        ({"start": "2026-11-03", "end": "2026-11-20"}, False, None),
+        ({}, True, None),
+        ({"anchor": 26}, False, LATE_FX_FIRST_DAY),
+    ],
+    ids=["no-buy-days", "fx-not-found", "fx-missing-on-first-buy"],
+)
+def test_backtest_qld_not_calculated_is_not_checked(
+    api: Api, changes: dict[str, Any], fx_not_found: bool, fx_first_day: date | None
+) -> None:
+    """QLD를 계산하지 못하면 점검하지 않아 checks가 비어 있다: 기간 안 매수일 없음(11-03 ~ 11-20, 교차 확인 날짜
+    11-05·11-20이 들어 있다), 환율을 못 받음, 첫 매수일(2021-11-26)에 환율이 없음 (결정 d56 조건, 매월 26일)."""
+    if fx_not_found:
+        api.yahoo.missing.add("USDKRW=X")
+    if fx_first_day is not None:
+        api.yahoo.extra["USDKRW=X"] = payload_from("USDKRW=X", fx_first_day)
+    body = _backtest(api.client, **changes)
+    assert body["results"] == []
+    assert [e["symbol"] for e in body["errors"]] == ["QLD"]
+    assert body["checks"] == NO_CHECKS
+
+
+def test_backtest_unknown_symbol_is_not_checked_and_qld_checks_stay(
+    api: Api, v2_backtest: dict[str, Any]
+) -> None:
+    """없는 종목은 errors에만 있고 점검하지 않는다. 받은 QLD의 점검은 9-8과 같다."""
+    body = _backtest(api.client, symbols=["QLD", "XXXX"])
+    assert body["errors"] == [{"symbol": "XXXX", "message": "'XXXX' 종목을 찾을 수 없습니다."}]
+    assert body["checks"] == v2_backtest["checks"]
+
+
+# kind별 칸과 자리수 (이슈 #101 응답 모양)
+
+
+def test_backtest_korean_stock_split_gap_and_flat_rows_have_kind_fields(api: Api) -> None:
+    """split·mismatch·cross_check 줄은 symbol·date·pct·split·base·leverage·expected_pct·diff_pp이고, 짝 표 밖
+    종목의 분할은 기초 ETF 넷이 null이다 ("2:1" 분할, "1:2" 병합). gap·flat 줄은 symbol·start·end·days·price이고
+    price는 flat만(종목 통화 가격과 같은 4자리), gap은 null이다. 순서는 끝 날짜로 잰 최근 날짜부터이고 (8-4),
+    교차 확인이 없으니 moves는 {}다."""
+    api.yahoo.extra["005930.KS"] = _korean_stock_with_split_gap_flat()
+    body = _backtest(api.client, symbols=["005930.KS"])
+    assert body["errors"] == []
+    assert body["checks"] == {
+        "items": [
+            {
+                "kind": "flat",
+                "symbol": "005930.KS",
+                "start": "2026-10-12",
+                "end": "2026-10-19",
+                "days": 6,
+                "price": 234567.8912,
+            },
+            {
+                "kind": "gap",
+                "symbol": "005930.KS",
+                "start": "2026-09-04",
+                "end": "2026-09-16",
+                "days": 7,
+                "price": None,
+            },
+            {
+                "kind": "split",
+                "symbol": "005930.KS",
+                "date": "2026-08-05",
+                "pct": 100.0,
+                "split": "1:2",
+                **NO_BASE_VALUES,
+            },
+            {
+                "kind": "split",
+                "symbol": "005930.KS",
+                "date": "2026-08-04",
+                "pct": -50.0,
+                "split": "2:1",
+                **NO_BASE_VALUES,
+            },
+        ],
+        "moves": {},
+    }
+
+
+def test_backtest_moves_tiny_drop_rounds_to_positive_zero(api: Api) -> None:
+    """점검 값은 round(x, 1) + 0.0이다 (이슈 #101): 005930.KS 2026-11-20을 앞 거래일보다 0.01% 낮게 바꾸면 그날
+    등락이 1자리로 −0.0이 되는데 응답은 0.0이다. 그날은 QLD 교차 확인 날이라 moves에 두 종목이 종목 순서로 든다."""
+    day = date(2026, 11, 20)
+    series = load_series("005930.KS")
+    before = series.close[series.dates.index(day) - 1]
+    api.yahoo.extra["005930.KS"] = payload_with_closes("005930.KS", {day: before * 0.9999})
+    body = _backtest(api.client, symbols=["QLD", "005930.KS"])
+    assert body["errors"] == []
+    moves = body["checks"]["moves"][day.isoformat()]
+    assert list(moves.items()) == [("QLD", -10.9), ("005930.KS", 0.0)]
+    assert math.copysign(1.0, moves["005930.KS"]) == 1.0
+
+
+def test_openapi_backtest_response_shows_checks_models_split_by_kind(api: Api) -> None:
+    """/docs가 읽는 스키마에 checks 모양이 있다 (이슈 #101): BacktestResponse의 chart와 errors 사이 checks(ChecksOut
+    {items, moves}). items는 kind로 가르는 DayCheckOut·RangeCheckOut·BaseMissingOut이고, 칸은 이슈의 kind별 칸과
+    같다. StrategyResponse에는 없다."""
+    components = api.client.get("/openapi.json").json()["components"]["schemas"]
+    backtest = components["BacktestResponse"]
+    assert list(backtest["properties"]) == ["params", "results", "chart", "checks", "errors"]
+    assert "checks" in backtest["required"]
+    assert "checks" not in components["StrategyResponse"]["properties"]
+    checks = components["ChecksOut"]
+    assert list(checks["properties"]) == ["items", "moves"]
+    discriminator = checks["properties"]["items"]["items"]["discriminator"]
+    assert discriminator["propertyName"] == "kind"
+    assert {kind: ref.rsplit("/", 1)[-1] for kind, ref in discriminator["mapping"].items()} == {
+        "split": "DayCheckOut",
+        "mismatch": "DayCheckOut",
+        "cross_check": "DayCheckOut",
+        "gap": "RangeCheckOut",
+        "flat": "RangeCheckOut",
+        "base_missing": "BaseMissingOut",
+    }
+    day_fields = {"symbol", "date", "pct", "split", "base", "leverage", "expected_pct", "diff_pp"}
+    assert set(components["DayCheckOut"]["properties"]) == {"kind", *day_fields}
+    assert set(components["RangeCheckOut"]["properties"]) == {
+        "kind",
+        "symbol",
+        "start",
+        "end",
+        "days",
+        "price",
+    }
+    assert set(components["BaseMissingOut"]["properties"]) == {"kind", "symbol", "base", "through"}
+
+
+def test_check_kind_types_are_engine_kinds() -> None:
+    """schemas는 engine을 import하지 않아 kind 값을 따로 둔다 (설계 메모 #101). 엔진의 DayKind·RangeKind와 같은
+    값·순서인지 본다."""
+    assert get_args(schemas.DayCheckKind) == get_args(engine.DayKind)
+    assert get_args(schemas.RangeCheckKind) == get_args(engine.RangeKind)
+
+
+# /api/strategy는 점검하지 않는다 (이슈 #101 범위 밖)
+
+
+def test_strategy_response_has_no_checks_and_skips_base_etf(api: Api) -> None:
+    """/api/strategy에는 checks가 없고 Yahoo 호출 수는 지금과 같다. SOXL은 기초 ETF SOXX가 기준 종목 QQQ와 달라
+    기초 ETF를 받으면 호출이 는다."""
+    body = _strategy(api.client, symbol="SOXL")
+    assert "checks" not in body
+    assert "checks" not in body["result"]
+    assert "checks" not in schemas.StrategyResponse.model_fields
+    assert _called(api.yahoo) == Counter({"SOXL": 1, "USDKRW=X": 1, "QQQ": 1})
