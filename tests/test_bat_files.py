@@ -38,6 +38,8 @@ IF_NO_BUILD_VENV = r'if not exist ".venv-build\Scripts\python.exe"'
 EXPLORER_TARGET = r"%~dp0dist\stock-backtesting.exe"
 GOTO_LABEL_RE = re.compile(r"\|\|\s*goto\s+:(\w+)\s*$")
 GOTO_EOF_RE = re.compile(r"goto\s+:eof", re.IGNORECASE)
+# `^(`·`^)`처럼 이스케이프하지 않은 괄호
+UNESCAPED_PAREN_RE = re.compile(r"(?<!\^)[()]")
 
 
 # ---------- 읽기 도우미 ----------
@@ -75,6 +77,12 @@ def _is_goto_eof(line: str) -> bool:
     return GOTO_EOF_RE.fullmatch(line.strip()) is not None
 
 
+def _is_label(line: str) -> bool:
+    """`:라벨` 줄. `::` 주석은 라벨이 아니다."""
+    stripped = line.strip()
+    return stripped.startswith(":") and not stripped.startswith("::")
+
+
 def _commands(lines: list[str]) -> list[str]:
     """실행되는 줄만. 빈 줄, `@echo off`, 주석(rem, ::)을 뺀다."""
     return [
@@ -105,13 +113,19 @@ def _step_label(lines: list[str], step: str) -> str:
 
 
 def _label_block(lines: list[str], label: str) -> list[str]:
-    """`:라벨` 다음 줄부터 다음 `goto :eof` 앞(없으면 파일 끝)까지."""
+    """`:라벨` 다음 줄부터 다음 `goto :eof` 앞(없으면 파일 끝)까지.
+
+    그 전에 다른 `:라벨` 줄을 만나면 다음 안내로 흘러 들어가는 것이라 그 자리에서 실패한다.
+    """
     starts = [i for i, line in enumerate(lines) if line.strip().lower() == f":{label}".lower()]
     assert len(starts) == 1, f"`:{label}` 라벨 줄이 하나여야 한다: {len(starts)}개"
     block: list[str] = []
     for line in lines[starts[0] + 1 :]:
         if _is_goto_eof(line):
             break
+        assert not _is_label(line), (
+            f"`:{label}` 블록이 `goto :eof` 없이 {line.strip()}로 흘러 들어간다"
+        )
         block.append(line.strip())
     return block
 
@@ -148,6 +162,25 @@ def test_bat_file_before_first_command_sets_codepage_and_script_dir(name: str) -
     """한글 안내가 깨지지 않고, 탐색기에서 더블클릭해도 저장소 루트 기준으로 돈다."""
     commands = _commands(_read_lines(name))
     assert set(commands[:2]) == {CHCP_LINE, CD_LINE}, f"처음 두 명령: {commands[:2]}"
+
+
+@pytest.mark.parametrize("name", BAT_FILES, ids=BAT_IDS)
+def test_bat_file_paren_block_inner_lines_have_no_unescaped_parens(name: str) -> None:
+    """`if … (` 블록 안 글의 괄호는 블록을 닫아 버려, 조건이 거짓이어도 배치 전체가 그 자리에서 멈춘다."""
+    lines = _read_lines(name)
+    block_start: int | None = None
+    bad: list[tuple[int, str]] = []
+    for no, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if block_start is None:
+            if stripped.endswith("(") and not _is_comment(line) and not _is_echo(line):
+                block_start = no
+        elif stripped == ")":
+            block_start = None
+        elif UNESCAPED_PAREN_RE.search(stripped):
+            bad.append((no, stripped))
+    assert block_start is None, f"{block_start}줄에서 연 블록을 닫는 `)` 줄이 없다"
+    assert bad == [], f"블록 안에 `^`로 이스케이프하지 않은 괄호가 있는 줄: {bad}"
 
 
 # ---------- exe만들기.bat: 순서와 부르는 파이썬 ----------
@@ -245,7 +278,9 @@ def test_exe_bat_after_explorer_pauses_before_goto_eof() -> None:
     start = _step_index(lines, "explorer")
     end = next((i for i in range(start + 1, len(lines)) if _is_goto_eof(lines[i])), None)
     assert end is not None, "explorer 뒤에 `goto :eof`가 없다"
-    assert any(_is_pause(line) for line in lines[start + 1 : end]), lines[start:end]
+    tail = lines[start + 1 : end]
+    assert not any(_is_label(line) for line in tail), f"성공 뒤 실패 라벨로 흘러 들어간다: {tail}"
+    assert any(_is_pause(line) for line in tail), lines[start:end]
 
 
 # ---------- README ----------

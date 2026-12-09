@@ -23,7 +23,7 @@ pause
 goto :eof
 
 :install_error
-echo 빌드 도구를 설치하지 못했습니다. 인터넷 연결을 확인하고 다시 실행하세요.
+echo 빌드 도구를 설치하지 못했습니다. 인터넷 연결을 확인하고 다시 실행하세요. 계속 실패하면 .venv-build 폴더를 지우고 다시 실행하세요.
 pause
 goto :eof
 
