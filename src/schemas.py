@@ -308,6 +308,8 @@ RangeCheckKind = Literal["gap", "flat"]
 class DayCheckOut(BaseModel):
     """하루 항목 (계산 규칙 8-3). pct는 그날 등락(%)이다.
 
+    pct의 기준(8-1): split은 자기 앞 거래일, mismatch·cross_check는 기초 ETF와 날짜가 같이 있는 앞 날이다.
+    그래서 한쪽만 쉰 다음 날에는 cross_check의 pct가 같은 날 moves의 자기 등락과 다를 수 있다.
     split은 kind가 split일 때만 분할·병합 표기("2:1", "1:2")이고 나머지는 null이다. base·leverage·
     expected_pct(기초 ETF 등락 × 배수)·diff_pp(차이 %p, 0 이상)는 기초 ETF와 맞춰 봤을 때만 있고,
     맞춰 보지 못한 split은 넷 다 null이다.
