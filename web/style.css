@@ -1052,6 +1052,34 @@ select.field,
   font-weight: 600;
   cursor: pointer;
 }
+/* 데이터 점검 상자 (F-22). 글자색은 상자 색(--warn·--info)을 따라 라이트·다크가 같이 맞는다 */
+.check-body {
+  flex: 1;
+  min-width: 0; /* 1024px에서도 상자 안에서 줄을 바꾼다 */
+}
+.check-lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.check-more {
+  min-height: 24px; /* 누르는 자리 (WCAG 2.5.8) */
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.check-foot {
+  margin: 8px 0 0;
+}
 
 .cards {
   display: grid;

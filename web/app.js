@@ -1,6 +1,6 @@
 // 적립식 백테스트 화면: 조건 패널, 검색, 입력 검사, 주소 공유, 결과(카드·비교 표·알림·안내),
 // 결과 탭과 조건 패널 접기(F-11), 매수 규칙(F-17), 양도세 어림 스위치(F-20), 조건 저장(F-21, saved.js),
-// 나란히 비교(F-21, compare.js).
+// 나란히 비교(F-21, compare.js), 데이터 점검 상자(F-22, checksdata.js).
 // 계산은 서버(/api/backtest)가 하고 여기서는 입력을 받고 결과를 그린다 (아키텍처 1절).
 
 import {
@@ -29,8 +29,9 @@ import { buysSection, csvButton } from "./buys.js";
 import { cardBuysText, headLines } from "./buysdata.js";
 import { sparkline } from "./chartdata.js";
 import { chartSection, clearCharts } from "./charts.js";
+import { checkAlert, moreText } from "./checksdata.js";
 import { closeCompare, compareBusy, initCompare, openCompare } from "./compare.js";
-import { h, icon, keepFocus, svgEl, swatch } from "./dom.js";
+import { alertIcon, h, icon, keepFocus, svgEl, swatch } from "./dom.js";
 import {
   advancedText,
   amountPreview,
@@ -679,21 +680,12 @@ function header(data) {
 function alerts(data) {
   const boxes = [];
   const rest = data.results.length;
-  const alertIcon = () =>
-    icon(
-      [
-        "M12 8v5",
-        "M12 16.5v.5",
-        "M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
-      ],
-      18,
-    );
   for (const error of data.errors) {
     boxes.push(
       h(
         "div",
         { class: "alert bad", role: "alert" },
-        alertIcon(),
+        alertIcon("bad"),
         h(
           "div",
           {},
@@ -709,7 +701,7 @@ function alerts(data) {
       h(
         "div",
         { class: "alert warn" },
-        alertIcon(),
+        alertIcon("warn"),
         h("div", {}, h("strong", { text: alert.title }), ` ${alert.detail}`),
       ),
     );
@@ -721,7 +713,7 @@ function alerts(data) {
         h(
           "div",
           { class: "alert info" },
-          icon(["M12 11v6", "M12 7.5v.5", "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z"], 18),
+          alertIcon("info"),
           h(
             "div",
             {},
@@ -733,6 +725,58 @@ function alerts(data) {
     }
   }
   return boxes;
+}
+
+/**
+ * 데이터 점검 상자 (F-22, 결정 d98 2·7): 다른 알림 뒤, 탭 앞에 하나. 색과 줄 글은 checksdata.js checkAlert다.
+ * 처음 3줄만 보이고 [외 N건 더 보기]로 편다. 펼친 상태는 이 상자에만 있어서 다시 계산하면 접힌다.
+ * alerts 밖에 두어 나란히 비교 칸(compare.js가 부르는 alerts)에는 들어가지 않는다. 점검할 것이 없으면 null.
+ */
+function checkBox(data) {
+  const box = checkAlert(data);
+  if (!box) return null;
+  const items = box.lines.map((line, i) =>
+    h(
+      "li",
+      { hidden: i >= box.shown },
+      h("strong", { text: line.head }),
+      line.rest ? ` ${line.rest}` : null,
+    ),
+  );
+  const hidden = items.length - box.shown;
+  let more = null;
+  if (hidden > 0) {
+    let open = false;
+    more = h("button", {
+      type: "button",
+      class: "check-more",
+      "aria-expanded": "false",
+      "aria-controls": "check-lines", // 상자는 #output에 많아야 하나라 id를 고정한다
+      text: moreText(hidden, false),
+      onclick: () => {
+        open = !open;
+        for (const li of items.slice(box.shown)) li.hidden = !open;
+        more.setAttribute("aria-expanded", String(open));
+        more.textContent = moreText(hidden, open);
+      },
+    });
+  }
+  return h(
+    "div",
+    { class: `alert ${box.tone} check-alert` },
+    alertIcon(box.tone),
+    h(
+      "div",
+      { class: "check-body" },
+      h(
+        "ul",
+        { id: "check-lines", class: "check-lines", role: "list", "aria-label": "데이터 점검" },
+        ...items,
+      ),
+      more,
+      box.foot ? h("p", { class: "check-foot", text: box.foot }) : null,
+    ),
+  );
 }
 
 function infoButton(text) {
@@ -1087,9 +1131,11 @@ function renderResult(data) {
   const output = $("output");
   output.hidden = false;
   // 머리 줄과 알림은 탭 위, 고정 안내는 탭 아래라 어느 탭에서나 보인다. 탭 내용은 한 번에 다 그린다
+  const check = checkBox(data); // 데이터 점검 상자 (F-22). 없으면 null
   output.replaceChildren(
     header(data),
     ...alerts(data),
+    ...(check ? [check] : []), // replaceChildren은 null을 "null" 글자로 넣는다
     tabList(),
     tabPanel(
       "summary",
