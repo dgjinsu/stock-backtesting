@@ -230,6 +230,18 @@ test("checkAlert: QQQ·QLD (최대 낙폭이 교차 확인 날이 아님) → �
   for (const line of alert.lines) assert.ok(!line.rest.includes("최대 낙폭"), line.head);
 });
 
+test("checkAlert: 그날 쉰 결과(moves에 없음)는 등락에서 빠지고, 낙폭 문장의 '결과 모두'에는 센다", () => {
+  // 한국 휴장일에 미국이 급락한 날: 005930.KS는 그날 moves 줄에 없다 (상세 설계 4절 moves)
+  const results = [result("QQQ"), result("QLD"), result("005930.KS", OTHER_DAY, "KRW")];
+  const alert = checkAlert(data(results, qldCross(), movesOf(["QQQ", "QLD"])));
+  assert.equal(
+    lineOn(alert, "2026-11-20").rest,
+    `QQQ ${MINUS}5.7%, QLD ${MINUS}10.9%. 교차 확인: QLD(${MINUS}10.9%)가 QQQ의 2배(${MINUS}11.3%)와 ` +
+      "0.5%p 차이로 맞아서, 데이터 오류보다는 시장 전체가 움직인 날로 보입니다. " +
+      "QQQ·QLD 평가금 최대 낙폭이 이날 찍힙니다.",
+  );
+});
+
 // ---------- 사례 3: 4종목 (QQQ·QLD·TQQQ·SOXL, SOXX 못 받음) ----------
 
 test("checkAlert: 4종목 → 첫 줄은 SOXL 못 맞춤(나머지 없음), 그다음 11-23·11-20 줄, 파랑, 9줄", () => {
@@ -381,6 +393,17 @@ test("checkAlert: 인버스 어긋남 → 배수를 'QQQ의 −3배(+15.6%)'로 
     {
       head: `2024-04-15 SQQQ 하루 등락 +10.1%가 QQQ의 ${MINUS}3배(+15.6%)와 5.5%p 다릅니다.`,
       rest: "데이터가 틀렸을 수 있습니다.",
+    },
+  ]);
+});
+
+test("checkAlert: 10:1 분할 → '1'로 시작해도 '1:'이 아니니 병합이 아니라 분할 (계산 규칙 8-3, k = 2~20)", () => {
+  // 시험용 값: 10:1 분할이 반영되지 않으면 하루 등락이 −90%쯤이다
+  const item = dayCheck("split", "SOXL", "2021-03-02", -90.0, "10:1");
+  assert.deepEqual(checkAlert(data([result("SOXL")], [item])).lines, [
+    {
+      head: `2021-03-02 SOXL 하루 등락 ${MINUS}90.0%가 10:1 분할 비율과 거의 같습니다.`,
+      rest: "분할이 반영되지 않았을 수 있습니다.",
     },
   ]);
 });
