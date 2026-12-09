@@ -1,4 +1,4 @@
-"""계산 엔진: 매수일, 시뮬레이션, 날마다 평가, XIRR, 그래프용 날짜축.
+"""계산 엔진: 매수일, 시뮬레이션, 날마다 평가, XIRR, 그래프용 날짜축, 데이터 점검.
 
 표준 라이브러리만 쓰고 네트워크·파일·현재 시각을 읽지 않는다 (아키텍처 3절).
 공식은 docs/2_계산규칙.md, 함수 모양은 docs/4_상세설계.md 3절을 따른다.
@@ -7,7 +7,7 @@
 
 import calendar
 import math
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
@@ -1052,3 +1052,316 @@ def start_sweep(asset: Series, fx: Series | None, p: Params) -> dict[str, float]
             continue
         out[f"{first:%Y-%m}"] = simulate(asset, fx, replace(p, start=first)).summary.return_pct
     return out
+
+
+# ---------- v2 데이터 점검 (계산 규칙 8절) ----------
+
+# 레버리지·인버스 짝 표 (8-2): 종목 → (기초 ETF, 배수). 인버스는 배수가 음수다
+LEVERAGED_PAIRS: Mapping[str, tuple[str, int]] = {
+    # QQQ
+    "QLD": ("QQQ", 2),
+    "TQQQ": ("QQQ", 3),
+    "PSQ": ("QQQ", -1),
+    "QID": ("QQQ", -2),
+    "SQQQ": ("QQQ", -3),
+    # SPY
+    "SSO": ("SPY", 2),
+    "UPRO": ("SPY", 3),
+    "SPXL": ("SPY", 3),
+    "SH": ("SPY", -1),
+    "SDS": ("SPY", -2),
+    "SPXU": ("SPY", -3),
+    "SPXS": ("SPY", -3),
+    # SOXX
+    "SOXL": ("SOXX", 3),
+    "SOXS": ("SOXX", -3),
+    # XLK
+    "TECL": ("XLK", 3),
+    "TECS": ("XLK", -3),
+    # 069500.KS (KODEX 200)
+    "122630.KS": ("069500.KS", 2),
+    "114800.KS": ("069500.KS", -1),
+    "252670.KS": ("069500.KS", -2),
+}
+
+_BIG_MOVE_PCT = 5.0  # 큰 등락: |배수| × 5% 이상
+_MATCH_PP = 3.0  # 기초 ETF × 배수와 이 %p 이하로 다르면 맞는다
+_SPLIT_TOLERANCE = 0.05  # |비율 ÷ 목표 − 1| ≤ 0.05
+_SPLIT_RATIOS = range(2, 21)  # k = 2~20
+_GAP_WEEKDAYS = 5  # 평일이 이보다 많이 비면 빈 구간
+_FLAT_DAYS = 6  # 같은 종가가 이 거래일 이상 이어지면 같은 값
+
+DayKind = Literal["split", "mismatch", "cross_check"]
+RangeKind = Literal["gap", "flat"]
+
+# 같은 종목·날짜에서 정렬 순서 (8-4)
+_KIND_RANK: Mapping[str, int] = {"split": 0, "mismatch": 1, "gap": 2, "flat": 3, "cross_check": 4}
+
+
+@dataclass(frozen=True, slots=True)
+class DayCheck:
+    """하루 항목 (8-3). pct는 하루 등락(%)이다.
+
+    split은 자기 앞 거래일 기준, mismatch·cross_check는 기초 ETF와의 교집합 앞 날 기준이다 (8-1).
+    base·leverage·expected_pct·diff_pp는 기초 ETF와 맞춰 봤을 때만 있다. diff_pp는 0 이상이다.
+    """
+
+    kind: DayKind
+    symbol: str
+    date: date
+    pct: float
+    split: str | None = None
+    base: str | None = None
+    leverage: int | None = None
+    expected_pct: float | None = None
+    diff_pp: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RangeCheck:
+    """구간 항목 (8-3).
+
+    gap: start·end는 빈 구간 앞 거래일과 뒤 거래일, days는 그사이 빈 평일 수(양 끝 뺌).
+    flat: start·end는 같은 값의 첫·마지막 거래일, days는 거래일 수(양 끝 포함), price는 그 종가.
+    """
+
+    kind: RangeKind
+    symbol: str
+    start: date
+    end: date
+    days: int
+    price: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BaseMissing:
+    """짝 표 종목을 기초 ETF와 맞춰 보지 못함 (8-3).
+
+    through는 기초 ETF의 마지막 날(구간 끝보다 먼저 끝남)이고, 아예 받지 못했으면 None이다.
+    """
+
+    symbol: str
+    base: str
+    through: date | None
+
+
+CheckItem = DayCheck | RangeCheck | BaseMissing
+
+
+@dataclass(frozen=True, slots=True)
+class DataCheck:
+    """데이터 점검 결과 (계산 규칙 8절).
+
+    items는 8-4 순서다. moves는 교차 확인이 있는 날짜마다 그날 거래한 대상 종목의 자기 등락(%)이고,
+    키는 최근 날짜부터, 안쪽은 assets 순서로 넣는다. 값은 반올림하지 않는다.
+    """
+
+    items: list[CheckItem]
+    moves: dict[date, dict[str, float]]
+
+
+def _window(series: Series, start: date, end: date) -> tuple[int, int]:
+    """점검 구간 [lo, hi]의 위치 (8-1). hi는 평가에 쓴 마지막 거래일(simulate와 같은 _asof_index)."""
+    return bisect_left(series.dates, start), _asof_index(series.dates, end)
+
+
+def _change_pct(today: float, before: float) -> float:
+    return (today / before - 1) * 100
+
+
+def _split_label(ratio: float) -> str | None:
+    """하루 가격 비율이 분할(1/k → "k:1")이나 병합(k → "1:k") 비율과 ±5% 안이면 그 표기 (8-3).
+
+    여러 k에 걸리면 차이가 가장 작은 k, 같으면 작은 k다 (k ≥ 10부터 이웃 창이 겹친다).
+    """
+    if ratio <= 0:
+        return None
+    best: tuple[float, str] | None = None
+    for k in _SPLIT_RATIOS:
+        for target, label in ((1 / k, f"{k}:1"), (float(k), f"1:{k}")):
+            err = abs(ratio / target - 1)
+            if err <= _SPLIT_TOLERANCE and (best is None or err < best[0]):
+                best = (err, label)
+    return None if best is None else best[1]
+
+
+def _paired_moves(
+    asset: Series, base: Series, base_index: Mapping[date, int], lo: int, hi: int
+) -> dict[date, tuple[float, float]]:
+    """맞춘 등락 (8-1): 두 종목 모두 있는 날만 이어 놓고 교집합의 앞 날 기준 (종목 %, 기초 ETF %).
+
+    구간 [lo, hi] 안의 날만 담는다. 앞 교집합 날은 시작일 앞이어도 쓴다.
+    """
+    out: dict[date, tuple[float, float]] = {}
+    prev: tuple[float, float] | None = None
+    for i in range(hi + 1):
+        j = base_index.get(asset.dates[i])
+        if j is None:
+            continue
+        cur = (asset.close[i], base.close[j])
+        if prev is not None and i >= lo and prev[0] > 0 and prev[1] > 0:
+            out[asset.dates[i]] = (_change_pct(cur[0], prev[0]), _change_pct(cur[1], prev[1]))
+        prev = cur
+    return out
+
+
+def _day_item(
+    symbol: str,
+    day: date,
+    own_pct: float,
+    split: str | None,
+    pair: tuple[str, int] | None,
+    matched: tuple[float, float] | None,
+) -> DayCheck | None:
+    """한 종목·한 날짜의 항목 하나 (8-3). 분할이 어긋남보다 먼저이고, 기초 ETF와 맞으면 분할에서 뺀다."""
+    if pair is not None and matched is not None:
+        code, leverage = pair
+        pct, base_pct = matched
+        expected = leverage * base_pct
+        diff = abs(pct - expected)
+        if diff <= _MATCH_PP:
+            if abs(pct) >= abs(leverage) * _BIG_MOVE_PCT:
+                return DayCheck(
+                    "cross_check", symbol, day, pct, None, code, leverage, expected, diff
+                )
+            return None
+        if split is not None:
+            return DayCheck("split", symbol, day, own_pct, split, code, leverage, expected, diff)
+        return DayCheck("mismatch", symbol, day, pct, None, code, leverage, expected, diff)
+    if split is not None:
+        return DayCheck("split", symbol, day, own_pct, split)
+    return None
+
+
+def _weekdays_between(a: date, b: date) -> int:
+    """a와 b 사이(양 끝 뺌)의 월~금 수."""
+    count = 0
+    day = a + timedelta(days=1)
+    while day < b:
+        if day.weekday() < 5:
+            count += 1
+        day += timedelta(days=1)
+    return count
+
+
+def _gaps(series: Series, lo: int, hi: int) -> list[RangeCheck]:
+    """빈 구간 (8-3): 이어진 두 거래일 사이에 평일이 5일 넘게 빔. 뒤 거래일이 구간 안이면 넣는다."""
+    out: list[RangeCheck] = []
+    for i in range(max(lo, 1), hi + 1):
+        before, after = series.dates[i - 1], series.dates[i]
+        empty = _weekdays_between(before, after)
+        if empty > _GAP_WEEKDAYS:
+            out.append(RangeCheck("gap", series.symbol, before, after, empty))
+    return out
+
+
+def _flats(series: Series, lo: int, hi: int) -> list[RangeCheck]:
+    """같은 값 (8-3): 구간 안에서 종가가 ==로 같은 날이 6거래일 이상 이어짐."""
+    out: list[RangeCheck] = []
+    run_start = lo
+    for i in range(lo + 1, hi + 2):
+        if i <= hi and series.close[i] == series.close[run_start]:
+            continue
+        length = i - run_start
+        if length >= _FLAT_DAYS:
+            out.append(
+                RangeCheck(
+                    "flat",
+                    series.symbol,
+                    series.dates[run_start],
+                    series.dates[i - 1],
+                    length,
+                    series.close[run_start],
+                )
+            )
+        run_start = i
+    return out
+
+
+def _base_missing(
+    symbol: str, code: str, base: Series | None, last_day: date
+) -> BaseMissing | None:
+    """기초 ETF가 없거나 구간 끝보다 먼저 끝나면 맞춰 보지 못함 (8-3)."""
+    if base is None or not base.dates:
+        return BaseMissing(symbol, code, None)
+    if base.dates[-1] < last_day:
+        return BaseMissing(symbol, code, base.dates[-1])
+    return None
+
+
+def _sort_key(item: CheckItem, rank: Mapping[str, int]) -> tuple[int, int, int, int]:
+    """8-4 순서: 의심 → 맞춰 보지 못함 → 교차 확인. 최근 날짜부터, 같은 날짜는 종목 순서."""
+    if isinstance(item, BaseMissing):
+        return (1, 0, rank[item.symbol], 0)
+    day = item.date if isinstance(item, DayCheck) else item.end
+    group = 2 if item.kind == "cross_check" else 0
+    return (group, -day.toordinal(), rank[item.symbol], _KIND_RANK[item.kind])
+
+
+def check_data(
+    assets: Sequence[Series], bases: Mapping[str, Series], start: date, end: date
+) -> DataCheck:
+    """받은 주가 점검. 계산 규칙 8절 (F-22).
+
+    assets는 계산한 요청 종목(결과 순서, 자르지 않은 전체)이고, bases는 받은 기초 ETF(코드 → 자르지 않은
+    Series)다. 요청 종목이 기초 ETF면 같은 Series를 넣는다. 구간은 start ~ 그 종목 평가에 쓴 마지막
+    거래일(end 당일 또는 그 이전)이다. 같은 symbol이 두 번이면 ValueError. 입력은 바꾸지 않는다.
+    """
+    symbols = [asset.symbol for asset in assets]
+    dup = next((s for i, s in enumerate(symbols) if s in symbols[:i]), None)
+    if dup is not None:
+        raise ValueError(f"같은 종목이 두 번 들어왔습니다: {dup}")
+    rank = {symbol: i for i, symbol in enumerate(symbols)}
+    base_indexes: dict[str, dict[date, int]] = {}
+    windows: dict[str, tuple[int, int]] = {}
+    items: list[CheckItem] = []
+
+    for asset in assets:
+        lo, hi = _window(asset, start, end)
+        if hi < lo:
+            continue
+        windows[asset.symbol] = (lo, hi)
+        pair = LEVERAGED_PAIRS.get(asset.symbol)
+        paired: dict[date, tuple[float, float]] = {}
+        if pair is not None:
+            code = pair[0]
+            base = bases.get(code)
+            missing = _base_missing(asset.symbol, code, base, asset.dates[hi])
+            if missing is not None:
+                items.append(missing)
+            if base is not None and base.dates:
+                if code not in base_indexes:
+                    base_indexes[code] = {day: j for j, day in enumerate(base.dates)}
+                paired = _paired_moves(asset, base, base_indexes[code], lo, hi)
+        for i in range(max(lo, 1), hi + 1):
+            before = asset.close[i - 1]
+            if before <= 0:
+                continue
+            day = asset.dates[i]
+            ratio = asset.close[i] / before
+            item = _day_item(
+                asset.symbol, day, (ratio - 1) * 100, _split_label(ratio), pair, paired.get(day)
+            )
+            if item is not None:
+                items.append(item)
+        items.extend(_gaps(asset, lo, hi))
+        items.extend(_flats(asset, lo, hi))
+
+    items.sort(key=lambda item: _sort_key(item, rank))
+
+    cross_days = sorted(
+        {item.date for item in items if isinstance(item, DayCheck) and item.kind == "cross_check"},
+        reverse=True,
+    )
+    moves: dict[date, dict[str, float]] = {}
+    for day in cross_days:
+        row: dict[str, float] = {}
+        for asset in assets:
+            if asset.symbol not in windows:
+                continue
+            lo, hi = windows[asset.symbol]
+            i = bisect_left(asset.dates, day)
+            if max(lo, 1) <= i <= hi and asset.dates[i] == day and asset.close[i - 1] > 0:
+                row[asset.symbol] = _change_pct(asset.close[i], asset.close[i - 1])
+        moves[day] = row
+    return DataCheck(items, moves)
