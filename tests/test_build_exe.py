@@ -8,6 +8,7 @@ PyInstaller 없이 돈다. 빌드 인자 목록, 묶을 배포판 모으기, 고
 import importlib.metadata
 import importlib.util
 import json
+import logging
 import os
 import re
 import sys
@@ -420,7 +421,17 @@ ASK_LOG_CASES = [
 ]
 
 
-@pytest.mark.parametrize(("output", "ok"), ASK_LOG_CASES)
+ASK_LOG_IDS = [
+    "info-not-found",
+    "info-garbled-text",
+    "warning-only",
+    "info-and-warning",
+    "no-src-ask-line",
+    "empty",
+]
+
+
+@pytest.mark.parametrize(("output", "ok"), ASK_LOG_CASES, ids=ASK_LOG_IDS)
 def test_check_ask_log_needs_one_info_line_from_src_ask_and_no_warning(
     build_exe: ModuleType, output: str, ok: bool
 ) -> None:
@@ -431,6 +442,26 @@ def test_check_ask_log_needs_one_info_line_from_src_ask_and_no_warning(
     else:
         assert len(problems) == 1
         assert "src.ask" in problems[0]
+
+
+def test_check_ask_log_reads_src_ask_lines_in_server_log_format(build_exe: ModuleType) -> None:
+    """check_ask_log가 찾는 줄은 main.LOG_FORMAT으로 남긴 src.ask 줄이다. 형식이 바뀌면 여기서 먼저 깨진다."""
+    from src.main import LOG_FORMAT
+
+    formatter = logging.Formatter(LOG_FORMAT)
+
+    def line(level: int, message: str) -> str:
+        return (
+            formatter.format(logging.LogRecord("src.ask", level, __file__, 1, message, None, None))
+            + "\n"
+        )
+
+    found = line(logging.INFO, "말로 묻기를 끕니다: Claude API 자격 증명을 찾지 못했습니다")
+    failed = line(
+        logging.WARNING, "말로 묻기를 끕니다: Claude API 클라이언트를 만들지 못했습니다 (X: y)"
+    )
+    assert build_exe.check_ask_log(found) == []
+    assert len(build_exe.check_ask_log(failed)) == 1
 
 
 def test_smoke_env_drops_every_anthropic_variable_ignoring_case(

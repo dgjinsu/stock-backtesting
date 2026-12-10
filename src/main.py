@@ -77,6 +77,9 @@ APP_DIR_NAME = "stock-backtesting"  # exe의 캐시 폴더 이름 (%LOCALAPPDATA
 DEFAULT_PORT = 8010
 PORT_TRIES = 10  # 브라우저를 여는 실행이 해 보는 포트 수 (8010~8019)
 KST = timezone(timedelta(hours=9))  # "오늘"은 한국 날짜로 본다
+LOG_FORMAT: Final = (
+    "%(asctime)s %(levelname)s %(name)s: %(message)s"  # exe 빌드 뒤 확인이 이 모양을 읽는다
+)
 DEFAULT_ASK_MODEL: Final = "claude-opus-5-5"  # 말로 묻기(F-25)의 Claude 모델. 환경변수 ASK_MODEL
 DEFAULT_ASK_DAILY_LIMIT: Final = 50  # 말로 묻기 하루 질문 수(회). 환경변수 ASK_DAILY_LIMIT
 
@@ -1076,9 +1079,7 @@ def main(argv: Sequence[str]) -> int:
     """
     import uvicorn
 
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     settings = Settings.from_env(os.environ)
     if not wants_browser(argv, frozen=_is_frozen()):
         uvicorn.run(create_app(settings), host=settings.host, port=settings.port)
