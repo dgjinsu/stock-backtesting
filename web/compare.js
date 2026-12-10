@@ -251,7 +251,7 @@ function dropGraph() {
 }
 
 /**
- * 칸 상태에 맞춰 그래프 상자를 바꾼다. 한 칸이라도 계산 중이면 범례를 비우고 그래프 자리(340px)에
+ * 칸 상태에 맞춰 그래프 상자를 바꾼다. 한 칸이라도 계산 중이면 범례를 비우고 그래프 자리(340px) 전체에
  * 계산 중 글을 둔다 (칸이 밀리지 않게). 둘 다 실패면 상자를 숨기고, 아니면 계산된 칸으로 그린다.
  */
 function syncChart() {
@@ -261,9 +261,10 @@ function syncChart() {
     dropGraph();
     chartBox.hidden = false;
     chartBody.setAttribute("aria-busy", "true");
+    const waiting = h("p", { class: "chart-missing", text: COMPARE_LOADING });
     chartBody.replaceChildren(
       h("div", { class: "compare-legends" }),
-      h("div", { class: "chart-wrap" }, h("p", { class: "chart-missing", text: COMPARE_LOADING })),
+      h("div", { class: "compare-plot" }, h("div", { class: "chart-wrap" }, waiting)),
     );
     return;
   }
@@ -282,6 +283,7 @@ function syncChart() {
 /**
  * 두 칸 그래프를 새로 만든다. 범례로 선을 숨기면 그 선만 빼고 세로축을 남은 선에 다시 맞추며,
  * 포커스는 누른 버튼에 남긴다. Chart.js가 없어도 범례(마지막 값)와 안내는 쓴다 (chartSlot).
+ * 안내는 그래프와 같은 340px 자리에 두어, 안내가 있으면 그만큼 그래프가 낮아진다 (결정 보드 d101).
  */
 function drawGraph(sides) {
   dropGraph();
@@ -289,7 +291,7 @@ function drawGraph(sides) {
   const legends = h("div", { class: "compare-legends" });
   const wrap = h("div", { class: "chart-wrap" });
   const notes = h("div", { class: "chart-hints", hidden: true });
-  parts.chartBody.replaceChildren(legends, wrap, notes);
+  parts.chartBody.replaceChildren(legends, h("div", { class: "compare-plot" }, wrap, notes));
   parts.chartBox.hidden = false; // 숨긴 채 그리면 캔버스 크기가 0이다
   const toggle = (key) => {
     if (hidden.has(key)) hidden.delete(key);
