@@ -61,7 +61,8 @@ const MISSING = `${MISSING_LEAD} 아래 두 칸의 카드는 그대로 볼 수 �
  * - card(result, params, chart, slotOf, heading), alerts(data), notice(data): 요약 화면과 같은 부품.
  *   칸 이름이 h3이라 카드 종목 제목은 h4로 받는다 (이슈 #98)
  * - send(body): POST /api/backtest. 연결 실패면 null, 아니면 { status, json }. 던지지 않는다
- * - setComparing(on): 조건 패널·접힌 줄·처음 안내·결과를 가렸다 되돌린다
+ * - setComparing(on): 조건 패널·접힌 줄·처음 안내·결과를 가렸다 되돌린다. 켤 때 창 스크롤 자리를 떠
+ *   두고(이미 켜져 있으면 처음 자리 그대로) 끌 때 되돌리므로, 창을 스크롤하기 전에 부른다
  * - returnFocus(): [비교 닫기] 뒤 포커스 자리 ([저장한 조건 N])
  */
 export function initCompare(callbacks) {
@@ -124,7 +125,7 @@ export function openCompare(items) {
     columns: items.map((item, i) => column(item, bodies[i], i)),
   };
   view.cols.replaceChildren(...session.columns.map((c) => c.section));
-  app.setComparing(true);
+  app.setComparing(true); // 아래 제목 focus()가 창을 스크롤하기 전에 앞 화면의 스크롤 자리를 떠 둔다
   $("compare").hidden = false;
   view.title.focus(); // 결과 자리 맨 위라 focus()가 스크롤도 한다 (머리 줄에 가리지 않게 html scroll-padding-top)
   for (const c of session.columns) request(c);
@@ -301,6 +302,7 @@ function drawGraph(sides) {
   const paint = (ChartJs) => {
     const model = compareChart(sides, slots, hidden);
     legends.replaceChildren(...model.legend.map((row) => legendRow(row, toggle)));
+    // 안내를 먼저 써야 Chart.js가 그래프 자리에서 안내를 뺀 높이를 잰다 (뒤에 쓰면 한 번 튄다)
     notes.replaceChildren(...model.notes.map((text) => h("p", { class: "hint", text })));
     notes.hidden = !model.notes.length;
     if (!ChartJs) return null;
