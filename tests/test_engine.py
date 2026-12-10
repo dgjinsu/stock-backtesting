@@ -2,13 +2,14 @@
 
 import ast
 import math
+import re
 import sys
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -785,6 +786,371 @@ def test_build_strategy_chart_same_rule_twice_raises_value_error() -> None:
     none = _strategy("none")
     with pytest.raises(ValueError, match="두 번"):
         engine.build_strategy_chart([none, none])
+
+
+# ---------- 이슈 #111: 시작 시점 바꿔 보기 빠른 경로 (9-7, 결정 d33) ----------
+
+# start_sweep 입력: 종목, 환율(종목 통화와 투자 통화가 같으면 None), 조건
+SweepInput = tuple[Series, Series | None, Params]
+# 옛 경로가 내는 오류: (예외 클래스, pytest.raises의 match에 넘길 메시지 정규식)
+SweepError = tuple[type[ValueError], str]
+# 달러 투자: 9-8 달러 양도세 사례와 같은 매월 $1,500
+USD_1500: dict[str, Any] = {"amount": 1500.0, "currency": "USD"}
+# 끝날짜 달의 6개월 전 달(2026-04)이 시작일보다 앞이라 시작 달이 하나도 없는 기간
+SWEEP_SHORT_PERIOD: dict[str, Any] = {"start": date(2026, 10, 5), "end": date(2026, 10, 20)}
+
+
+def _start_sweep_by_simulate(asset: Series, fx: Series | None, p: Params) -> dict[str, float]:
+    """#111 전 start_sweep(옛 경로). 시작 달마다 buy_days로 거르고 simulate를 처음부터 다시 돌린다.
+
+    그때 engine.py의 본문을 그대로 옮긴 비교 기준이다. 공식을 새로 짜지 않고 expected.json으로 고정된
+    simulate의 summary.return_pct를 부르므로 코드 컨벤션 2절 "테스트 안에서 기준 공식을 다시 구현하지
+    않는다"와 부딪히지 않는다. 오류와 빈 결과({})도 buy_days·simulate가 내는 그대로다.
+    """
+    listed = asset.dates[0].year * 12 + asset.dates[0].month - 1
+    first_index = max(p.start.year * 12 + p.start.month - 1, listed)
+    last = p.end.year * 12 + p.end.month - 1 - 6
+    out: dict[str, float] = {}
+    for index in range(first_index, last + 1):
+        first = date(index // 12, index % 12 + 1, 1)
+        if first < p.start or not buy_days(asset.dates, first, p.end, p.freq, p.anchor):
+            continue
+        out[f"{first:%Y-%m}"] = simulate(asset, fx, replace(p, start=first)).summary.return_pct
+    return out
+
+
+def _sweep_input(asset: Series, fx: Series | None, **changes: Any) -> SweepInput:
+    """종목·환율과, 9-8 조건(매월 1일 200만원, 원화, 소수점, 수수료 0)에서 changes만 바꾼 조건."""
+    return asset, fx, _v2_params(**changes)
+
+
+def _v2_input(**changes: Any) -> SweepInput:
+    """9-8 조건(QLD·USDKRW=X)에서 changes만 바꾼 start_sweep 입력."""
+    return _sweep_input(load_series("QLD"), load_series("USDKRW=X"), **changes)
+
+
+def _without_fx_input(**changes: Any) -> SweepInput:
+    """원화 투자 QLD에 환율을 주지 않는다 (통화·환율 짝이 틀림)."""
+    return _sweep_input(load_series("QLD"), None, **changes)
+
+
+def _ended_input(**changes: Any) -> SweepInput:
+    """QLD 데이터가 2021-10-29에 끝나 9-8 기간의 어느 시작 달부터도 매수일이 없다."""
+    return _sweep_input(
+        _cut(load_series("QLD"), date(2021, 10, 29)), load_series("USDKRW=X"), **changes
+    )
+
+
+def _late_fx_input(**changes: Any) -> SweepInput:
+    """끝날짜 2024-06-30, 환율은 2025-01-01부터라 끝날짜 환율도 첫 매수일(2021-12-01) 환율도 없다."""
+    late_fx = _since(load_series("USDKRW=X"), date(2025, 1, 1))
+    return _sweep_input(load_series("QLD"), late_fx, end=date(2024, 6, 30), **changes)
+
+
+def _since(series: Series, first_day: date) -> Series:
+    """first_day부터만 남긴다 (아래 _cut의 앞쪽 짝). 늦게 상장한 종목, 늦게 시작하는 환율을 만든다."""
+    k = bisect_left(series.dates, first_day)
+    return replace(series, dates=series.dates[k:], close=series.close[k:])
+
+
+def _without_month(series: Series, year: int, month: int) -> Series:
+    """그 달의 거래일을 모두 뺀다 (거래가 없는 달)."""
+    keep = [i for i, d in enumerate(series.dates) if (d.year, d.month) != (year, month)]
+    return replace(
+        series, dates=[series.dates[i] for i in keep], close=[series.close[i] for i in keep]
+    )
+
+
+def _every_other_day(series: Series) -> Series:
+    """이틀에 하루만 남긴다. 환율 날짜가 종목 날짜와 어긋나 매수일 환율을 그 이전 날에서 찾는다."""
+    return replace(series, dates=series.dates[::2], close=series.close[::2])
+
+
+def _inverted(fx: Series, symbol: str, currency: str) -> Series:
+    """환율을 뒤집는다 (1 ÷ 종가). USDKRW=X에서 원화 종목을 달러로 살 때의 KRWUSD=X를 만든다.
+
+    tests.helpers.inverted_fx_payload가 Yahoo 응답에 하는 일을 Series에 바로 한다.
+    """
+    return replace(fx, symbol=symbol, currency=currency, close=[1 / v for v in fx.close])
+
+
+def _cash_just_below_one_share_input() -> SweepInput:
+    """정수 주에서 남은 현금 ÷ 가격이 1 바로 아래인 날이 있는 합성 입력 (4절 floor(현금 ÷ p + 1e-9)).
+
+    0.1달러를 8번 차례로 더하면 0.7999999999999999라서 0.8달러짜리 한 주는 + 1e-9가 있어야만 산다.
+    fixture 가격에는 이런 날이 없다. 2020-09부터 값이 10달러로 올라, 2020-01에 시작하면 그 한 주를
+    샀는지가 평가금을 바꾼다.
+    """
+    days = _weekdays(date(2020, 1, 1), date(2021, 12, 31))
+    close = [0.8 if day < date(2020, 9, 1) else 10.0 for day in days]
+    params = Params(
+        date(2020, 1, 1), date(2021, 12, 31), "monthly", 1, 0.1, "USD", fractional=False
+    )
+    return Series("SYN", "USD", days, close), None, params
+
+
+class _SweepShape(NamedTuple):
+    """이슈 #111(완료 기준, 시작 달 고르기)에 적힌 결과 모양. 적히지 않은 것(None, False)은 보지 않는다."""
+
+    count: int | None = None  # 키 수
+    first: str | None = None  # 첫 키
+    last: str | None = None  # 마지막 키
+    same: tuple[str, str] | None = None  # 앞 달 키가 있고 값이 뒤 달과 ==로 같다
+    sum_not_product: bool = False  # 0.0에서 A를 n번 더한 값이 A × n과 다른 매수 횟수 n이 있다
+
+
+def _sum_not_product(amount: float, counts: Collection[int]) -> list[int]:
+    """counts 가운데, 0.0에서 amount를 n번 차례로 더한 값이 amount × n과 다른 n.
+
+    simulate는 투자금을 이렇게 앞에서부터 하나씩 더한다. sum()은 3.12부터 보정 합산이라 쓰지 않는다.
+    """
+    total = 0.0
+    differs: list[int] = []
+    for n in range(1, max(counts) + 1):
+        total += amount
+        if n in counts and total != amount * n:
+            differs.append(n)
+    return differs
+
+
+def _assert_sweep_shape(
+    got: dict[str, float], shape: _SweepShape, asset: Series, p: Params
+) -> None:
+    """옛 경로 결과가 이슈 #111에 적힌 모양인지 본다. 사례가 뜻한 조건을 만들었는지 확인하는 것이다."""
+    keys = list(got)
+    if shape.count is not None:
+        assert len(keys) == shape.count, keys
+    if shape.first is not None:
+        assert keys[0] == shape.first
+    if shape.last is not None:
+        assert keys[-1] == shape.last
+    if shape.same is not None:
+        month, next_month = shape.same
+        assert month in got
+        assert got[month] == got[next_month]
+    if shape.sum_not_product:
+        # 시작 달마다의 매수 횟수 n. A × n이 차례로 더한 값과 다른 n이 있어야 투자금을 A × n으로 줄인
+        # 구현이 이 사례에서 다른 비트를 낸다
+        buys = {
+            len(buy_days(asset.dates, date.fromisoformat(f"{key}-01"), p.end, p.freq, p.anchor))
+            for key in keys
+        }
+        assert _sum_not_product(p.amount, buys), f"매수 횟수 {sorted(buys)}"
+
+
+# 이슈 #111 "같음" 조건: 사례 id → (입력 만들기, 이슈에 적힌 결과 모양). 9-8 조건에서 하나씩 바꾼다.
+# 수수료 0이면 A × (1 − f) ÷ r이 A ÷ r과 비트까지 같아서, 정수 주의 현금과 9-9 달러 원가에 수수료를
+# 잘못 넣거나 빼는 것은 수수료가 있는 정수 주·환율 변동 제외 사례만 가른다 (이슈 목록 밖에 더한 두 사례)
+SWEEP_SAME_CASES: dict[str, tuple[Callable[[], SweepInput], _SweepShape]] = {
+    # 9-8 조건 그대로. 시작일 11-25가 달 중간이라 첫 키는 2021-12다
+    "v2-reference": (_v2_input, _SweepShape(count=54, first="2021-12", last="2026-05")),
+    # 주기
+    "monthly-15": (lambda: _v2_input(anchor=15), _SweepShape()),
+    "monthly-30": (lambda: _v2_input(anchor=30), _SweepShape()),
+    "monthly-31": (lambda: _v2_input(anchor=31), _SweepShape()),
+    "weekly-mon": (lambda: _v2_input(freq="weekly", anchor=0), _SweepShape()),
+    "weekly-fri": (lambda: _v2_input(freq="weekly", anchor=4), _SweepShape()),
+    "daily": (lambda: _v2_input(**DAILY_CHANGES), _SweepShape()),
+    # 정수 주, 수수료
+    "whole-shares-monthly": (lambda: _v2_input(fractional=False), _SweepShape()),
+    "whole-shares-daily": (lambda: _v2_input(**DAILY_CHANGES, fractional=False), _SweepShape()),
+    "fee-0.25pct": (lambda: _v2_input(fee=0.0025), _SweepShape()),
+    "whole-shares-fee-0.25pct": (lambda: _v2_input(fractional=False, fee=0.0025), _SweepShape()),
+    # 정수 주에서 현금 ÷ 가격이 1 바로 아래인 날 (+ 1e-9를 빼면 다른 값. 합성, 이슈 목록 밖에 더한 사례)
+    "whole-shares-cash-just-below-one-share": (
+        _cash_just_below_one_share_input,
+        _SweepShape(count=18, first="2020-01", last="2021-06"),
+    ),
+    # 환율 변동 제외 (9-9)
+    "fx-off": (lambda: _v2_input(include_fx=False), _SweepShape()),
+    "fx-off-whole-shares": (lambda: _v2_input(include_fx=False, fractional=False), _SweepShape()),
+    "fx-off-fee-0.25pct": (lambda: _v2_input(include_fx=False, fee=0.0025), _SweepShape()),
+    "fx-off-same-currency-qqq-usd": (
+        lambda: _sweep_input(load_series("QQQ"), None, **USD_1500, include_fx=False),
+        _SweepShape(),
+    ),
+    # 통화
+    "usd-invest-qqq": (lambda: _sweep_input(load_series("QQQ"), None, **USD_1500), _SweepShape()),
+    "krw-invest-005930": (lambda: _sweep_input(load_series("005930.KS"), None), _SweepShape()),
+    "usd-invest-005930-krwusd": (
+        lambda: _sweep_input(
+            load_series("005930.KS"),
+            _inverted(load_series("USDKRW=X"), "KRWUSD=X", "USD"),
+            **USD_1500,
+        ),
+        _SweepShape(),
+    ),
+    # 소수 금액: 차례로 더한 투자금이 A × n과 다른 매수 횟수가 있다
+    "amount-123456.78": (lambda: _v2_input(amount=123_456.78), _SweepShape(sum_not_product=True)),
+    # 기간. 시작일이 1일이면 그 달이 첫 키다 (1일이 시작일보다 앞선 달만 뺀다. 이슈 목록 밖에 더한 경계)
+    "start-2022-01-01-first-of-month": (
+        lambda: _v2_input(start=date(2022, 1, 1)),
+        _SweepShape(first="2022-01"),
+    ),
+    "daily-start-2022-03-15": (
+        lambda: _v2_input(**DAILY_CHANGES, start=date(2022, 3, 15)),
+        _SweepShape(count=50, first="2022-04"),
+    ),
+    "end-2024-06-30-mid-data": (lambda: _v2_input(end=date(2024, 6, 30)), _SweepShape(count=25)),
+    "end-2026-12-31-after-data": (
+        lambda: _v2_input(end=date(2026, 12, 31)),
+        _SweepShape(last="2026-06"),
+    ),
+    # 종목 데이터: 늦은 상장, 거래가 없는 달, 일찍 끝남(2026-04·05는 그 달부터 매수일이 없어 빠진다)
+    "qld-listed-2023-03": (
+        lambda: _sweep_input(
+            _since(load_series("QLD"), date(2023, 3, 1)),
+            load_series("USDKRW=X"),
+            start=date(2022, 1, 1),
+        ),
+        _SweepShape(first="2023-03"),
+    ),
+    "qld-without-2023-06": (
+        lambda: _sweep_input(_without_month(load_series("QLD"), 2023, 6), load_series("USDKRW=X")),
+        _SweepShape(same=("2023-06", "2023-07")),
+    ),
+    "qld-until-2026-03-31": (
+        lambda: _sweep_input(_cut(load_series("QLD"), date(2026, 3, 31)), load_series("USDKRW=X")),
+        _SweepShape(count=52, last="2026-03"),
+    ),
+    # 환율 날짜가 종목과 다름
+    "fx-every-other-day": (
+        lambda: _sweep_input(load_series("QLD"), _every_other_day(load_series("USDKRW=X"))),
+        _SweepShape(),
+    ),
+    # 요청의 첫 매수일 2021-11-26에는 환율이 없지만 첫 시작 달 12월부터는 있어 오류 없이 계산한다
+    "daily-fx-from-2021-11-29": (
+        lambda: _sweep_input(
+            load_series("QLD"),
+            _since(load_series("USDKRW=X"), LATE_FX_FIRST_DAY),
+            **DAILY_CHANGES,
+        ),
+        _SweepShape(count=54),
+    ),
+    # 시작 달이 없어 둘 다 {}
+    "short-period-2026-10-05-to-10-20": (
+        lambda: _v2_input(**SWEEP_SHORT_PERIOD),
+        _SweepShape(count=0),
+    ),
+}
+
+
+def _whole_sentence(sentence: str) -> str:
+    """pytest.raises의 match에 넘길 정규식. 메시지가 이 문장 그대로여야 맞는다."""
+    return f"^{re.escape(sentence)}$"
+
+
+# 옛 경로가 내는 ValueError. 문장은 buy_days(기준일), _check_params(금액·수수료), simulate(짝)에 있다
+ANCHOR_MONTHLY_ERROR: SweepError = (ValueError, "매월 매수의 기준 날짜")
+ANCHOR_WEEKLY_ERROR: SweepError = (ValueError, "매주 매수의 기준 요일")
+AMOUNT_ERROR: SweepError = (ValueError, "금액은 0보다")
+FEE_ERROR: SweepError = (ValueError, "수수료율은")
+PAIR_ERROR: SweepError = (ValueError, "에 맞는 환율이 필요합니다")
+
+# 이슈 #111 오류·빈 결과 사례: 사례 id → (입력 만들기, 옛 경로 결과). 결과가 None이면 오류 없이 {}다.
+# 옛 경로는 아래 차례로 보므로 앞 단계의 결과가 뒤 단계의 잘못을 가린다 (id의 "before")
+SWEEP_BAD_INPUT_CASES: dict[str, tuple[Callable[[], SweepInput], SweepError | None]] = {
+    # 1. 시작 달이 하나도 없으면(끝날짜 달의 6개월 전 달이 시작일보다 앞, 시작일 ≥ 끝날짜)
+    #    금액·기준일·환율이 틀려도 오류 없이 {}
+    "no-start-month-short-period-anchor-0-amount-0": (
+        lambda: _v2_input(**SWEEP_SHORT_PERIOD, anchor=0, amount=0.0),
+        None,
+    ),
+    "no-start-month-short-period-fee-1-without-fx": (
+        lambda: _without_fx_input(**SWEEP_SHORT_PERIOD, fee=1.0),
+        None,
+    ),
+    "no-start-month-start-equals-end": (lambda: _v2_input(start=date(2026, 11, 24)), None),
+    # 2. 시작 달이 있으면 먼저 기준일 ValueError (범위 밖이거나 None). 그 달부터 매수일이 없어도 난다
+    "anchor-0": (lambda: _v2_input(anchor=0), ANCHOR_MONTHLY_ERROR),
+    "weekly-anchor-none": (lambda: _v2_input(freq="weekly", anchor=None), ANCHOR_WEEKLY_ERROR),
+    "anchor-0-before-amount-0": (lambda: _v2_input(anchor=0, amount=0.0), ANCHOR_MONTHLY_ERROR),
+    "anchor-0-before-no-buy-days": (lambda: _ended_input(anchor=0), ANCHOR_MONTHLY_ERROR),
+    # 3. 첫 시작 달부터 매수일이 없으면 금액이 0이어도 {}
+    "no-buy-days-before-amount-0": (lambda: _ended_input(amount=0.0), None),
+    # 4. 매수일이 있으면 금액 → 수수료 → 통화·환율 짝(EngineError가 아닌 ValueError)
+    #    → 끝날짜 환율 EngineError → 첫 시작 달의 첫 매수일 환율 EngineError
+    "amount-0": (lambda: _v2_input(amount=0.0), AMOUNT_ERROR),
+    "amount-0-before-fee-1": (lambda: _v2_input(amount=0.0, fee=1.0), AMOUNT_ERROR),
+    "fee-1": (lambda: _v2_input(fee=1.0), FEE_ERROR),
+    "fee-1-before-pair-without-fx": (lambda: _without_fx_input(fee=1.0), FEE_ERROR),
+    "pair-krw-invest-without-fx": (_without_fx_input, PAIR_ERROR),
+    "pair-usd-invest-with-fx": (lambda: _v2_input(**USD_1500), PAIR_ERROR),
+    "pair-before-end-fx": (lambda: _late_fx_input(**USD_1500), PAIR_ERROR),
+    "end-fx-2024-06-30-before-first-buy-fx": (
+        _late_fx_input,
+        (EngineError, _whole_sentence("USDKRW=X 환율이 2024-06-30 이전에는 없습니다")),
+    ),
+    "amount-0-before-end-fx": (lambda: _late_fx_input(amount=0.0), AMOUNT_ERROR),
+    "first-buy-fx-2021-12-01": (
+        lambda: _sweep_input(load_series("QLD"), _since(load_series("USDKRW=X"), date(2024, 1, 1))),
+        (EngineError, _whole_sentence("USDKRW=X 환율이 2021-12-01 이전에는 없습니다")),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(SWEEP_SAME_CASES), ids=list(SWEEP_SAME_CASES))
+def test_start_sweep_any_condition_equals_simulate_per_month(case: str) -> None:
+    """이슈 #111: 새 start_sweep이 옛 경로(시작 달마다 simulate)와 비트 단위까지 같다.
+
+    float를 ==로, 키 순서까지 본다. 이슈에 적힌 결과 모양(키 수, 첫·마지막 키 등)은 옛 경로로 먼저 본다.
+    """
+    make, shape = SWEEP_SAME_CASES[case]
+    asset, fx, p = make()
+    old = _start_sweep_by_simulate(asset, fx, p)
+    _assert_sweep_shape(old, shape, asset, p)
+    assert list(start_sweep(asset, fx, p).items()) == list(old.items())
+
+
+@pytest.mark.parametrize("case", list(SWEEP_BAD_INPUT_CASES), ids=list(SWEEP_BAD_INPUT_CASES))
+def test_start_sweep_bad_input_raises_same_error_as_simulate_per_month(case: str) -> None:
+    """이슈 #111: 잘못된 입력이면 옛 경로와 같은 단계에서 같은 클래스·같은 문장의 오류를 내거나 둘 다 {}다.
+
+    EngineError는 ValueError의 하위 클래스라 pytest.raises만으로는 둘을 가르지 못해 type(...) is로 본다.
+    """
+    make, want = SWEEP_BAD_INPUT_CASES[case]
+    asset, fx, p = make()
+    if want is None:
+        assert _start_sweep_by_simulate(asset, fx, p) == {}
+        assert start_sweep(asset, fx, p) == {}
+        return
+    error_class, message = want
+    with pytest.raises(error_class, match=message) as old:
+        _start_sweep_by_simulate(asset, fx, p)
+    assert type(old.value) is error_class
+    with pytest.raises(ValueError, match=re.escape(str(old.value))) as new:
+        start_sweep(asset, fx, p)
+    assert type(new.value) is type(old.value)
+    assert str(new.value) == str(old.value)
+
+
+def _counting(calls: dict[str, int], name: str, func: Callable[..., Any]) -> Callable[..., Any]:
+    """부를 때마다 calls[name]을 하나 올리고 func를 불러 값을 그대로 돌려주는 래퍼."""
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls[name] += 1
+        return func(*args, **kwargs)
+
+    return counted
+
+
+def test_start_sweep_reference_case_does_not_simulate_each_month(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """이슈 #111 구조: 9-8 조건에서 simulate·xirr를 부르지 않고 매수일은 buy_days 한 번 이하로 고른다.
+
+    #111 전에는 시작 달 54개마다 simulate(그 안에서 xirr, buy_days)를 다시 돌리고 거를 때도 buy_days를
+    불러 54·54·108번이었다. 세는 래퍼는 원래 함수의 값을 그대로 돌려주므로 결과는 바뀌지 않는다.
+    """
+    calls = {"simulate": 0, "xirr": 0, "buy_days": 0}
+    for name in calls:
+        monkeypatch.setattr(engine, name, _counting(calls, name, getattr(engine, name)))
+    got = start_sweep(load_series("QLD"), load_series("USDKRW=X"), _v2_params())
+    message = f"아직 시작 달마다 다시 계산한다. 호출 수 {calls}"
+    assert calls["simulate"] == 0, message
+    assert calls["xirr"] == 0, message
+    assert calls["buy_days"] <= 1, message
+    assert len(got) == len(V2["start_sweep"]) == 54
 
 
 # ---------- 결정 d24·d25·d29: 끝난 달, 달러 양도세, 다른 거래소 기준 종목 ----------
