@@ -8,10 +8,12 @@
 import calendar
 import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
-from itertools import pairwise
+from functools import reduce
+from itertools import accumulate, islice, pairwise, repeat
+from operator import add
 from typing import Literal
 
 Freq = Literal["daily", "weekly", "monthly"]
@@ -319,6 +321,14 @@ def _check_params(p: Params) -> None:
         raise ValueError("수수료율은 0 이상 1 미만이어야 합니다")
 
 
+def _check_fx_pair(asset: Series, fx: Series | None, p: Params) -> None:
+    """종목 통화가 투자 통화와 다르면 환율이 있어야 하고, 같으면 없어야 한다 (계약 위반이라 ValueError)."""
+    if (fx is None) != (asset.currency == p.currency):
+        raise ValueError(
+            f"{asset.symbol}: 종목 통화 {asset.currency}와 투자 통화 {p.currency}에 맞는 환율이 필요합니다"
+        )
+
+
 def _lot_return_pct(
     qty: float, price: float, fx_rate: float, eval_price_invest: float, fee: float
 ) -> float | None:
@@ -355,10 +365,7 @@ def simulate(asset: Series, fx: Series | None, p: Params) -> SimResult:
     p.include_fx가 False이고 fx가 있으면 날마다·끝날 평가에 그때까지의 평균 매수 환율을 쓴다 (9-9).
     """
     _check_params(p)
-    if (fx is None) != (asset.currency == p.currency):
-        raise ValueError(
-            f"{asset.symbol}: 종목 통화 {asset.currency}와 투자 통화 {p.currency}에 맞는 환율이 필요합니다"
-        )
+    _check_fx_pair(asset, fx, p)
     picked = buy_days(asset.dates, p.start, p.end, p.freq, p.anchor)
     if not picked:
         raise EngineError(f"{asset.symbol}: 기간 안에 매수일이 없습니다")
@@ -825,10 +832,7 @@ def _run_rule(
         raise ValueError(f"이평선 기간은 1 이상이어야 합니다: {ma_days}")
     if rule == "switch" and ref is None:
         raise ValueError("레버리지 전환에는 기준 종목이 필요합니다")
-    if (fx is None) != (asset.currency == p.currency):
-        raise ValueError(
-            f"{asset.symbol}: 종목 통화 {asset.currency}와 투자 통화 {p.currency}에 맞는 환율이 필요합니다"
-        )
+    _check_fx_pair(asset, fx, p)
     picked = buy_days(asset.dates, p.start, p.end, p.freq, p.anchor)
     if not picked:
         raise EngineError(f"{asset.symbol}: 기간 안에 매수일이 없습니다")
@@ -1035,22 +1039,77 @@ def anchor_sweep(asset: Series, fx: Series | None, p: Params) -> dict[int, float
     return out
 
 
+def _sum_in_order(values: Iterable[float]) -> float:
+    """0.0에서 앞부터 하나씩 더한 합. simulate의 `합 += 값`과 같은 순서라 비트까지 같다.
+
+    sum()은 Python 3.12부터 float를 보정 합산해서 값이 달라질 수 있어 쓰지 않는다.
+    """
+    return reduce(add, values, 0.0)
+
+
+def _whole_shares(nets: Iterable[float], closes: Iterable[float]) -> tuple[float, float]:
+    """정수 주로 차례로 산 뒤의 (보유 수량, 남은 현금). simulate의 정수 주 계산과 같은 식·같은 순서다 (4절).
+
+    nets는 매수일마다 수수료를 뺀 종목 통화 금액, closes는 그날 종가다.
+    """
+    shares = cash = 0.0
+    for net, price in zip(nets, closes, strict=True):
+        cash += net
+        bought = float(math.floor(cash / price + 1e-9))
+        cash -= bought * price
+        shares += bought
+    return shares, cash
+
+
 def start_sweep(asset: Series, fx: Series | None, p: Params) -> dict[str, float]:
     """시작일을 각 달 1일로 바꿔 끝날짜까지 계산한 수익률. 끝날짜가 든 달의 6개월 전 달까지. 9-7절.
 
     상장 달보다 앞선 달은 뺀다 (상장 달은 남긴다). 그 달부터 매수일이 없으면 뺀다. 그 밖의 오류(환율 없음 등)는
     그대로 올린다. 매수일은 전체 거래일로 고른 뒤 기간으로 거르므로 각 달의 매수일은 같은 p의 매수일 중
     일부다. 그래서 같은 p로 요청이 계산되면 환율 없음은 나지 않는다.
+
+    값은 달마다 simulate(asset, fx, replace(p, start=그 달 1일)).summary.return_pct와 비트까지 같지만, 달마다
+    simulate를 다시 돌리지 않는다 (결정 d33). 뒤 달의 매수일은 첫 달 매수일의 뒷부분이라, 매수일마다의 환율·
+    종가·수수료를 뺀 금액·산 수량은 한 번만 구한다. 달마다 그 달 첫 매수일부터 simulate와 같은 식을 같은
+    순서(0.0에서 앞부터)로 더한다. 투자금은 A를 차례로 더한 값이라 매수 횟수로 정해진다. XIRR·날마다 행은
+    수익률에 쓰지 않아 만들지 않는다. 오류는 첫 달을 simulate할 때와 같은 순서로 낸다. 뒤 달의 매수일과
+    평가일은 첫 달 것 안에 있어 새 오류가 나지 않는다.
     """
     listed = asset.dates[0].year * 12 + asset.dates[0].month - 1
     first_index = max(p.start.year * 12 + p.start.month - 1, listed)
     last = p.end.year * 12 + p.end.month - 1 - 6
+    firsts = [date(index // 12, index % 12 + 1, 1) for index in range(first_index, last + 1)]
+    firsts = [first for first in firsts if first >= p.start]
+    if not firsts:
+        return {}
+    picked = buy_days(asset.dates, firsts[0], p.end, p.freq, p.anchor)
+    if not picked:
+        return {}
+    # 첫 달 simulate의 검사 순서: 금액·수수료, 통화·환율 짝, 끝날짜 환율, 첫 매수일 환율
+    _check_params(replace(p, start=firsts[0]))
+    _check_fx_pair(asset, fx, p)
+    end_fx = rate_on(fx, p.end)
+    rates = [rate_on(fx, day) for day in picked]
+    closes = [asset.close[bisect_left(asset.dates, day)] for day in picked]
+    eval_price = asset.close[_asof_index(asset.dates, p.end)]
+    fx_excluded = fx is not None and not p.include_fx  # 9-9
+    nets = [p.amount * (1 - p.fee) / rate for rate in rates]  # 수수료를 뺀 종목 통화 금액
+    bought = [net / price for net, price in zip(nets, closes, strict=True)]  # 소수점 매수일 때만
+    costs = [p.amount / rate for rate in rates]  # 9-4 달러 원가 (9-9 평가 환율에만 쓴다)
+    invested_after = list(accumulate(repeat(p.amount, len(picked)), initial=0.0))  # n번 산 뒤
     out: dict[str, float] = {}
-    for index in range(first_index, last + 1):
-        first = date(index // 12, index % 12 + 1, 1)
-        if first < p.start or not buy_days(asset.dates, first, p.end, p.freq, p.anchor):
-            continue
-        out[f"{first:%Y-%m}"] = simulate(asset, fx, replace(p, start=first)).summary.return_pct
+    for first in firsts:
+        k = bisect_left(picked, first)  # 그 달 첫 매수일
+        if k == len(picked):
+            continue  # 그 달부터 매수일이 없다
+        if p.fractional:
+            shares, cash = _sum_in_order(islice(bought, k, None)), 0.0
+        else:
+            shares, cash = _whole_shares(islice(nets, k, None), islice(closes, k, None))
+        invested = invested_after[len(picked) - k]
+        dollar_cost = _sum_in_order(islice(costs, k, None)) if fx_excluded else 0.0
+        value = (shares * eval_price + cash) * _value_fx(end_fx, invested, dollar_cost, fx_excluded)
+        out[f"{first:%Y-%m}"] = (value / invested - 1) * 100
     return out
 
 
