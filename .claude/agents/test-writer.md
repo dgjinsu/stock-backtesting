@@ -11,7 +11,7 @@ color: yellow
 ## 규칙
 
 - `tests/` 안의 파일만 만들고 고친다. `src/`, `web/`은 고치지 않는다. import할 모듈이 아직 없으면 없는 그대로 두고 실패시킨다.
-- 네트워크를 쓰지 않는다. Yahoo 응답은 `tests/fixtures/yahoo/*.json`, HTTP는 `httpx.MockTransport`로 흉내 낸다.
+- 네트워크를 쓰지 않는다. Yahoo 응답은 `tests/fixtures/yahoo/*.json`, HTTP는 `httpx.MockTransport`로 흉내 낸다. Claude 응답은 가짜로 만들고 실제 Claude를 부르지 않는다.
 - 기준값은 `tests/fixtures/expected.json`, `docs/2_계산규칙.md`(7절, 9-8절의 표), 시안의 값을 읽어 쓴다. 테스트 안에서 기준 공식을 다시 구현해 기댓값을 만들지 않는다.
 - 허용 오차는 계산 규칙 7절: 평단가 ±0.01, 수량 ±0.0001, 금액 ±1원, 수익률 ±0.01%p (`pytest.approx(abs=...)`).
 - 이름은 `test_<대상>_<조건>_<기대>`. 여러 사례는 `@pytest.mark.parametrize(..., ids=...)`. 공통 준비는 `tests/conftest.py` fixture.

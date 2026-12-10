@@ -1,0 +1,996 @@
+"""말로 묻기의 순수 부분(src/ask.py)을 확인한다: 모델 출력 → 조건, 출력 스키마, 하루 한도.
+
+기댓값은 상세 설계 7절과 이슈 #116 설계 메모의 표에서 옮겼다. 모델 출력은 손으로 만든 dict이고,
+네트워크·SDK·현재 시각을 쓰지 않는다.
+"""
+
+import ast
+import json
+import sys
+from collections.abc import Iterator
+from dataclasses import FrozenInstanceError, fields
+from datetime import date
+from pathlib import Path
+from typing import Any, get_args
+
+import pytest
+
+from src import market, schemas
+from src.ask import (
+    MAX_CANDIDATES,
+    OUTPUT_SCHEMA,
+    SYMBOL_PATTERN,
+    AskConditions,
+    AskError,
+    AskPeriod,
+    AskResult,
+    AskSymbol,
+    Currency,
+    DailyLimit,
+    Freq,
+    PeriodKind,
+    Rule,
+    parse_output,
+)
+from tests.helpers import ask_output, ask_symbols
+
+ASK_PY = Path(__file__).resolve().parents[1] / "src" / "ask.py"
+TODAY = date(2026, 12, 10)
+TOMORROW = date(2026, 12, 11)
+YESTERDAY = date(2026, 12, 9)
+
+Q_COMPARE = "QQQ와 QLD를 최근 2년 비교해 줘"
+Q_WEEKLY = "매주 월요일 50만원씩 QLD 5년"
+# 종목 항목의 code·asked를 보는 사례의 질문 글. asked는 이 글 안에 있어야 남는다 (공백을 빼고 대소문자 무시)
+Q_NAMES = "삼성 전자랑 qqq, 에코프로비엠을 3년 비교해 줘"
+# 종목 칸을 보지 않는 사례의 질문 글
+QUESTION = "QLD를 매달 사면 어떻게 됐을까?"
+NOT_UNDERSTOOD = "질문에서 조건을 찾지 못했습니다. 종목·기간·주기·금액을 넣어 다시 물어봐 주세요."
+
+FLAGS = ("asks_advice", "off_topic", "unsupported")  # 모델 출력의 표시 셋
+NO_FLAGS = (False, False, False)  # 결과의 (asks_advice, off_topic, ignored)
+QLD = ("QLD", "QLD")  # 후보의 (code, asked)
+CODES = [f"T{n:02d}" for n in range(1, 18)]  # 형식이 맞는 서로 다른 코드 17개
+HUGE = json.loads("1" + "0" * 400)  # float로 바꿀 수 없는 정수. json.loads는 그대로 읽는다
+
+
+def _parse(question: str = QUESTION, **over: Any) -> AskResult:
+    """ask_output(**over)를 바꾼 결과."""
+    return parse_output(ask_output(**over), question=question)
+
+
+def _years(years: Any, start: Any = None, end: Any = None) -> dict[str, Any]:
+    """모델 출력의 period 값: 최근 N년."""
+    return {"kind": "years", "years": years, "start": start, "end": end}
+
+
+def _dates(start: Any, end: Any = None, years: Any = None) -> dict[str, Any]:
+    """모델 출력의 period 값: 날짜."""
+    return {"kind": "dates", "years": years, "start": start, "end": end}
+
+
+def _candidates(result: AskResult) -> list[tuple[str | None, str]]:
+    """종목 후보의 (code, asked). AskSymbol의 repr에는 asked가 없어서, 실패 글에 보이게 풀어 쓴다."""
+    assert result.conditions.symbols is not None
+    return [(symbol.code, symbol.asked) for symbol in result.conditions.symbols]
+
+
+def _flags(result: AskResult) -> tuple[bool, bool, bool]:
+    """결과의 표시 셋."""
+    return (result.asks_advice, result.off_topic, result.ignored)
+
+
+def _assert_not_understood(raw: object) -> None:
+    with pytest.raises(AskError) as caught:
+        parse_output(raw, question=QUESTION)
+    assert caught.value.kind == "not_understood"
+
+
+# ---------- 완료 기준 (이슈 #116, 설계 메모 "완료 기준 대조") ----------
+
+
+def test_parse_output_qqq_qld_recent_two_years_fills_symbols_and_period_only() -> None:
+    result = _parse(Q_COMPARE, symbols=ask_symbols("QQQ", "QLD"), period=_years(2))
+    conditions = result.conditions
+    assert _candidates(result) == [("QQQ", "QQQ"), ("QLD", "QLD")]
+    assert conditions.symbols == (
+        AskSymbol(code="QQQ", asked="QQQ"),
+        AskSymbol(code="QLD", asked="QLD"),
+    )
+    assert conditions.period == AskPeriod(kind="years", years=2)
+    rest = ["freq", "anchor", "amount", "currency", "rule", "fractional", "fee_pct", "tax"]
+    for name in [*rest, "include_fx"]:
+        assert getattr(conditions, name) is None, name
+    assert conditions.is_empty is False
+    assert _flags(result) == NO_FLAGS
+
+
+def test_parse_output_weekly_monday_500k_qld_five_years_keeps_every_given_field() -> None:
+    result = _parse(
+        Q_WEEKLY,
+        symbols=ask_symbols("QLD"),
+        period=_years(5),
+        freq="weekly",
+        anchor=0,
+        amount=500000,
+        currency="KRW",
+    )
+    assert _candidates(result) == [QLD]
+    assert result == AskResult(
+        AskConditions(
+            symbols=(AskSymbol(code="QLD", asked="QLD"),),
+            period=AskPeriod(kind="years", years=5),
+            freq="weekly",
+            anchor=0,
+            amount=500000.0,
+            currency="KRW",
+        )
+    )
+    assert type(result.conditions.amount) is float  # 금액은 float로 둔다
+    assert type(result.conditions.anchor) is int  # 0(월요일)은 False도 None도 아니다
+
+
+def test_parse_output_same_code_after_cleanup_keeps_first_candidate_only() -> None:
+    """` qqq `와 `QQQ`는 QQQ 하나다. 남는 asked는 앞의 것이고 중복은 ignored를 켜지 않는다."""
+    symbols = [{"code": " qqq ", "asked": "큐큐큐"}, {"code": "QQQ", "asked": "QQQ"}]
+    result = _parse("큐큐큐(QQQ)를 5년 모으면?", symbols=symbols)
+    assert _candidates(result) == [("QQQ", "큐큐큐")]
+    assert _flags(result) == NO_FLAGS
+
+
+# 범위를 벗어난 값 (완료 기준 넷째 줄): id → (모델 출력에 덮어쓸 칸, 그 값만 빠진 뒤 남는 조건 칸).
+# anchor 사례는 freq가 남고, 날짜는 start 쪽과 end 쪽 모두 기간 전체가 없어진다
+OUT_OF_RANGE: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+    "amount-0": ({"amount": 0}, {}),
+    "fee-11": ({"fee_pct": 11}, {}),
+    "weekly-anchor-5": ({"freq": "weekly", "anchor": 5}, {"freq": "weekly"}),
+    "monthly-anchor-32": ({"freq": "monthly", "anchor": 32}, {"freq": "monthly"}),
+    "start-2026-02-31": ({"period": _dates("2026-02-31")}, {}),
+    "end-2026-02-31": ({"period": _dates("2026-01-01", "2026-02-31")}, {}),
+    "years-0": ({"period": _years(0)}, {}),
+}
+
+
+@pytest.mark.parametrize("case", list(OUT_OF_RANGE), ids=list(OUT_OF_RANGE))
+def test_parse_output_out_of_range_value_drops_only_that_field_and_sets_ignored(case: str) -> None:
+    """같이 준 다른 칸(종목·통화·세금)은 그대로 남는다."""
+    over, left = OUT_OF_RANGE[case]
+    result = _parse(symbols=ask_symbols("QLD"), currency="USD", tax=True, **over)
+    assert _candidates(result) == [QLD]
+    assert result == AskResult(
+        AskConditions(
+            symbols=(AskSymbol(code="QLD", asked="QLD"),), currency="USD", tax=True, **left
+        ),
+        ignored=True,
+    )
+
+
+@pytest.mark.parametrize("case", list(OUT_OF_RANGE), ids=list(OUT_OF_RANGE))
+def test_parse_output_out_of_range_value_alone_returns_ignored_without_raising(case: str) -> None:
+    """그 칸 하나뿐이어도 알아듣지 못함이 아니라 ignored만 켜진 결과다."""
+    over, left = OUT_OF_RANGE[case]
+    assert _parse(**over) == AskResult(AskConditions(**left), ignored=True)
+
+
+def test_parse_output_all_null_and_no_flag_raises_not_understood() -> None:
+    _assert_not_understood(ask_output())
+
+
+@pytest.mark.parametrize(
+    ("flag", "flags"),
+    [
+        ("off_topic", (False, True, False)),
+        ("asks_advice", (True, False, False)),
+        ("unsupported", (False, False, True)),  # unsupported는 결과의 ignored로 합친다
+    ],
+    ids=["off-topic", "asks-advice", "unsupported"],
+)
+def test_parse_output_only_one_flag_true_returns_empty_conditions_with_that_flag(
+    flag: str, flags: tuple[bool, bool, bool]
+) -> None:
+    result = _parse(**{flag: True})
+    assert result.conditions == AskConditions()
+    assert result.conditions.is_empty is True
+    assert _flags(result) == flags
+
+
+def test_daily_limit_fifty_takes_then_refuses_and_restarts_next_day() -> None:
+    limit = DailyLimit(50)
+    assert [limit.take(TODAY) for _ in range(50)] == [True] * 50
+    assert limit.take(TODAY) is False
+    assert limit.used(TODAY) == 50
+    assert limit.take(TOMORROW) is True
+    assert limit.used(TOMORROW) == 1
+
+
+# ---------- 모양이 다른 입력 ----------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [None, [], "QLD 5년", 42, {}, [{"freq": "daily"}], True],
+    ids=["none", "empty-list", "text", "number", "empty-dict", "list-of-dict", "true"],
+)
+def test_parse_output_wrong_shape_raises_not_understood(raw: object) -> None:
+    _assert_not_understood(raw)
+
+
+def test_parse_output_not_understood_error_carries_default_message() -> None:
+    with pytest.raises(AskError) as caught:
+        parse_output(None, question=QUESTION)
+    assert str(caught.value) == NOT_UNDERSTOOD
+
+
+def test_parse_output_missing_keys_are_read_as_null() -> None:
+    result = parse_output({"freq": "daily"}, question=QUESTION)
+    assert result == AskResult(AskConditions(freq="daily"))
+
+
+def test_parse_output_only_flag_key_present_returns_that_flag() -> None:
+    result = parse_output({"off_topic": True}, question=QUESTION)
+    assert result == AskResult(AskConditions(), off_topic=True)
+
+
+def test_parse_output_unknown_keys_are_not_read() -> None:
+    raw = {**ask_output(freq="daily"), "ma_days": 60, "switch_ref": "SPY", "answer": "QLD 추천"}
+    assert parse_output(raw, question=QUESTION) == AskResult(AskConditions(freq="daily"))
+
+
+def test_parse_output_only_unknown_keys_raises_not_understood() -> None:
+    _assert_not_understood({"ma_days": 60, "answer": "QLD 추천"})
+
+
+def test_parse_output_question_given_positionally_raises_type_error() -> None:
+    """설계 메모 1번 서명: parse_output(raw, *, question). 질문 글은 키워드 인자로만 받는다."""
+    with pytest.raises(TypeError):
+        parse_output(ask_output(freq="daily"), QUESTION)  # type: ignore[misc]
+
+
+def test_parse_output_without_question_raises_type_error() -> None:
+    with pytest.raises(TypeError):
+        parse_output(ask_output(freq="daily"))  # type: ignore[call-arg]
+
+
+# ---------- 받아들이는 값 (변환 규칙 표) ----------
+
+# id → 모델 출력에 덮어쓸 칸. 조건에 같은 값으로 들어간다. 그 칸 하나만 와도 "채움"이다:
+# rule "none", false, 수수료 0은 "없음"이 아니고, 금액과 통화는 서로 보지 않는다
+ACCEPTED: dict[str, dict[str, Any]] = {
+    "freq-daily": {"freq": "daily"},
+    "freq-weekly": {"freq": "weekly"},
+    "freq-monthly": {"freq": "monthly"},
+    "amount-integer": {"amount": 500000},
+    "amount-fraction": {"amount": 1500.5},
+    "amount-just-above-0": {"amount": 0.01},
+    "currency-krw": {"currency": "KRW"},
+    "currency-usd": {"currency": "USD"},
+    "rule-none": {"rule": "none"},
+    "rule-ma-dip": {"rule": "ma_dip"},
+    "rule-ma-hot": {"rule": "ma_hot"},
+    "rule-switch": {"rule": "switch"},
+    "fractional-true": {"fractional": True},
+    "fractional-false": {"fractional": False},
+    "tax-true": {"tax": True},
+    "tax-false": {"tax": False},
+    "include-fx-true": {"include_fx": True},
+    "include-fx-false": {"include_fx": False},
+    "fee-0": {"fee_pct": 0},
+    "fee-0.25": {"fee_pct": 0.25},
+    "fee-10": {"fee_pct": 10},
+}
+
+
+@pytest.mark.parametrize("case", list(ACCEPTED), ids=list(ACCEPTED))
+def test_parse_output_accepted_value_alone_fills_that_field_without_flags(case: str) -> None:
+    over = ACCEPTED[case]
+    result = _parse(**over)
+    assert result == AskResult(AskConditions(**over))
+    assert result.conditions.is_empty is False
+
+
+def test_parse_output_integer_amount_becomes_float() -> None:
+    amount = _parse(amount=500000).conditions.amount
+    assert type(amount) is float
+    assert amount == 500000.0
+
+
+@pytest.mark.parametrize(
+    "name", ["fractional", "tax", "include_fx"], ids=["fractional", "tax", "fx"]
+)
+def test_parse_output_false_switch_stays_false_not_none(name: str) -> None:
+    assert getattr(_parse(**{name: False}).conditions, name) is False
+
+
+# ---------- 버리는 값 (변환 규칙 표의 "버리는 조건") ----------
+
+# id → 모델 출력에 덮어쓸 칸. 형이 다르거나 범위 밖이라 그 칸은 없어지고 ignored만 켜진다
+BAD_VALUES: dict[str, dict[str, Any]] = {
+    # amount: 숫자, 유한, 0보다 큼
+    "amount-text": {"amount": "500000"},
+    "amount-negative": {"amount": -1},
+    "amount-true": {"amount": True},
+    "amount-nan": json.loads('{"amount": NaN}'),
+    "amount-infinity": json.loads('{"amount": Infinity}'),
+    "amount-minus-infinity": json.loads('{"amount": -Infinity}'),
+    "amount-list": {"amount": [500000]},
+    # fee_pct: 숫자, 유한, 0 이상 10 이하
+    "fee-just-below-0": {"fee_pct": -0.01},
+    "fee-just-above-10": {"fee_pct": 10.01},
+    "fee-text": {"fee_pct": "0.25"},
+    "fee-true": {"fee_pct": True},
+    "fee-false": {"fee_pct": False},
+    "fee-nan": json.loads('{"fee_pct": NaN}'),
+    "fee-infinity": json.loads('{"fee_pct": Infinity}'),
+    # 고르는 칸: 정해진 글만
+    "freq-yearly": {"freq": "yearly"},
+    "freq-number": {"freq": 1},
+    "freq-list": {"freq": ["daily"]},
+    "currency-eur": {"currency": "EUR"},
+    "currency-number": {"currency": 1},
+    "currency-list": {"currency": ["KRW"]},
+    "rule-lump-sum": {"rule": "lump_sum"},
+    "rule-false": {"rule": False},
+    "rule-dict": {"rule": {"name": "switch"}},
+    # 스위치: true·false만
+    "fractional-0": {"fractional": 0},
+    "fractional-1": {"fractional": 1},
+    "fractional-text-true": {"fractional": "true"},
+    "tax-0": {"tax": 0},
+    "tax-1": {"tax": 1},
+    "tax-text-true": {"tax": "true"},
+    "include-fx-0": {"include_fx": 0},
+    "include-fx-1": {"include_fx": 1},
+    "include-fx-text-true": {"include_fx": "true"},
+    # symbols: 목록
+    "symbols-text": {"symbols": "QQQ"},
+    "symbols-dict": {"symbols": {"code": "QQQ", "asked": "QQQ"}},
+    "symbols-number": {"symbols": 2},
+    # period: dict이고 kind가 셋 중 하나
+    "period-text": {"period": "2y"},
+    "period-list": {"period": ["years", 2]},
+    "period-number": {"period": 2},
+    "period-empty-dict": {"period": {}},
+    "period-kind-missing": {"period": {"years": 2, "start": None, "end": None}},
+    "period-kind-null": {"period": {"kind": None, "years": 2, "start": None, "end": None}},
+    "period-kind-months": {"period": {"kind": "months", "years": 2, "start": None, "end": None}},
+    "period-kind-list": {"period": {"kind": ["years"], "years": 2, "start": None, "end": None}},
+    # period years: 정수 1~100
+    "years-null": {"period": _years(None)},
+    "years-float-2.0": {"period": _years(2.0)},
+    "years-text": {"period": _years("2")},
+    "years-true": {"period": _years(True)},
+    "years-minus-1": {"period": _years(-1)},
+    "years-101": {"period": _years(101)},
+    "years-null-with-dates": {"period": _years(None, "2022-01-01", "2024-12-31")},
+    # period dates: start는 YYYY-MM-DD 꼴이고 달력에 있는 날, end는 null이거나 같은 검사
+    "start-null": {"period": _dates(None)},
+    "start-null-end-given": {"period": _dates(None, "2024-12-31")},
+    "start-compact-20220101": {"period": _dates("20220101")},
+    "start-not-padded": {"period": _dates("2022-1-1")},
+    "start-slashes": {"period": _dates("2022/01/01")},
+    "start-iso-week": {"period": _dates("2022-W01-1")},
+    "start-with-time": {"period": _dates("2022-01-01T00:00:00")},
+    "start-number": {"period": _dates(20220101)},
+    "start-feb-29-not-leap-year": {"period": _dates("2023-02-29")},
+    "start-month-13": {"period": _dates("2022-13-01")},
+    "start-empty": {"period": _dates("")},
+    "end-compact-20241231": {"period": _dates("2022-01-01", "20241231")},
+    "end-number": {"period": _dates("2022-01-01", 20241231)},
+    "end-apr-31": {"period": _dates("2022-01-01", "2024-04-31")},
+    "end-empty": {"period": _dates("2022-01-01", "")},
+}
+
+
+@pytest.mark.parametrize("case", list(BAD_VALUES), ids=list(BAD_VALUES))
+def test_parse_output_bad_value_drops_that_field_and_sets_ignored(case: str) -> None:
+    assert _parse(**BAD_VALUES[case]) == AskResult(AskConditions(), ignored=True)
+
+
+@pytest.mark.parametrize("name", ["amount", "fee_pct"], ids=["amount", "fee_pct"])
+def test_parse_output_integer_too_large_for_float_is_dropped_with_ignored(name: str) -> None:
+    """상세 설계 7절: 어떤 입력에도 AskError 말고는 예외를 내지 않는다 (OverflowError도)."""
+    assert _parse(**{name: HUGE}) == AskResult(AskConditions(), ignored=True)
+
+
+# ---------- 주기와 anchor (상세 설계 7절의 표) ----------
+
+# id → (freq, anchor, 남는 조건 칸, ignored). 표의 줄마다 사례가 하나는 있다
+FREQ_ANCHOR: dict[str, tuple[Any, Any, dict[str, Any], bool]] = {
+    # freq 없음
+    "no-freq-null": (None, None, {}, False),
+    "no-freq-15": (None, 15, {}, True),
+    "no-freq-0": (None, 0, {}, True),
+    "dropped-freq-15": ("yearly", 15, {}, True),  # freq는 바꾼 뒤의 값으로 본다
+    # daily: anchor는 무엇이든 조용히 버린다
+    "daily-null": ("daily", None, {"freq": "daily"}, False),
+    "daily-3": ("daily", 3, {"freq": "daily"}, False),
+    "daily-99": ("daily", 99, {"freq": "daily"}, False),
+    "daily-text": ("daily", "mon", {"freq": "daily"}, False),
+    # weekly: 정수 0~4 (0=월 … 4=금)
+    "weekly-null": ("weekly", None, {"freq": "weekly"}, False),
+    "weekly-0-monday": ("weekly", 0, {"freq": "weekly", "anchor": 0}, False),
+    "weekly-2": ("weekly", 2, {"freq": "weekly", "anchor": 2}, False),
+    "weekly-4-friday": ("weekly", 4, {"freq": "weekly", "anchor": 4}, False),
+    "weekly-5": ("weekly", 5, {"freq": "weekly"}, True),
+    "weekly-minus-1": ("weekly", -1, {"freq": "weekly"}, True),
+    "weekly-true": ("weekly", True, {"freq": "weekly"}, True),
+    "weekly-false": ("weekly", False, {"freq": "weekly"}, True),
+    "weekly-text": ("weekly", "0", {"freq": "weekly"}, True),
+    "weekly-float-2.0": ("weekly", 2.0, {"freq": "weekly"}, True),
+    # monthly: 정수 1~31 (31 = 말일)
+    "monthly-null": ("monthly", None, {"freq": "monthly"}, False),
+    "monthly-1": ("monthly", 1, {"freq": "monthly", "anchor": 1}, False),
+    "monthly-15": ("monthly", 15, {"freq": "monthly", "anchor": 15}, False),
+    "monthly-31-month-end": ("monthly", 31, {"freq": "monthly", "anchor": 31}, False),
+    "monthly-0": ("monthly", 0, {"freq": "monthly"}, True),
+    "monthly-32": ("monthly", 32, {"freq": "monthly"}, True),
+    "monthly-minus-1": ("monthly", -1, {"freq": "monthly"}, True),
+    "monthly-true": ("monthly", True, {"freq": "monthly"}, True),
+    "monthly-float-15.0": ("monthly", 15.0, {"freq": "monthly"}, True),
+}
+
+
+@pytest.mark.parametrize("case", list(FREQ_ANCHOR), ids=list(FREQ_ANCHOR))
+def test_parse_output_freq_and_anchor_follow_design_table(case: str) -> None:
+    """같이 준 통화는 늘 남는다 (둘 다 없는 줄에서도 알아듣지 못함이 되지 않게 넣었다)."""
+    freq, anchor, left, ignored = FREQ_ANCHOR[case]
+    result = _parse(currency="USD", freq=freq, anchor=anchor)
+    assert result == AskResult(AskConditions(currency="USD", **left), ignored=ignored)
+
+
+def test_parse_output_anchor_alone_without_freq_returns_ignored_without_raising() -> None:
+    assert _parse(anchor=15) == AskResult(AskConditions(), ignored=True)
+
+
+# ---------- 기간 ----------
+
+# id → (모델 출력의 period, 조건의 period). 표시는 켜지 않는다.
+# kind가 정하는 칸만 읽고, start ≥ end와 end > 오늘은 여기서 보지 않는다 (화면의 입력 검사가 맡는다)
+PERIODS: dict[str, tuple[dict[str, Any], AskPeriod]] = {
+    "years-1": (_years(1), AskPeriod(kind="years", years=1)),
+    "years-2": (_years(2), AskPeriod(kind="years", years=2)),
+    "years-100": (_years(100), AskPeriod(kind="years", years=100)),
+    "years-other-keys-missing": ({"kind": "years", "years": 2}, AskPeriod(kind="years", years=2)),
+    "years-with-dates-not-read": (
+        _years(2, "2022-01-01", "2024-12-31"),
+        AskPeriod(kind="years", years=2),
+    ),
+    "years-with-bad-dates-not-read": (
+        _years(2, "2026-02-31", "20241231"),
+        AskPeriod(kind="years", years=2),
+    ),
+    "all": ({"kind": "all", "years": None, "start": None, "end": None}, AskPeriod(kind="all")),
+    "all-other-keys-missing": ({"kind": "all"}, AskPeriod(kind="all")),
+    "all-with-others-not-read": (
+        {"kind": "all", "years": 0, "start": "20220101", "end": "2026-02-31"},
+        AskPeriod(kind="all"),
+    ),
+    "dates-end-null": (_dates("2022-01-01"), AskPeriod(kind="dates", start=date(2022, 1, 1))),
+    "dates-end-key-missing": (
+        {"kind": "dates", "start": "2022-01-01"},
+        AskPeriod(kind="dates", start=date(2022, 1, 1)),
+    ),
+    "dates-start-and-end": (
+        _dates("2022-01-01", "2024-12-31"),
+        AskPeriod(kind="dates", start=date(2022, 1, 1), end=date(2024, 12, 31)),
+    ),
+    "dates-leap-day": (_dates("2024-02-29"), AskPeriod(kind="dates", start=date(2024, 2, 29))),
+    "dates-with-years-not-read": (
+        _dates("2022-01-01", years=0),
+        AskPeriod(kind="dates", start=date(2022, 1, 1)),
+    ),
+    "dates-start-after-end": (
+        _dates("2025-01-01", "2024-01-01"),
+        AskPeriod(kind="dates", start=date(2025, 1, 1), end=date(2024, 1, 1)),
+    ),
+    "dates-start-equals-end": (
+        _dates("2024-01-01", "2024-01-01"),
+        AskPeriod(kind="dates", start=date(2024, 1, 1), end=date(2024, 1, 1)),
+    ),
+    "dates-end-in-future": (
+        _dates("2022-01-01", "2030-01-01"),
+        AskPeriod(kind="dates", start=date(2022, 1, 1), end=date(2030, 1, 1)),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(PERIODS), ids=list(PERIODS))
+def test_parse_output_period_reads_only_fields_of_its_kind(case: str) -> None:
+    raw, period = PERIODS[case]
+    assert _parse(period=raw) == AskResult(AskConditions(period=period))
+
+
+# ---------- 종목 ----------
+
+# 항목 하나 → 후보 하나: id → (항목, 후보의 (code, asked)). 질문 글은 Q_NAMES이고 표시는 켜지 않는다
+SYMBOL_ITEMS: dict[str, tuple[dict[str, Any], tuple[str | None, str]]] = {
+    # code: 앞뒤 공백 제거·대문자 뒤 형식 검사
+    "code-padded-lowercase": ({"code": " qqq ", "asked": "qqq"}, ("QQQ", "qqq")),
+    "code-korean-market": ({"code": "005930.ks", "asked": "삼성 전자"}, ("005930.KS", "삼성 전자")),
+    "code-fx-pair": ({"code": "usdkrw=x", "asked": None}, ("USDKRW=X", "USDKRW=X")),
+    "code-index": ({"code": "^ixic", "asked": None}, ("^IXIC", "^IXIC")),
+    "code-class-share": ({"code": "brk-b", "asked": None}, ("BRK-B", "BRK-B")),
+    "code-20-chars": ({"code": "A" * 20, "asked": None}, ("A" * 20, "A" * 20)),
+    # code를 못 쓰면 코드가 없는 후보로 남는다 (#119가 찾지 못한 종목으로 알린다)
+    "code-null": ({"code": None, "asked": "에코프로비엠"}, (None, "에코프로비엠")),
+    "code-key-missing": ({"asked": "에코프로비엠"}, (None, "에코프로비엠")),
+    "code-number": ({"code": 5930, "asked": "삼성 전자"}, (None, "삼성 전자")),
+    "code-korean-name": ({"code": "에코프로비엠", "asked": "에코프로비엠"}, (None, "에코프로비엠")),
+    "code-inner-space": ({"code": "QQQ QLD", "asked": "qqq"}, (None, "qqq")),
+    "code-path-like": ({"code": "../QQQ", "asked": "qqq"}, (None, "qqq")),
+    "code-21-chars": ({"code": "A" * 21, "asked": "qqq"}, (None, "qqq")),
+    "code-empty": ({"code": "", "asked": "qqq"}, (None, "qqq")),
+    "code-blank": ({"code": "   ", "asked": "qqq"}, (None, "qqq")),
+    # asked: 질문 글 안에 있으면(공백을 빼고 대소문자 무시) 앞뒤 공백만 뺀 그대로
+    "asked-other-case": ({"code": "QQQ", "asked": "Qqq"}, ("QQQ", "Qqq")),
+    "asked-other-spacing": ({"code": "005930.KS", "asked": "삼성전자"}, ("005930.KS", "삼성전자")),
+    "asked-padded": ({"code": "QQQ", "asked": "  qqq "}, ("QQQ", "qqq")),
+    # asked를 못 쓰면 다듬은 code로 대신한다
+    "asked-not-in-question": ({"code": "QQQ", "asked": "Invesco QQQ Trust"}, ("QQQ", "QQQ")),
+    "asked-fallback-is-cleaned-code": ({"code": " qld ", "asked": "나스닥 2배"}, ("QLD", "QLD")),
+    "asked-empty": ({"code": "QQQ", "asked": ""}, ("QQQ", "QQQ")),
+    "asked-blank": ({"code": "QQQ", "asked": "   "}, ("QQQ", "QQQ")),
+    "asked-null": ({"code": "QQQ", "asked": None}, ("QQQ", "QQQ")),
+    "asked-number": (
+        {"code": "QQQ", "asked": 3},
+        ("QQQ", "QQQ"),
+    ),  # 질문에 "3"이 있어도 글이 아니다
+    "asked-key-missing": ({"code": "QQQ"}, ("QQQ", "QQQ")),
+}
+
+
+@pytest.mark.parametrize("case", list(SYMBOL_ITEMS), ids=list(SYMBOL_ITEMS))
+def test_parse_output_symbol_item_becomes_candidate_without_flags(case: str) -> None:
+    item, candidate = SYMBOL_ITEMS[case]
+    result = _parse(Q_NAMES, symbols=[item])
+    assert _candidates(result) == [candidate]
+    assert _flags(result) == NO_FLAGS
+
+
+NO_CODE_ECO = {"code": None, "asked": "에코프로비엠"}
+NO_CODE_SAMSUNG = {"code": None, "asked": "삼성 전자"}
+
+# 목록: id → (모델 출력의 symbols, 남는 후보의 (code, asked), ignored). 질문 글은 Q_NAMES
+SYMBOL_LISTS: dict[str, tuple[list[Any], list[tuple[str | None, str]], bool]] = {
+    # 중복: 앞의 것만 남고 순서를 지킨다. 표시는 켜지 않는다
+    "same-code-keeps-first-in-order": (
+        ask_symbols("QQQ", "QLD", "qqq", " qld "),
+        [("QQQ", "QQQ"), QLD],
+        False,
+    ),
+    "no-code-same-asked-keeps-first": (
+        [NO_CODE_ECO, {"code": None, "asked": "에코프로비엠"}],
+        [(None, "에코프로비엠")],
+        False,
+    ),
+    # 코드가 없는 후보의 asked는 질문 글과 대조할 때처럼 공백을 빼고 대소문자를 무시해 견준다
+    "no-code-asked-space-differs-keeps-first": (
+        [NO_CODE_SAMSUNG, {"code": None, "asked": "삼성전자"}],
+        [(None, "삼성 전자")],
+        False,
+    ),
+    "no-code-asked-case-differs-keeps-first": (
+        [{"code": None, "asked": "qqq"}, {"code": None, "asked": "QQQ"}],
+        [(None, "qqq")],
+        False,
+    ),
+    "no-code-different-asked-keeps-both": (
+        [NO_CODE_ECO, NO_CODE_SAMSUNG],
+        [(None, "에코프로비엠"), (None, "삼성 전자")],
+        False,
+    ),
+    # 버리는 항목: 그 항목만 빠지고 ignored가 켜진다
+    "item-text": (["QQQ", *ask_symbols("QLD")], [QLD], True),
+    "item-null": ([None, *ask_symbols("QLD")], [QLD], True),
+    "item-list": ([["QQQ", "QQQ"], *ask_symbols("QLD")], [QLD], True),
+    "item-empty-dict": ([{}, *ask_symbols("QLD")], [QLD], True),
+    "item-no-code-asked-not-in-question": (
+        [{"code": None, "asked": "애플"}, *ask_symbols("QLD")],
+        [QLD],
+        True,
+    ),
+    "item-no-code-asked-empty": ([{"code": None, "asked": ""}, *ask_symbols("QLD")], [QLD], True),
+    "item-bad-code-asked-null": (
+        [{"code": "삼성 전자", "asked": None}, *ask_symbols("QLD")],
+        [QLD],
+        True,
+    ),
+    "item-nested-values": (
+        [{"code": {"x": 1}, "asked": ["qqq"]}, *ask_symbols("QLD")],
+        [QLD],
+        True,
+    ),
+    # 수: 8개로 자르지 않고(#119가 한다) 후보는 16개까지만 남긴다
+    "nine-not-cut-to-eight": (ask_symbols(*CODES[:9]), [(c, c) for c in CODES[:9]], False),
+    "sixteen-all-kept": (ask_symbols(*CODES[:16]), [(c, c) for c in CODES[:16]], False),
+    "seventeen-keeps-first-sixteen": (ask_symbols(*CODES), [(c, c) for c in CODES[:16]], True),
+}
+
+
+@pytest.mark.parametrize("case", list(SYMBOL_LISTS), ids=list(SYMBOL_LISTS))
+def test_parse_output_symbols_list_dedupes_drops_and_caps_candidates(case: str) -> None:
+    symbols, candidates, ignored = SYMBOL_LISTS[case]
+    result = _parse(Q_NAMES, symbols=symbols)
+    assert _candidates(result) == candidates
+    assert isinstance(result.conditions.symbols, tuple)
+    assert _flags(result) == (False, False, ignored)
+
+
+@pytest.mark.parametrize(
+    "symbols",
+    [["QQQ"], [{"code": None, "asked": "애플"}], [None, 3, {}]],
+    ids=["text-item", "no-code-asked-not-in-question", "three-bad-items"],
+)
+def test_parse_output_symbols_with_every_item_dropped_returns_no_symbols_with_ignored(
+    symbols: list[Any],
+) -> None:
+    assert _parse(Q_NAMES, symbols=symbols) == AskResult(AskConditions(), ignored=True)
+
+
+def test_parse_output_empty_symbols_alone_raises_not_understood() -> None:
+    """`[]`은 칸 없음이고 그것만으로는 표시를 켜지 않으니, 다른 칸이 없으면 알아듣지 못함이다."""
+    _assert_not_understood(ask_output(symbols=[]))
+
+
+def test_parse_output_empty_symbols_with_other_field_does_not_set_ignored() -> None:
+    assert _parse(symbols=[], freq="daily") == AskResult(AskConditions(freq="daily"))
+
+
+def test_max_candidates_is_sixteen() -> None:
+    assert MAX_CANDIDATES == 16
+
+
+def test_symbol_pattern_is_same_text_as_schemas_and_market() -> None:
+    """종목 코드 형식의 사본. ask.py는 다른 src 모듈을 import하지 못해 정규식을 따로 둔다."""
+    assert SYMBOL_PATTERN.pattern == schemas.SYMBOL_PATTERN.pattern
+    assert SYMBOL_PATTERN.pattern == market.SYMBOL_PATTERN.pattern
+    assert SYMBOL_PATTERN.flags == schemas.SYMBOL_PATTERN.flags == market.SYMBOL_PATTERN.flags
+
+
+# ---------- 표시 ----------
+
+
+@pytest.mark.parametrize("flag", ["asks_advice", "off_topic"], ids=["asks-advice", "off-topic"])
+@pytest.mark.parametrize("value", [None, 0, 1, "true"], ids=["null", "zero", "one", "text-true"])
+def test_parse_output_flag_not_exactly_true_stays_off_without_ignored(
+    flag: str, value: object
+) -> None:
+    assert _parse(freq="daily", **{flag: value}) == AskResult(AskConditions(freq="daily"))
+
+
+def test_parse_output_unsupported_null_does_not_set_ignored() -> None:
+    assert _parse(freq="daily", unsupported=None) == AskResult(AskConditions(freq="daily"))
+
+
+def test_parse_output_off_topic_with_conditions_keeps_both() -> None:
+    """off_topic인데 조건 칸도 있으면 변환은 둘 다 그대로 둔다 (none으로 치는 것은 #119)."""
+    result = _parse(freq="daily", off_topic=True)
+    assert result == AskResult(AskConditions(freq="daily"), off_topic=True)
+
+
+def test_parse_output_asks_advice_with_symbols_keeps_both() -> None:
+    result = _parse(Q_COMPARE, symbols=ask_symbols("QQQ", "QLD"), asks_advice=True)
+    assert _candidates(result) == [("QQQ", "QQQ"), ("QLD", "QLD")]
+    assert _flags(result) == (True, False, False)
+
+
+def test_parse_output_unsupported_true_with_conditions_sets_ignored_and_keeps_fields() -> None:
+    result = _parse(freq="monthly", anchor=31, unsupported=True)
+    assert result == AskResult(AskConditions(freq="monthly", anchor=31), ignored=True)
+
+
+def test_parse_output_dropped_value_with_asks_advice_sets_both_flags() -> None:
+    result = _parse(amount=0, asks_advice=True)
+    assert result == AskResult(AskConditions(), asks_advice=True, ignored=True)
+
+
+def test_parse_output_all_flags_true_keeps_every_flag() -> None:
+    result = _parse(asks_advice=True, off_topic=True, unsupported=True)
+    assert result == AskResult(AskConditions(), asks_advice=True, off_topic=True, ignored=True)
+
+
+# ---------- 조건 dataclass ----------
+
+# AskConditions의 칸 11개(설계 메모 1번의 순서)와 칸마다 "채운 값" 하나. 0·False·"none"도 채운 값이다
+ONE_FIELD: dict[str, Any] = {
+    "symbols": (AskSymbol(code="QQQ", asked="QQQ"),),
+    "period": AskPeriod(kind="all"),
+    "freq": "daily",
+    "anchor": 0,
+    "amount": 0.01,
+    "currency": "KRW",
+    "rule": "none",
+    "fractional": False,
+    "fee_pct": 0.0,
+    "tax": False,
+    "include_fx": False,
+}
+
+
+def test_ask_conditions_fields_are_the_eleven_of_design() -> None:
+    assert [field.name for field in fields(AskConditions)] == list(ONE_FIELD)
+
+
+def test_ask_conditions_default_has_every_field_none_and_is_empty() -> None:
+    conditions = AskConditions()
+    assert [getattr(conditions, name) for name in ONE_FIELD] == [None] * 11
+    assert conditions.is_empty is True
+
+
+@pytest.mark.parametrize("name", list(ONE_FIELD), ids=list(ONE_FIELD))
+def test_ask_conditions_with_one_field_set_is_not_empty(name: str) -> None:
+    assert AskConditions(**{name: ONE_FIELD[name]}).is_empty is False
+
+
+def test_ask_period_defaults_leave_years_and_dates_none() -> None:
+    period = AskPeriod(kind="all")
+    assert (period.years, period.start, period.end) == (None, None, None)
+
+
+def test_ask_result_defaults_have_every_flag_off() -> None:
+    result = AskResult(AskConditions())
+    assert _flags(result) == NO_FLAGS
+
+
+@pytest.mark.parametrize(
+    ("value", "name"),
+    [
+        (AskSymbol(code="QQQ", asked="QQQ"), "code"),
+        (AskPeriod(kind="all"), "kind"),
+        (AskConditions(), "freq"),
+        (AskResult(AskConditions()), "ignored"),
+    ],
+    ids=["symbol", "period", "conditions", "result"],
+)
+def test_ask_dataclass_is_frozen_with_slots(value: object, name: str) -> None:
+    with pytest.raises(FrozenInstanceError):
+        setattr(value, name, None)
+    assert not hasattr(value, "__dict__")
+
+
+def test_ask_symbol_repr_hides_asked_text() -> None:
+    """asked는 질문 글의 조각이라 로그에 남지 않게 repr에서 뺀다 (field(repr=False))."""
+    text = repr(AskSymbol(code="QQQ", asked="큐큐큐"))
+    assert "큐큐큐" not in text
+    assert "QQQ" in text
+
+
+# ---------- 출력 스키마 (구조화 출력의 제약) ----------
+
+SCHEMA_KEYWORDS = {
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "enum",
+    "anyOf",
+    "format",
+}
+NULL = {"type": "null"}
+# 설계 메모 2번의 스키마: 조건 칸 → 널이 아닌 쪽의 type
+FIELD_TYPES = {
+    "symbols": "array",
+    "period": "object",
+    "freq": "string",
+    "anchor": "integer",
+    "amount": "number",
+    "currency": "string",
+    "rule": "string",
+    "fractional": "boolean",
+    "fee_pct": "number",
+    "tax": "boolean",
+    "include_fx": "boolean",
+}
+SCHEMA_PROPERTIES: dict[str, Any] = OUTPUT_SCHEMA["properties"]  # type: ignore[assignment]
+
+
+def _schema_nodes(node: Any) -> Iterator[dict[str, Any]]:
+    """스키마를 재귀로 돌며 스키마 노드를 모두 낸다: 자신, properties의 값, items, anyOf의 가지."""
+    assert isinstance(node, dict), node
+    yield node
+    for child in node.get("properties", {}).values():
+        yield from _schema_nodes(child)
+    if "items" in node:
+        yield from _schema_nodes(node["items"])
+    for child in node.get("anyOf", []):
+        yield from _schema_nodes(child)
+
+
+def _value_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """널 허용 칸 `anyOf: [X, {"type": "null"}]`의 X."""
+    value, null = schema["anyOf"]
+    assert null == NULL, schema
+    found: dict[str, Any] = value
+    return found
+
+
+def _period_properties() -> dict[str, Any]:
+    found: dict[str, Any] = _value_schema(SCHEMA_PROPERTIES["period"])["properties"]
+    return found
+
+
+def test_output_schema_every_object_forbids_extra_keys_and_requires_every_property() -> None:
+    nodes = list(_schema_nodes(OUTPUT_SCHEMA))
+    objects = [node for node in nodes if node.get("type") == "object"]
+    assert len(objects) == 3  # 최상위, symbols 항목, period
+    assert all(node.get("type") == "object" for node in nodes if "properties" in node)
+    for node in objects:
+        assert node["additionalProperties"] is False, node
+        assert sorted(node["required"]) == sorted(node["properties"]), node
+
+
+def test_output_schema_uses_only_supported_keywords() -> None:
+    for node in _schema_nodes(OUTPUT_SCHEMA):
+        assert set(node) <= SCHEMA_KEYWORDS, sorted(set(node) - SCHEMA_KEYWORDS)
+
+
+def test_output_schema_top_level_keys_are_condition_fields_and_three_flags() -> None:
+    condition_fields = [field.name for field in fields(AskConditions)]
+    assert len(condition_fields) == 11
+    assert OUTPUT_SCHEMA["type"] == "object"
+    assert set(SCHEMA_PROPERTIES) == {*condition_fields, *FLAGS}
+
+
+def test_output_schema_top_level_keys_match_ask_output_helper() -> None:
+    """tests/helpers.py의 ask_output이 스키마와 같은 칸을 낸다."""
+    assert set(ask_output()) == set(SCHEMA_PROPERTIES)
+
+
+@pytest.mark.parametrize(
+    ("literal", "values"),
+    [
+        (Freq, ("daily", "weekly", "monthly")),
+        (Currency, ("KRW", "USD")),
+        (Rule, ("none", "ma_dip", "ma_hot", "switch")),
+        (PeriodKind, ("years", "all", "dates")),
+    ],
+    ids=["freq", "currency", "rule", "period-kind"],
+)
+def test_ask_literal_type_has_design_values(literal: Any, values: tuple[str, ...]) -> None:
+    assert get_args(literal) == values
+
+
+def test_ask_rule_values_match_backtest_rule() -> None:
+    assert get_args(Rule) == get_args(schemas.BacktestRule)
+
+
+@pytest.mark.parametrize(
+    ("name", "literal"),
+    [("freq", Freq), ("currency", Currency), ("rule", Rule), ("kind", PeriodKind)],
+    ids=["freq", "currency", "rule", "period-kind"],
+)
+def test_output_schema_enum_matches_literal_type(name: str, literal: Any) -> None:
+    node = _period_properties()[name] if name == "kind" else _value_schema(SCHEMA_PROPERTIES[name])
+    assert tuple(node["enum"]) == get_args(literal)
+
+
+@pytest.mark.parametrize("name", list(FIELD_TYPES), ids=list(FIELD_TYPES))
+def test_output_schema_condition_field_is_nullable_with_design_type(name: str) -> None:
+    assert _value_schema(SCHEMA_PROPERTIES[name])["type"] == FIELD_TYPES[name]
+
+
+@pytest.mark.parametrize("flag", FLAGS, ids=FLAGS)
+def test_output_schema_flag_is_boolean_without_null(flag: str) -> None:
+    assert SCHEMA_PROPERTIES[flag] == {"type": "boolean"}
+
+
+def test_output_schema_symbol_item_has_nullable_code_and_plain_asked() -> None:
+    item = _value_schema(SCHEMA_PROPERTIES["symbols"])["items"]
+    assert set(item["properties"]) == {"code", "asked"}
+    assert _value_schema(item["properties"]["code"]) == {"type": "string"}
+    assert item["properties"]["asked"] == {"type": "string"}
+
+
+def test_output_schema_period_has_kind_years_and_two_dates() -> None:
+    period = _period_properties()
+    assert set(period) == {"kind", "years", "start", "end"}
+    assert period["kind"]["type"] == "string"  # kind는 널을 허용하지 않는다
+    assert _value_schema(period["years"]) == {"type": "integer"}
+    assert _value_schema(period["start"]) == {"type": "string", "format": "date"}
+    assert _value_schema(period["end"]) == {"type": "string", "format": "date"}
+
+
+def test_output_schema_nullable_is_always_anyof_with_null_last() -> None:
+    """널 허용은 `anyOf: [X, {"type": "null"}]` 한 꼴만 쓴다. `type: [X, "null"]` 꼴은 쓰지 않는다."""
+    nodes = list(_schema_nodes(OUTPUT_SCHEMA))
+    nullable = [node for node in nodes if "anyOf" in node]
+    assert len(nullable) == 15  # 조건 칸 11 + code + years·start·end
+    for node in nullable:
+        assert set(node) == {"anyOf"}, node
+        assert len(node["anyOf"]) == 2, node
+        assert node["anyOf"][1] == NULL, node
+    assert all(isinstance(node.get("type", ""), str) for node in nodes)
+
+
+def test_output_schema_is_json_serializable() -> None:
+    assert json.loads(json.dumps(OUTPUT_SCHEMA))["type"] == "object"
+
+
+# ---------- 하루 한도 ----------
+
+
+@pytest.mark.parametrize("limit", [0, -1], ids=["zero", "negative"])
+def test_daily_limit_below_one_raises_value_error(limit: int) -> None:
+    with pytest.raises(ValueError):  # noqa: PT011 - 메시지는 설계에 없다
+        DailyLimit(limit)
+
+
+def test_daily_limit_limit_returns_constructor_value() -> None:
+    assert DailyLimit(50).limit == 50
+
+
+def test_daily_limit_used_before_any_take_is_zero() -> None:
+    assert DailyLimit(50).used(TODAY) == 0
+
+
+def test_daily_limit_used_only_reads_and_does_not_count() -> None:
+    limit = DailyLimit(2)
+    assert limit.take(TODAY) is True
+    assert [limit.used(TODAY) for _ in range(3)] == [1, 1, 1]
+    assert limit.take(TODAY) is True  # used가 세지 않았으니 하나 남아 있다
+    assert limit.take(TODAY) is False
+
+
+def test_daily_limit_refused_take_does_not_count() -> None:
+    limit = DailyLimit(1)
+    assert limit.take(TODAY) is True
+    assert [limit.take(TODAY) for _ in range(3)] == [False] * 3
+    assert limit.used(TODAY) == 1
+
+
+def test_daily_limit_used_for_other_day_is_zero_and_keeps_count() -> None:
+    limit = DailyLimit(5)
+    assert [limit.take(TODAY) for _ in range(3)] == [True] * 3
+    assert limit.used(TOMORROW) == 0
+    assert limit.used(TODAY) == 3  # 읽기만 해서 센 날짜와 횟수가 그대로다
+
+
+@pytest.mark.parametrize("other", [TOMORROW, YESTERDAY], ids=["next-day", "previous-day"])
+def test_daily_limit_take_on_different_day_starts_from_zero(other: date) -> None:
+    """센 날짜가 오늘과 다르면 0으로 되돌린다."""
+    limit = DailyLimit(2)
+    assert [limit.take(TODAY) for _ in range(3)] == [True, True, False]
+    assert limit.take(other) is True
+    assert limit.used(other) == 1
+    assert limit.used(TODAY) == 0  # 센 날짜가 바뀌었다
+
+
+def test_daily_limit_instances_count_separately() -> None:
+    """상태는 객체 안에만 있다 (모듈 전역이 아니다). 앱마다 하나씩 만든다."""
+    first, second = DailyLimit(1), DailyLimit(1)
+    assert first.take(TODAY) is True
+    assert second.used(TODAY) == 0
+    assert second.take(TODAY) is True
+
+
+# ---------- 오류 형 ----------
+
+
+def test_ask_error_not_understood_default_message_is_user_text() -> None:
+    error = AskError("not_understood")
+    assert isinstance(error, Exception)
+    assert error.kind == "not_understood"
+    assert str(error) == NOT_UNDERSTOOD
+
+
+def test_ask_error_given_message_replaces_default_text() -> None:
+    error = AskError("not_understood", "다른 문구")
+    assert (error.kind, str(error)) == ("not_understood", "다른 문구")
+
+
+# ---------- 모듈 경계 ----------
+
+
+def test_ask_imports_only_standard_library() -> None:
+    """이슈 #116 완료 기준: ask.py에 httpx·fastapi·pydantic·anthropic·src.* import가 없다.
+
+    이 이슈에서는 표준 라이브러리만 쓴다. anthropic SDK는 #117에서 들어오고 그때 이 테스트를 고친다."""
+    tree = ast.parse(ASK_PY.read_text(encoding="utf-8"))
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            modules.add("." if node.level else (node.module or "").split(".")[0])
+    assert modules <= sys.stdlib_module_names, sorted(modules - sys.stdlib_module_names)

@@ -1,4 +1,4 @@
-"""테스트 공통 도우미: 기준값, fixture 읽기, 사례 id, 가짜 Yahoo."""
+"""테스트 공통 도우미: 기준값, fixture 읽기, 사례 id, 가짜 Yahoo, 말로 묻기의 모델 출력."""
 
 import asyncio
 import json
@@ -195,3 +195,34 @@ def inverted_fx_payload(source: str, target: str) -> dict[str, Any]:
         values = result["indicators"][key][0][block]
         result["indicators"][key][0][block] = [None if v is None else 1 / v for v in values]
     return raw
+
+
+def ask_output(**over: Any) -> dict[str, Any]:
+    """말로 묻기(F-25)의 모델 출력 dict 하나 (상세 설계 7절 "모델 출력 모양").
+
+    조건 칸 11개는 모두 None(질문에 없음), 표시 셋은 False이고 over로 덮어쓴다. parametrize가 수집 때
+    쓰고 다른 테스트 파일도 helpers를 import하므로 src.ask를 import하지 않는다. 키가 스키마와 같은지는
+    test_ask.py가 본다."""
+    output: dict[str, Any] = {
+        "symbols": None,
+        "period": None,
+        "freq": None,
+        "anchor": None,
+        "amount": None,
+        "currency": None,
+        "rule": None,
+        "fractional": None,
+        "fee_pct": None,
+        "tax": None,
+        "include_fx": None,
+        "asks_advice": False,
+        "off_topic": False,
+        "unsupported": False,
+    }
+    output.update(over)
+    return output
+
+
+def ask_symbols(*codes: str) -> list[dict[str, str]]:
+    """모델 출력의 symbols 값: 코드마다 asked가 code와 같은 항목 하나."""
+    return [{"code": code, "asked": code} for code in codes]
