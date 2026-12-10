@@ -132,11 +132,13 @@ function csvCell(value) {
  * - head: 맨 위 조건 한 줄 (한 칸. 쉼표가 있으면 따옴표로 싼다).
  * - daily: { [종목]: { dates, value, invested, return_pct } }. 매수 줄 뒤 빈 줄 하나 다음에 날마다
  *   평가금 블록을 붙인다 (결과 순서, 상세 설계 4절 daily). 없는 종목은 건너뛴다.
+ * - includeFx: false면(환율 변동 제외 결과, F-24) 날마다 머리의 평가금·수익률에 ", 환율 변동 제외"를
+ *   붙인다 (결정 보드 d101). 투자금은 넣은 돈이라 그대로다.
  */
 export function buysCsv(
   results,
   investCurrency,
-  { invest = true, head = null, daily = null } = {},
+  { invest = true, head = null, daily = null, includeFx = true } = {},
 ) {
   const columns = BUY_COLUMNS.filter((c) => invest || !c.invest);
   // "통화"(종목 통화: 종가·평단가의 단위)와 "회차"는 BUY_COLUMNS에 없다 (화면은 줄 번호로 보인다)
@@ -150,7 +152,9 @@ export function buysCsv(
   }
   if (daily) {
     const cur = investCurrency;
-    lines.push("", ["날짜", "종목", `평가금(${cur})`, `투자금(${cur})`, "수익률(%)"].join(","));
+    const off = includeFx ? "" : ", 환율 변동 제외"; // 쉼표가 있어 csvCell이 따옴표로 싼다
+    const dailyTitle = ["날짜", "종목", `평가금(${cur}${off})`, `투자금(${cur})`, `수익률(%${off})`];
+    lines.push("", dailyTitle.map(csvCell).join(","));
     for (const result of results) {
       const d = daily[result.symbol];
       if (!d) continue;
