@@ -22,7 +22,9 @@
 .\.venv\Scripts\python -m src.main --open
 ```
 
-환경변수로 바꿀 수 있는 것: `HOST`(기본 127.0.0.1), `PORT`(기본 8010), `DATA_DIR`(캐시 폴더. 주가는 그 아래 `prices/`에 저장).
+환경변수로 바꿀 수 있는 것: `HOST`(기본 127.0.0.1), `PORT`(기본 8010), `DATA_DIR`(캐시 폴더. 주가는 그 아래 `prices/`에 저장), `ASK_MODEL`(말로 묻기의 Claude 모델, 기본 claude-opus-5-5), `ASK_DAILY_LIMIT`(말로 묻기 하루 한도, 기본 50).
+
+- 말로 묻기(만드는 중)의 Claude API 자격 증명은 이 목록에 없다. Claude 공식 SDK가 `ANTHROPIC_`로 시작하는 환경변수나 로그인에서 직접 찾는다. 서버를 켤 때 한 번 찾으므로, 넣은 뒤에는 다시 켠다.
 
 - 캐시 폴더 기본값: 소스로 켜면 저장소의 `data`, exe로 켜면 `%LOCALAPPDATA%\stock-backtesting`이다. `DATA_DIR`이 상대 경로면 소스 실행은 저장소 폴더, exe는 exe가 있는 폴더 기준이다.
 - 8010 포트를 이미 쓰고 있을 때 (`실행.bat`, `--open`, exe처럼 브라우저를 여는 실행):
@@ -46,8 +48,8 @@
 
 - 캐시: `%LOCALAPPDATA%\stock-backtesting\prices\`에 종목마다 파일 하나. exe를 어디 두든 같은 캐시를 쓴다. 지워도 다음 계산 때 다시 받는다. 탐색기 주소 칸에 `%LOCALAPPDATA%\stock-backtesting`을 넣으면 열린다. exe를 지울 때 이 폴더도 지우면 남는 것이 없다.
 - 포트: 위 "실행"과 같다. 이미 켜져 있을 때 다시 더블클릭하면 서버를 하나 더 켜지 않고 브라우저만 연다. 8010을 다른 프로그램이 쓰고 있으면 8011~8019 중 빈 포트로 켠다.
-- 바꿀 것이 있으면 `HOST`, `PORT`, `DATA_DIR` 환경변수를 주고 켠다. `--no-open`을 붙이면 브라우저를 열지 않는다.
-- exe 옆의 `THIRD-PARTY-NOTICES.txt`는 exe에 묶인 라이브러리(Python, FastAPI, uvicorn, httpx, Chart.js 등)의 라이선스 고지다. exe를 나눠 줄 때 같이 준다.
+- 바꿀 것이 있으면 `HOST`, `PORT`, `DATA_DIR`, `ASK_MODEL`, `ASK_DAILY_LIMIT` 환경변수를 주고 켠다. `--no-open`을 붙이면 브라우저를 열지 않는다.
+- exe 옆의 `THIRD-PARTY-NOTICES.txt`는 exe에 묶인 라이브러리(Python, FastAPI, uvicorn, httpx, Anthropic SDK, Chart.js 등)의 라이선스 고지다. exe를 나눠 줄 때 같이 준다.
 
 ### 직접 빌드하기
 
