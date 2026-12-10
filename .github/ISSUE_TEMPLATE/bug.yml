@@ -33,4 +33,4 @@ body:
     id: env
     attributes:
       label: 환경
-      placeholder: "브라우저, 로컬/배포, 커밋"
+      placeholder: "브라우저, 실행.bat/exe, 커밋"
