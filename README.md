@@ -22,7 +22,9 @@
 .\.venv\Scripts\python -m src.main --open
 ```
 
-환경변수로 바꿀 수 있는 것: `HOST`(기본 127.0.0.1), `PORT`(기본 8010), `DATA_DIR`(캐시 폴더. 주가는 그 아래 `prices/`에 저장).
+환경변수로 바꿀 수 있는 것: `HOST`(기본 127.0.0.1), `PORT`(기본 8010), `DATA_DIR`(캐시 폴더. 주가는 그 아래 `prices/`에 저장), `ASK_MODEL`(말로 묻기의 Claude 모델, 기본 claude-opus-5-5), `ASK_DAILY_LIMIT`(말로 묻기 하루 한도, 기본 50).
+
+- 말로 묻기(만드는 중)의 Claude API 자격 증명은 이 목록에 없다. Claude 공식 SDK가 `ANTHROPIC_`로 시작하는 환경변수나 로그인에서 직접 찾는다. 서버를 켤 때 한 번 찾으므로, 넣은 뒤에는 다시 켠다.
 
 - 캐시 폴더 기본값: 소스로 켜면 저장소의 `data`, exe로 켜면 `%LOCALAPPDATA%\stock-backtesting`이다. `DATA_DIR`이 상대 경로면 소스 실행은 저장소 폴더, exe는 exe가 있는 폴더 기준이다.
 - 8010 포트를 이미 쓰고 있을 때 (`실행.bat`, `--open`, exe처럼 브라우저를 여는 실행):
@@ -46,8 +48,8 @@
 
 - 캐시: `%LOCALAPPDATA%\stock-backtesting\prices\`에 종목마다 파일 하나. exe를 어디 두든 같은 캐시를 쓴다. 지워도 다음 계산 때 다시 받는다. 탐색기 주소 칸에 `%LOCALAPPDATA%\stock-backtesting`을 넣으면 열린다. exe를 지울 때 이 폴더도 지우면 남는 것이 없다.
 - 포트: 위 "실행"과 같다. 이미 켜져 있을 때 다시 더블클릭하면 서버를 하나 더 켜지 않고 브라우저만 연다. 8010을 다른 프로그램이 쓰고 있으면 8011~8019 중 빈 포트로 켠다.
-- 바꿀 것이 있으면 `HOST`, `PORT`, `DATA_DIR` 환경변수를 주고 켠다. `--no-open`을 붙이면 브라우저를 열지 않는다.
-- exe 옆의 `THIRD-PARTY-NOTICES.txt`는 exe에 묶인 라이브러리(Python, FastAPI, uvicorn, httpx, Chart.js 등)의 라이선스 고지다. exe를 나눠 줄 때 같이 준다.
+- 바꿀 것이 있으면 `HOST`, `PORT`, `DATA_DIR`, `ASK_MODEL`, `ASK_DAILY_LIMIT` 환경변수를 주고 켠다. `--no-open`을 붙이면 브라우저를 열지 않는다.
+- exe 옆의 `THIRD-PARTY-NOTICES.txt`는 exe에 묶인 라이브러리(Python, FastAPI, uvicorn, httpx, Anthropic SDK, Chart.js 등)의 라이선스 고지다. exe를 나눠 줄 때 같이 준다.
 
 ### 직접 빌드하기
 
@@ -55,7 +57,7 @@ Windows에서 저장소 루트에서 한다. 빌드 도구(PyInstaller)는 개�
 
 가장 쉬운 방법은 저장소 폴더의 `exe만들기.bat`을 탐색기에서 더블클릭하는 것이다. 아래 명령을 차례로 한다.
 
-- 처음 한 번은 `.venv-build`를 만들고 빌드 도구를 깐다. 이때는 40초쯤, 그다음부터는 30초쯤 걸린다 (2026-12-09 이 저장소의 PC에서 잰 값).
+- 처음 한 번은 `.venv-build`를 만들고 빌드 도구를 깐다. 이때는 더 걸리고, 그다음부터는 40초쯤 걸린다 (2026-12-11 이 저장소의 PC에서 잰 값).
 - 다 되면 탐색기가 `dist` 폴더를 열어 `stock-backtesting.exe`를 골라 보여 준다. 검은 창은 아무 키나 누르면 닫힌다.
 - 실패하면 까닭을 창에 남기고 기다린다. 켜 둔 `stock-backtesting.exe`가 있으면 닫고 다시 한다 (켜져 있으면 덮어쓰지 못한다). 빌드 도구 설치가 계속 실패하면 `.venv-build` 폴더를 지우고 다시 한다.
 - 빌드하는 PC에는 Python 3.12 이상이 있어야 한다. 만든 exe는 파이썬 없이 돈다.
@@ -68,7 +70,7 @@ python -m venv .venv-build
 .\.venv-build\Scripts\python scripts\build_exe.py
 ```
 
-- `dist\stock-backtesting.exe`(약 14MB)와 `dist\THIRD-PARTY-NOTICES.txt`가 생긴다. 30초쯤 걸린다.
+- `dist\stock-backtesting.exe`(약 20MB)와 `dist\THIRD-PARTY-NOTICES.txt`가 생긴다. 40초쯤 걸린다.
 - 빌드 뒤에 exe에 묶인 라이브러리가 모두 고지 파일에 있는지 본다 (없으면 실패). 그다음 exe를 빈 포트·임시 캐시 폴더로 켜서 화면·API가 뜨는지 확인한다 (Yahoo는 부르지 않는다). `--skip-smoke`는 exe를 켜는 확인만 건너뛰고 고지 확인은 그대로 한다.
 - exe에는 빌드한 venv의 파이썬이 묶인다. `build\`와 `dist\`는 커밋하지 않는다.
 

@@ -1,16 +1,21 @@
 """말로 묻기 (F-25): 질문을 조건으로 바꾼다. 상세 설계 7절.
 
 AI는 질문을 조건으로 바꾸기만 하고 숫자는 엔진이 계산한다. 이 모듈에는 모델 출력 모양(구조화 출력
-스키마), 모델 출력 → 조건 변환, 하루 한도가 있다. 표준 라이브러리만 쓰고 다른 src 모듈을 import하지
-않는다. 파일과 오늘 날짜도 읽지 않는다 (오늘 날짜는 부르는 쪽이 넘긴다).
+스키마), 모델 출력 → 조건 변환, 하루 한도, Claude API SDK 클라이언트(connect)가 있다. 다른 src 모듈을
+import하지 않고, 맨 위에서는 표준 라이브러리만 불러온다. SDK(anthropic)는 connect 안에서만 불러온다.
+파일과 오늘 날짜도 읽지 않는다 (자격 증명은 SDK가 읽고, 오늘 날짜는 부르는 쪽이 넘긴다).
 """
 
+import logging
 import math
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from datetime import date
-from typing import Final, Literal, get_args
+from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args
+
+if TYPE_CHECKING:
+    import anthropic
 
 Freq = Literal["daily", "weekly", "monthly"]
 Currency = Literal["KRW", "USD"]
@@ -23,6 +28,7 @@ MAX_YEARS: Final = 100  # "최근 N년"의 N
 # 종목 코드 형식. schemas·market과 같은 글이다 (다른 src 모듈을 import하지 않아 따로 둔다)
 SYMBOL_PATTERN: Final = re.compile(r"^[A-Za-z0-9.\-=^]{1,20}$")
 _DATE_PATTERN: Final = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+logger = logging.getLogger(__name__)
 _MESSAGES: Final[dict[AskErrorKind, str]] = {
     "not_understood": (
         "질문에서 조건을 찾지 못했습니다. 종목·기간·주기·금액을 넣어 다시 물어봐 주세요."
@@ -424,3 +430,76 @@ class DailyLimit:
             return False
         self._used += 1
         return True
+
+
+# ---------- Claude API ----------
+
+
+class Asker(Protocol):
+    """말로 묻기를 맡는 것. main이 아는 모양은 이것뿐이라 테스트는 가짜를 넣는다 (#118에서 ask를 더한다)."""
+
+    @property
+    def available(self) -> bool:
+        """Claude API 자격 증명을 찾았나. 받아들여지는 자격 증명인지는 물어보기 전에는 모른다."""
+        ...
+
+
+class ClaudeAsker:
+    """Claude API로 묻는 Asker. SDK 클라이언트를 만들지 않고 받는다 (만드는 것은 connect).
+
+    client가 None이면 클라이언트를 만들지 못해 꺼진 상태다.
+    """
+
+    __slots__ = ("_client", "_model")
+
+    def __init__(self, client: "anthropic.AsyncAnthropic | None", model: str) -> None:
+        self._client = client
+        self._model = model
+
+    @property
+    def available(self) -> bool:
+        """SDK가 자격 증명을 찾았나. 요청을 보내지 않는다.
+
+        세 속성은 이 식에서만 None과 견준다. 값을 담거나 비교하거나 로그에 남기지 않는다 (코드 컨벤션 2절).
+        """
+        client = self._client
+        if client is None:
+            return False
+        return (
+            client.api_key is not None
+            or client.auth_token is not None
+            or client.credentials is not None
+        )
+
+    async def aclose(self) -> None:
+        """SDK 클라이언트를 닫는다. 클라이언트가 없으면 아무것도 하지 않는다."""
+        if self._client is not None:
+            await self._client.close()
+
+
+def connect(model: str) -> ClaudeAsker:
+    """SDK 기본 방식으로 자격 증명을 찾아 ClaudeAsker를 만든다. 요청은 보내지 않는다. 상세 설계 7절.
+
+    자격 증명이 없거나 SDK 설정이 깨져 생성자가 실패하면(없는 프로필은 AnthropicError, 잘못된
+    ANTHROPIC_BASE_URL은 httpx2.InvalidURL) 예외 없이 available이 False인 것을 돌려준다. 말로 묻기 때문에
+    서버가 켜지지 못하는 일은 없게 한다 (기능 명세 F-25). SDK가 없거나 일부가 빠진 것(ImportError)만 올린다.
+    """
+    import anthropic  # 여기서만 불러온다. 1초 넘게 걸려서 import src.ask 때는 부르지 않는다
+
+    try:
+        client = anthropic.AsyncAnthropic()
+    except ImportError:
+        raise  # exe에 SDK 일부가 빠진 것. 빌드 뒤 확인이 서버가 켜지지 않는 것으로 잡게 한다
+    except Exception as error:  # 형을 다 셀 수 없다. 어떤 설정 오류든 말로 묻기만 끈다
+        logger.warning(
+            "말로 묻기를 끕니다: Claude API 클라이언트를 만들지 못했습니다 (%s: %s)",
+            type(error).__name__,
+            error,
+        )
+        return ClaudeAsker(None, model)
+    asker = ClaudeAsker(client, model)
+    if asker.available:
+        logger.info("말로 묻기: Claude API 자격 증명을 찾았습니다 (모델 %s)", model)
+    else:
+        logger.info("말로 묻기를 끕니다: Claude API 자격 증명을 찾지 못했습니다")
+    return asker

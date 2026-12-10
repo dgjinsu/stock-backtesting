@@ -70,6 +70,56 @@ def test_settings_with_port_env_marks_port_explicit(port: str) -> None:
     assert settings.port_explicit is True
 
 
+def test_settings_without_ask_env_uses_ask_defaults() -> None:
+    """이슈 #117 완료 기준: 모델은 claude-opus-5-5, 하루 질문 수는 50회 (결정 d102)."""
+    for settings in (Settings.from_env({}), Settings()):
+        assert settings.ask_model == "claude-opus-5-5"
+        assert settings.ask_daily_limit == 50
+
+
+def test_settings_reads_ask_model_and_daily_limit_from_env() -> None:
+    settings = Settings.from_env({"ASK_MODEL": "x", "ASK_DAILY_LIMIT": "5"})
+    assert settings.ask_model == "x"
+    assert settings.ask_daily_limit == 5
+
+
+@pytest.mark.parametrize("limit", ["1", "1000"], ids=["one", "no-upper-bound"])
+def test_settings_with_ask_daily_limit_one_or_more_reads_it(limit: str) -> None:
+    assert Settings.from_env({"ASK_DAILY_LIMIT": limit}).ask_daily_limit == int(limit)
+
+
+@pytest.mark.parametrize(
+    "limit",
+    ["0", "-1", "abc", "", "1.5", " 5", "²"],
+    ids=[
+        "zero",
+        "negative",
+        "not-number",
+        "empty",
+        "decimal-point",
+        "leading-space",
+        "superscript",
+    ],
+)
+def test_settings_with_bad_ask_daily_limit_raises_value_error(limit: str) -> None:
+    """PORT처럼 1 이상의 정수가 아니면 켜지 않는다 (결정 d104). 빈 글도 기본값으로 넘기지 않는다."""
+    with pytest.raises(ValueError, match="ASK_DAILY_LIMIT"):
+        Settings.from_env({"ASK_DAILY_LIMIT": limit})
+
+
+@pytest.mark.parametrize(
+    "model", ["x ", " x", "\tx\n"], ids=["trailing-space", "leading-space", "tab-and-newline"]
+)
+def test_settings_with_spaces_around_ask_model_strips_them(model: str) -> None:
+    """Windows의 `set ASK_MODEL=x && …`는 끝 공백을 남긴다. 물을 때에야 모델 오류가 나지 않게 뺀다."""
+    assert Settings.from_env({"ASK_MODEL": model}).ask_model == "x"
+
+
+@pytest.mark.parametrize("model", ["", "   "], ids=["empty", "spaces-only"])
+def test_settings_with_empty_or_blank_ask_model_uses_default(model: str) -> None:
+    assert Settings.from_env({"ASK_MODEL": model}).ask_model == "claude-opus-5-5"
+
+
 def test_settings_with_empty_data_dir_env_is_same_as_unset() -> None:
     settings = Settings.from_env({"DATA_DIR": ""})
     assert settings.data_dir is None

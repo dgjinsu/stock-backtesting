@@ -12,6 +12,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9.\-=^]{1,20}$")
 MAX_SYMBOLS = 8
+MAX_QUESTION_CHARS = 300  # 말로 묻기(F-25) 질문 길이 한도(글자)
 
 # pydantic 기본 오류(형식·종류가 틀림)를 항목별 한국어로 바꿀 때 쓴다
 FIELD_MESSAGES = {
@@ -437,6 +438,13 @@ class StrategyResponse(BaseModel):
     params: StrategyRequest
     result: StrategyResultOut | None
     errors: list[SymbolError]
+
+
+class AskStatusResponse(BaseModel):
+    """GET /api/ask: 말로 묻기(F-25)를 쓸 수 있나. 상세 설계 4절."""
+
+    available: bool  # 서버를 켤 때 Claude API 자격 증명을 찾았나 (맞는 키인지는 아직 모른다)
+    max_chars: int  # 질문 길이 한도(글자)
 
 
 class SearchHitOut(BaseModel):

@@ -20,10 +20,11 @@ import time
 import urllib.request
 import webbrowser
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Final
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -31,11 +32,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from src import engine
+from src import ask, engine
 from src.market import Market, MarketError, PriceHistory
 from src.schemas import (
     FIELD_MESSAGES,
+    MAX_QUESTION_CHARS,
     AnalysisOut,
+    AskStatusResponse,
     BacktestRequest,
     BacktestResponse,
     BaseMissingOut,
@@ -74,6 +77,11 @@ APP_DIR_NAME = "stock-backtesting"  # exe의 캐시 폴더 이름 (%LOCALAPPDATA
 DEFAULT_PORT = 8010
 PORT_TRIES = 10  # 브라우저를 여는 실행이 해 보는 포트 수 (8010~8019)
 KST = timezone(timedelta(hours=9))  # "오늘"은 한국 날짜로 본다
+LOG_FORMAT: Final = (
+    "%(asctime)s %(levelname)s %(name)s: %(message)s"  # exe 빌드 뒤 확인이 이 모양을 읽는다
+)
+DEFAULT_ASK_MODEL: Final = "claude-opus-5-5"  # 말로 묻기(F-25)의 Claude 모델. 환경변수 ASK_MODEL
+DEFAULT_ASK_DAILY_LIMIT: Final = 50  # 말로 묻기 하루 질문 수(회). 환경변수 ASK_DAILY_LIMIT
 
 _SOURCE_DIR = Path(__file__).resolve().parent.parent  # 소스로 켰을 때의 저장소 폴더
 
@@ -138,19 +146,30 @@ class Settings:
     data_dir: Path | None = None  # DATA_DIR. None이면 실행 방식에 따른 기본 자리
     port_explicit: bool = False  # PORT를 직접 줬나. 줬으면 다른 포트로 넘어가지 않는다
     local_appdata: Path | None = None  # LOCALAPPDATA. exe의 기본 캐시 자리
+    ask_model: str = DEFAULT_ASK_MODEL  # 말로 묻기의 Claude 모델 ID. ASK_MODEL
+    ask_daily_limit: int = DEFAULT_ASK_DAILY_LIMIT  # 말로 묻기 하루 질문 수, 1 이상
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Settings":
-        """환경변수에서 설정을 읽는다. PORT가 1~65535 숫자가 아니면 ValueError."""
+        """환경변수에서 설정을 읽는다.
+
+        PORT가 1~65535 숫자가 아니거나 ASK_DAILY_LIMIT가 1 이상의 정수가 아니면 ValueError.
+        ASK_MODEL은 앞뒤 공백을 빼고, 빈 글이면 기본 모델이다.
+        """
         port_text = env.get("PORT", str(DEFAULT_PORT))
         if not port_text.isdecimal() or not 0 < int(port_text) < 65536:
             raise ValueError(f"PORT는 1~65535 사이 숫자여야 합니다: {port_text!r}")
+        limit_text = env.get("ASK_DAILY_LIMIT", str(DEFAULT_ASK_DAILY_LIMIT))
+        if not limit_text.isdecimal() or int(limit_text) < 1:
+            raise ValueError(f"ASK_DAILY_LIMIT는 1 이상의 정수여야 합니다: {limit_text!r}")
         return cls(
             host=env.get("HOST", "127.0.0.1"),
             port=int(port_text),
             data_dir=_env_path(env.get("DATA_DIR")),
             port_explicit="PORT" in env,
             local_appdata=_env_path(env.get("LOCALAPPDATA")),
+            ask_model=env.get("ASK_MODEL", "").strip() or DEFAULT_ASK_MODEL,
+            ask_daily_limit=int(limit_text),
         )
 
     def resolved_data_dir(self) -> Path:
@@ -820,18 +839,28 @@ def create_app(
     settings: Settings | None = None,
     market: Market | None = None,
     today: Callable[[], date] = today_kst,
+    asker: ask.Asker | None = None,
 ) -> FastAPI:
-    """API 라우트를 먼저 두고, 남은 경로는 web/ 정적 파일로 넘긴다. 테스트는 market과 today를 넣는다."""
+    """API 라우트를 먼저 두고, 남은 경로는 web/ 정적 파일로 넘긴다.
+
+    테스트는 market, today, asker를 넣는다. 넣지 않은 market·asker는 켤 때(lifespan) 만들고 끌 때 닫는다.
+    """
     settings = settings or Settings.from_env(os.environ)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if market is not None:
-            app.state.market = market
-            yield
-            return
-        async with httpx.AsyncClient() as client:
-            app.state.market = Market(settings.resolved_data_dir(), client)
+        async with AsyncExitStack() as stack:  # 만든 것을 거꾸로 닫는다
+            if market is not None:
+                app.state.market = market
+            else:
+                client = await stack.enter_async_context(httpx.AsyncClient())
+                app.state.market = Market(settings.resolved_data_dir(), client)
+            if asker is not None:
+                app.state.asker = asker
+            else:
+                own = ask.connect(settings.ask_model)  # 요청은 보내지 않는다
+                stack.push_async_callback(own.aclose)
+                app.state.asker = own
             yield
 
     app = FastAPI(title=APP_TITLE, version="0.1.0", lifespan=lifespan)
@@ -880,6 +909,11 @@ def create_app(
             time.monotonic() - started,
         )
         return response
+
+    @app.get("/api/ask")
+    async def ask_status() -> AskStatusResponse:
+        # 요청마다 읽는다. 자격 증명은 켤 때 한 번 찾았다 (상세 설계 4절)
+        return AskStatusResponse(available=app.state.asker.available, max_chars=MAX_QUESTION_CHARS)
 
     @app.get("/api/search")
     async def search(q: str = Query("", max_length=50)) -> list[SearchHitOut]:
@@ -1045,9 +1079,7 @@ def main(argv: Sequence[str]) -> int:
     """
     import uvicorn
 
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     settings = Settings.from_env(os.environ)
     if not wants_browser(argv, frozen=_is_frozen()):
         uvicorn.run(create_app(settings), host=settings.host, port=settings.port)

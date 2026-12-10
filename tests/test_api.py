@@ -26,6 +26,7 @@ from tests.helpers import (
     LATE_FX_FIRST_DAY,
     LATE_FX_NULL_ANCHORS,
     MONTH_END_CASES,
+    FakeAsker,
     FakeYahoo,
     inverted_fx_payload,
     load_expected,
@@ -59,26 +60,39 @@ class Clock:
 
 
 class Api:
-    """테스트용 서버 하나: TestClient, 가짜 Yahoo, 시계."""
+    """테스트용 서버 하나: TestClient, 가짜 Yahoo, 시계, 가짜 Asker."""
 
-    def __init__(self, client: TestClient, yahoo: FakeYahoo, clock: Clock) -> None:
-        self.client, self.yahoo, self.clock = client, yahoo, clock
+    def __init__(
+        self, client: TestClient, yahoo: FakeYahoo, clock: Clock, asker: FakeAsker
+    ) -> None:
+        self.client, self.yahoo, self.clock, self.asker = client, yahoo, clock, asker
 
 
 @contextmanager
-def _serve(data_dir: Path) -> Iterator[Api]:
-    """서버 하나를 띄운다: 캐시는 data_dir, Yahoo는 가짜, 시계는 고정, 오늘은 TODAY.
-
-    나갈 때 httpx 클라이언트를 닫는다. api(테스트마다)와 9-8 응답 fixture(모듈에 하나)가 같이 쓴다."""
+def _fake_market(data_dir: Path) -> Iterator[tuple[Market, FakeYahoo, Clock]]:
+    """가짜 Yahoo를 물린 Market: 캐시는 data_dir, 시계는 고정. 나갈 때 httpx 클라이언트를 닫는다."""
     yahoo, clock = FakeYahoo(), Clock()
     client = httpx.AsyncClient(transport=httpx.MockTransport(yahoo))
-    market = Market(data_dir, client, clock=clock)
-    server = create_app(Settings(data_dir=data_dir), market=market, today=lambda: TODAY)
     try:
-        with TestClient(server) as test_client:
-            yield Api(test_client, yahoo, clock)
+        yield Market(data_dir, client, clock=clock), yahoo, clock
     finally:
         asyncio.run(client.aclose())
+
+
+@contextmanager
+def _serve(data_dir: Path, asker: FakeAsker | None = None) -> Iterator[Api]:
+    """서버 하나를 띄운다: 캐시는 data_dir, Yahoo는 가짜, 시계는 고정, 오늘은 TODAY, 말로 묻기는 가짜.
+
+    asker를 주지 않으면 FakeAsker()를 넣어 Claude SDK에 닿지 않는다 (이슈 #117 설계 메모 5절).
+    api(테스트마다)와 9-8 응답 fixture(모듈에 하나)가 같이 쓴다. 모듈 범위 fixture에는 conftest의
+    자격 증명 격리가 아직 걸려 있지 않아서 asker를 꼭 주입해야 한다."""
+    fake = asker if asker is not None else FakeAsker()
+    with _fake_market(data_dir) as (market, yahoo, clock):
+        server = create_app(
+            Settings(data_dir=data_dir), market=market, today=lambda: TODAY, asker=fake
+        )
+        with TestClient(server) as test_client:
+            yield Api(test_client, yahoo, clock, fake)
 
 
 @pytest.fixture
@@ -153,6 +167,103 @@ def test_unknown_api_path_returns_404() -> None:
 def test_openapi_docs_page_is_served() -> None:
     with TestClient(app) as client:
         assert client.get("/docs").status_code == 200
+
+
+# ---------- GET /api/ask: 말로 묻기를 쓸 수 있나 (F-25, 이슈 #117) ----------
+
+
+@contextmanager
+def _serve_finding_credentials(data_dir: Path) -> Iterator[TestClient]:
+    """asker를 주지 않은 서버: 켤 때 앱이 환경에서 Claude API 자격 증명을 찾는다.
+
+    이 PC의 자격 증명은 conftest가 가린다. Yahoo는 가짜라 Claude 쪽만 진짜 길을 탄다."""
+    with _fake_market(data_dir) as (market, _, _):
+        server = create_app(Settings(data_dir=data_dir), market=market, today=lambda: TODAY)
+        with TestClient(server) as client:
+            yield client
+
+
+def test_ask_status_without_credentials_is_unavailable_and_other_routes_work(
+    tmp_path: Path, outbound: list[str]
+) -> None:
+    """완료 기준: 자격 증명이 없어도 서버가 켜지고 말로 묻기만 꺼진다."""
+    with _serve_finding_credentials(tmp_path) as client:
+        status = client.get("/api/ask")
+        health = client.get("/healthz")
+        invalid = client.post("/api/backtest", json={})
+    assert status.status_code == 200
+    assert status.json() == {"available": False, "max_chars": 300}
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+    assert invalid.status_code == 422
+    assert outbound == []
+
+
+def test_ask_status_with_bad_base_url_is_unavailable_and_other_routes_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outbound: list[str]
+) -> None:
+    """F-25: 잘못된 ANTHROPIC_BASE_URL(SDK 생성자가 httpx2.InvalidURL)이어도 서버는 켜지고 말로 묻기만 꺼진다."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://[::1")
+    with _serve_finding_credentials(tmp_path) as client:
+        status = client.get("/api/ask")
+        health = client.get("/healthz")
+        invalid = client.post("/api/backtest", json={})
+    assert status.status_code == 200
+    assert status.json() == {"available": False, "max_chars": 300}
+    assert health.status_code == 200
+    assert invalid.status_code == 422
+    assert outbound == []
+
+
+def test_ask_status_with_only_fake_api_key_is_available_without_outbound_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outbound: list[str]
+) -> None:
+    """완료 기준: 가짜 키 하나만 있어도 "찾았다"이고, 맞는 키인지 묻는 요청은 보내지 않는다."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    with _serve_finding_credentials(tmp_path) as client:
+        status = client.get("/api/ask")
+    assert status.status_code == 200
+    assert status.json() == {"available": True, "max_chars": 300}
+    assert outbound == []
+
+
+@pytest.mark.parametrize("available", [True, False], ids=["available", "unavailable"])
+def test_ask_status_with_fake_asker_returns_its_availability(
+    tmp_path: Path, available: bool
+) -> None:
+    with _serve(tmp_path, asker=FakeAsker(available=available)) as server:
+        status = server.client.get("/api/ask")
+    assert status.status_code == 200
+    assert status.json() == {"available": available, "max_chars": 300}
+
+
+def test_ask_status_reads_fake_asker_on_every_request(api: Api) -> None:
+    """main은 켤 때 값을 붙잡지 않고 요청마다 asker.available을 읽는다."""
+    seen: list[bool] = []
+    for available in (True, False, True):
+        api.asker.available = available
+        seen.append(api.client.get("/api/ask").json()["available"])
+    assert seen == [True, False, True]
+
+
+def test_ask_status_response_has_only_available_and_max_chars_from_schemas(api: Api) -> None:
+    body = api.client.get("/api/ask").json()
+    assert sorted(body) == ["available", "max_chars"]
+    assert body["max_chars"] == schemas.MAX_QUESTION_CHARS == 300
+    assert api.yahoo.calls == []
+
+
+def test_openapi_ask_status_returns_ask_status_response_model(api: Api) -> None:
+    openapi = api.client.get("/openapi.json").json()
+    response = openapi["paths"]["/api/ask"]["get"]["responses"]["200"]
+    schema = response["content"]["application/json"]["schema"]
+    assert schema == {"$ref": "#/components/schemas/AskStatusResponse"}
+    fields = openapi["components"]["schemas"]["AskStatusResponse"]["properties"]
+    assert {name: field["type"] for name, field in fields.items()} == {
+        "available": "boolean",
+        "max_chars": "integer",
+    }
 
 
 # ---------- POST /api/backtest ----------

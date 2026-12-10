@@ -1,13 +1,19 @@
-"""말로 묻기의 순수 부분(src/ask.py)을 확인한다: 모델 출력 → 조건, 출력 스키마, 하루 한도.
+"""말로 묻기(src/ask.py)를 확인한다: 모델 출력 → 조건, 출력 스키마, 하루 한도, Claude API 연결 준비.
 
-기댓값은 상세 설계 7절과 이슈 #116 설계 메모의 표에서 옮겼다. 모델 출력은 손으로 만든 dict이고,
-네트워크·SDK·현재 시각을 쓰지 않는다.
+기댓값은 상세 설계 7절과 이슈 #116·#117 설계 메모의 표에서 옮겼다. 모델 출력은 손으로 만든 dict이고,
+현재 시각을 쓰지 않는다. Claude API 연결(connect)은 진짜 SDK로 만들되 conftest가 이 PC의 자격 증명을
+가리고, outbound fixture로 바깥 요청이 없음을 본다. 실제 Claude 호출은 하지 않는다.
 """
 
 import ast
+import asyncio
 import json
+import logging
+import os
+import socket
+import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import FrozenInstanceError, fields
 from datetime import date
 from pathlib import Path
@@ -15,7 +21,7 @@ from typing import Any, get_args
 
 import pytest
 
-from src import market, schemas
+from src import ask, market, schemas
 from src.ask import (
     MAX_CANDIDATES,
     OUTPUT_SCHEMA,
@@ -32,9 +38,10 @@ from src.ask import (
     Rule,
     parse_output,
 )
-from tests.helpers import ask_output, ask_symbols
+from tests.helpers import PROFILE_HOME_ENV, ask_output, ask_symbols
 
-ASK_PY = Path(__file__).resolve().parents[1] / "src" / "ask.py"
+ROOT = Path(__file__).resolve().parents[1]
+ASK_PY = ROOT / "src" / "ask.py"
 TODAY = date(2026, 12, 10)
 TOMORROW = date(2026, 12, 11)
 YESTERDAY = date(2026, 12, 9)
@@ -979,18 +986,431 @@ def test_ask_error_given_message_replaces_default_text() -> None:
     assert (error.kind, str(error)) == ("not_understood", "다른 문구")
 
 
+# ---------- Claude API 연결: connect, ClaudeAsker (이슈 #117) ----------
+
+MODEL = "claude-model-for-test"  # 로그에 이 값이 그대로 나와야 한다 (기본값과 다른 글)
+FOUND_LOG = f"말로 묻기: Claude API 자격 증명을 찾았습니다 (모델 {MODEL})"
+NOT_FOUND_LOG = "말로 묻기를 끕니다: Claude API 자격 증명을 찾지 못했습니다"
+EMPTY_DIR = "<빈 폴더>"  # 환경변수 값 자리표시: 테스트의 빈 임시 폴더 경로로 바뀐다
+LOGIN_PROFILE = json.dumps({"authentication": {"type": "user_oauth"}})  # credentials 파일은 없음
+BROKEN_PROFILE = "{not json"
+# 로그에 나오면 안 되는 가짜 비밀값. 눈에 띄게 공통 표시를 넣어 caplog 전체에서 한 번에 찾는다
+SECRET_MARK = "DO-NOT-LOG"
+FAKE_KEY = f"sk-ant-FAKE-{SECRET_MARK}-api-key"
+FAKE_TOKEN = f"sk-ant-FAKE-{SECRET_MARK}-auth-token"
+FAKE_IDENTITY = f"FAKE-{SECRET_MARK}-identity-token"
+FEDERATION = {"ANTHROPIC_FEDERATION_RULE_ID": "rule", "ANTHROPIC_ORGANIZATION_ID": "org"}
+BAD_BASE_URL = "http://[::1"  # 포트 자리가 깨진 주소. SDK 생성자가 AnthropicError가 아닌 httpx2.InvalidURL을 던진다
+
+# connect 환경별 (설계 메모 2절 표): (더할 환경변수, SDK가 스스로 찾는 configs/default.json 내용,
+# available, src.ask 로그 한 줄의 수준). 자격 증명이 없는 바탕은 conftest가 만든다
+CONNECT_CASES: list[tuple[dict[str, str], str | None, bool, int]] = [
+    ({}, None, False, logging.INFO),
+    ({"ANTHROPIC_API_KEY": "test"}, None, True, logging.INFO),
+    ({"ANTHROPIC_API_KEY": ""}, None, False, logging.INFO),
+    ({"ANTHROPIC_AUTH_TOKEN": "test"}, None, True, logging.INFO),
+    ({}, LOGIN_PROFILE, True, logging.INFO),
+    ({"ANTHROPIC_PROFILE": "typo"}, None, False, logging.WARNING),
+    ({"ANTHROPIC_CONFIG_DIR": EMPTY_DIR}, None, False, logging.WARNING),
+    ({}, BROKEN_PROFILE, False, logging.INFO),
+    ({"ANTHROPIC_BASE_URL": BAD_BASE_URL}, None, False, logging.WARNING),
+    (
+        {"ANTHROPIC_API_KEY": "test", "ANTHROPIC_BASE_URL": BAD_BASE_URL},
+        None,
+        False,
+        logging.WARNING,
+    ),
+]
+CONNECT_IDS = [
+    "nothing",
+    "api-key",
+    "empty-api-key",
+    "auth-token",
+    "login-profile",
+    "profile-typo-warns",
+    "config-dir-empty-folder-warns",
+    "broken-auto-discovered-profile",
+    "bad-base-url-warns",
+    "api-key-with-bad-base-url-warns",
+]
+
+# 가짜 비밀값을 둔 환경: (환경변수, available). 뒤의 셋은 생성자가 실패하는 길이다
+SECRET_CASES: list[tuple[dict[str, str], bool]] = [
+    ({"ANTHROPIC_API_KEY": FAKE_KEY}, True),
+    ({"ANTHROPIC_AUTH_TOKEN": FAKE_TOKEN}, True),
+    ({"ANTHROPIC_API_KEY": FAKE_KEY, "ANTHROPIC_AUTH_TOKEN": FAKE_TOKEN}, True),
+    ({"ANTHROPIC_API_KEY": FAKE_KEY, "ANTHROPIC_CONFIG_DIR": EMPTY_DIR}, True),
+    ({**FEDERATION, "ANTHROPIC_IDENTITY_TOKEN": FAKE_IDENTITY}, True),
+    ({"ANTHROPIC_PROFILE": "typo", "ANTHROPIC_IDENTITY_TOKEN": FAKE_IDENTITY}, False),
+    (
+        {
+            **FEDERATION,
+            "ANTHROPIC_IDENTITY_TOKEN": FAKE_IDENTITY,
+            "ANTHROPIC_BASE_URL": "http://example.invalid",
+        },
+        False,
+    ),
+    # 주소의 사용자 정보 자리에 둔 키도 경고에 섞이지 않는다 (httpx2.InvalidURL의 메시지)
+    ({"ANTHROPIC_API_KEY": FAKE_KEY, "ANTHROPIC_BASE_URL": f"http://user:{FAKE_KEY}@[::1"}, False),
+]
+SECRET_IDS = [
+    "api-key",
+    "auth-token",
+    "api-key-and-auth-token",
+    "api-key-shadows-config-dir",
+    "federation-identity-token",
+    "fails-profile-typo-with-identity-token",
+    "fails-federation-over-http-with-identity-token",
+    "fails-bad-base-url-with-key-in-userinfo",
+]
+
+
+def _write_profile(home: Path, text: str) -> None:
+    """SDK가 스스로 찾는 자리(home 아래)에 로그인 프로필 설정 configs/default.json을 쓴다.
+
+    Windows는 %APPDATA%/Anthropic, 그 밖은 ~/.config/anthropic이다. Unix에서 SDK는 그룹·남이 쓸 수 있는
+    파일을 거부하니 권한을 좁혀 둔다."""
+    folder = home / "Anthropic" if sys.platform == "win32" else home / ".config" / "anthropic"
+    config = folder / "configs" / "default.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(text, encoding="utf-8")
+    config.chmod(0o600)
+
+
+def _set_claude_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env: dict[str, str], profile: str | None
+) -> None:
+    """conftest가 가린 환경 위에 env를 더한다. profile이 있으면 그 내용의 프로필을 둔 폴더로 돌린다."""
+    for name, value in env.items():
+        if value == EMPTY_DIR:
+            folder = tmp_path / "empty-config-dir"
+            folder.mkdir(exist_ok=True)
+            value = str(folder)
+        monkeypatch.setenv(name, value)
+    if profile is not None:
+        home = tmp_path / "home"
+        _write_profile(home, profile)
+        monkeypatch.setenv(PROFILE_HOME_ENV, str(home))
+
+
+def _close(asker: "ask.ClaudeAsker") -> None:
+    """ClaudeAsker.aclose()를 이벤트 루프 하나에서 기다린다."""
+    asyncio.run(asker.aclose())
+
+
+def _ask_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """src.ask가 남긴 로그. SDK가 남기는 경고(키가 프로필을 가린다 등)는 세지 않는다."""
+    return [record for record in caplog.records if record.name == "src.ask"]
+
+
+@pytest.mark.parametrize(("env", "profile", "available", "level"), CONNECT_CASES, ids=CONNECT_IDS)
+def test_connect_by_environment_returns_claude_asker_with_availability_without_outbound_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    outbound: list[str],
+    env: dict[str, str],
+    profile: str | None,
+    available: bool,
+    level: int,
+) -> None:
+    """설계 메모 2절: 자격 증명을 "찾았나"만 본다. 설정이 깨져도 예외 없이 available이 False다."""
+    _set_claude_env(monkeypatch, tmp_path, env, profile)
+    asker = ask.connect(MODEL)
+    try:
+        assert isinstance(asker, ask.ClaudeAsker)
+        assert asker.available is available
+    finally:
+        _close(asker)
+    assert outbound == []
+
+
+@pytest.mark.parametrize(("env", "profile", "available", "level"), CONNECT_CASES, ids=CONNECT_IDS)
+def test_connect_by_environment_logs_one_line_at_level(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    env: dict[str, str],
+    profile: str | None,
+    available: bool,
+    level: int,
+) -> None:
+    """켤 때 한 줄: 찾았거나 못 찾았으면 INFO, 설정을 읽지 못해 생성자가 실패했으면 WARNING."""
+    _set_claude_env(monkeypatch, tmp_path, env, profile)
+    caplog.set_level(logging.DEBUG)
+    _close(ask.connect(MODEL))
+    assert [logging.getLevelName(r.levelno) for r in _ask_records(caplog)] == [
+        logging.getLevelName(level)
+    ]
+
+
+def test_connect_with_credentials_logs_info_with_model_name(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    caplog.set_level(logging.DEBUG)
+    _close(ask.connect(MODEL))
+    assert [(r.levelno, r.getMessage()) for r in _ask_records(caplog)] == [
+        (logging.INFO, FOUND_LOG)
+    ]
+
+
+def test_connect_without_credentials_logs_info_that_ask_is_off(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    _close(ask.connect(MODEL))
+    assert [(r.levelno, r.getMessage()) for r in _ask_records(caplog)] == [
+        (logging.INFO, NOT_FOUND_LOG)
+    ]
+
+
+def test_connect_with_broken_profile_setting_logs_one_warning_with_error_type_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """생성자가 던진 CredentialsError(AnthropicError)를 잡고, 형 이름과 SDK 메시지를 한 줄로 남긴다."""
+    monkeypatch.setenv("ANTHROPIC_PROFILE", "typo")
+    caplog.set_level(logging.DEBUG)
+    asker = ask.connect(MODEL)
+    _close(asker)
+    records = _ask_records(caplog)
+    assert asker.available is False
+    assert [r.levelno for r in records] == [logging.WARNING]
+    message = records[0].getMessage()
+    assert "CredentialsError" in message
+    assert "typo" in message  # SDK 메시지의 프로필 이름
+    assert records[0].exc_info is None
+
+
+def test_connect_with_bad_base_url_logs_one_warning_with_error_type_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, outbound: list[str]
+) -> None:
+    """F-25: 말로 묻기 설정이 깨져도 서버는 켜진다. AnthropicError가 아닌 생성자 예외도 잡아 끈다 (PR #122 리뷰)."""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", BAD_BASE_URL)
+    caplog.set_level(logging.DEBUG)
+    asker = ask.connect(MODEL)
+    _close(asker)
+    records = _ask_records(caplog)
+    assert asker.available is False
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert "InvalidURL" in records[0].getMessage()
+    assert records[0].exc_info is None
+    assert outbound == []
+
+
+def test_connect_with_import_error_in_constructor_raises_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SDK 일부가 빠진 것(exe)은 잡지 않는다. 빌드 뒤 확인이 서버가 켜지지 않는 것으로 잡는다."""
+    import anthropic
+
+    def missing(*_: object, **__: object) -> None:
+        raise ImportError("빠진 모듈")
+
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", missing)
+    with pytest.raises(ImportError, match="빠진 모듈"):
+        ask.connect(MODEL)
+
+
+@pytest.mark.parametrize(("env", "available"), SECRET_CASES, ids=SECRET_IDS)
+def test_connect_with_fake_secrets_in_env_never_logs_them(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    outbound: list[str],
+    env: dict[str, str],
+    available: bool,
+) -> None:
+    """키·토큰·identity token 값은 성공 길에서도 실패 길에서도 어떤 로그(SDK 것 포함)에도 없다."""
+    _set_claude_env(monkeypatch, tmp_path, env, None)
+    caplog.set_level(logging.DEBUG)
+    asker = ask.connect(MODEL)
+    try:
+        assert asker.available is available
+    finally:
+        _close(asker)
+    want = logging.INFO if available else logging.WARNING
+    assert [r.levelno for r in _ask_records(caplog)] == [want]
+    assert SECRET_MARK not in caplog.text
+    assert outbound == []
+
+
+def test_claude_asker_without_client_is_unavailable() -> None:
+    assert ask.ClaudeAsker(None, MODEL).available is False
+
+
+def test_claude_asker_aclose_without_client_does_nothing() -> None:
+    """생성에 실패해 클라이언트가 없는 것도 끌 때 닫을 수 있다 (예외 없음)."""
+    asker = ask.ClaudeAsker(None, MODEL)
+    _close(asker)
+    _close(asker)
+    assert asker.available is False
+
+
+@pytest.mark.parametrize(
+    ("api_key", "auth_token", "available"),
+    [("test", None, True), (None, "test", True), (None, None, False)],
+    ids=["api-key", "auth-token", "none"],
+)
+def test_claude_asker_by_client_credentials_reports_availability(
+    outbound: list[str], api_key: str | None, auth_token: str | None, available: bool
+) -> None:
+    """클라이언트를 받아 쥔다 (#118의 이음매). 자격 증명이 없으면 클라이언트가 있어도 False다."""
+    import anthropic
+
+    client = anthropic.AsyncAnthropic(api_key=api_key, auth_token=auth_token, max_retries=0)
+    asker = ask.ClaudeAsker(client, MODEL)
+    try:
+        assert asker.available is available
+    finally:
+        _close(asker)
+    assert outbound == []
+
+
+def test_claude_asker_aclose_closes_held_sdk_client() -> None:
+    import anthropic
+
+    client = anthropic.AsyncAnthropic(api_key="test", max_retries=0)
+    asker = ask.ClaudeAsker(client, MODEL)
+    assert client.is_closed() is False
+    _close(asker)
+    assert client.is_closed() is True
+
+
+# ---------- 테스트 격리 (tests/conftest.py, 이슈 #117 설계 메모 5절) ----------
+
+
+def test_conftest_isolation_hides_anthropic_env_and_points_profile_home_to_empty_temp(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """이 PC의 키·로그인 프로필은 모든 테스트에서 보이지 않는다 (세션의 ANTHROPIC_BASE_URL 같은 것도)."""
+    assert [name for name in os.environ if name.upper().startswith("ANTHROPIC_")] == []
+    home = Path(os.environ[PROFILE_HOME_ENV])
+    assert tmp_path_factory.getbasetemp() in home.parents
+    assert not (home / "Anthropic").exists()
+    assert not (home / ".config" / "anthropic").exists()
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"], ids=["async-client", "sync-client"])
+def test_outbound_guard_with_real_sdk_request_records_and_blocks_it(
+    outbound: list[str], kind: str
+) -> None:
+    """양성 대조: 가드가 헛돌지 않는다. SDK가 전송 층을 바꾸면 여기서 깨진다 (패킷은 나가지 않는다)."""
+    import anthropic
+
+    request: dict[str, Any] = {
+        "model": MODEL,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    async def send() -> None:
+        client = anthropic.AsyncAnthropic(api_key="test", max_retries=0)
+        try:
+            await client.messages.create(**request)
+        finally:
+            await client.close()
+
+    def call_async() -> None:
+        asyncio.run(send())
+
+    def call_sync() -> None:
+        with anthropic.Anthropic(api_key="test", max_retries=0) as client:
+            client.messages.create(**request)
+
+    call = call_async if kind == "async" else call_sync
+    with pytest.raises(anthropic.APIConnectionError):
+        call()
+    assert outbound == ["POST api.anthropic.com/v1/messages"]
+
+
+def test_outbound_guard_with_dns_lookup_records_and_blocks_it(outbound: list[str]) -> None:
+    with pytest.raises(OSError, match="바깥으로 나가지 않는다"):
+        socket.getaddrinfo("api.anthropic.com", 443)
+    assert outbound == ["getaddrinfo api.anthropic.com"]
+
+
 # ---------- 모듈 경계 ----------
 
+SRC = ROOT / "src"
 
-def test_ask_imports_only_standard_library() -> None:
-    """이슈 #116 완료 기준: ask.py에 httpx·fastapi·pydantic·anthropic·src.* import가 없다.
 
-    이 이슈에서는 표준 라이브러리만 쓴다. anthropic SDK는 #117에서 들어오고 그때 이 테스트를 고친다."""
-    tree = ast.parse(ASK_PY.read_text(encoding="utf-8"))
-    modules: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            modules |= {alias.name.split(".")[0] for alias in node.names}
-        elif isinstance(node, ast.ImportFrom):
-            modules.add("." if node.level else (node.module or "").split(".")[0])
+def _top_names(node: ast.Import | ast.ImportFrom) -> set[str]:
+    """import한 맨 위 패키지 이름. 상대 import는 "."."""
+    if isinstance(node, ast.Import):
+        return {alias.name.split(".")[0] for alias in node.names}
+    return {"." if node.level else (node.module or "").split(".")[0]}
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    """`if TYPE_CHECKING:`이나 `if typing.TYPE_CHECKING:`."""
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+
+
+def _imports(nodes: Iterable[ast.AST], *, at_import_time: bool) -> set[str]:
+    """nodes 아래 import의 맨 위 이름. at_import_time이면 모듈을 불러올 때 도는 것만 센다.
+
+    그때는 함수 몸통과 `if TYPE_CHECKING:` 블록(else 쪽은 센다)을 뺀다."""
+    found: set[str] = set()
+    pending = list(nodes)
+    while pending:
+        node = pending.pop()
+        if at_import_time and isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if at_import_time and isinstance(node, ast.If) and _is_type_checking(node.test):
+            pending.extend(node.orelse)
+            continue
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            found |= _top_names(node)
+        pending.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _ask_tree() -> ast.Module:
+    return ast.parse(ASK_PY.read_text(encoding="utf-8"))
+
+
+def test_ask_module_level_imports_only_standard_library() -> None:
+    """불러올 때 도는 import는 표준 라이브러리뿐이다. SDK는 connect 안과 TYPE_CHECKING 블록에서만 부른다.
+
+    import가 약 1.6초라 `import src.ask`·`import src.main`이 SDK를 올리지 않게 한다 (설계 메모 3절)."""
+    modules = _imports(_ask_tree().body, at_import_time=True)
     assert modules <= sys.stdlib_module_names, sorted(modules - sys.stdlib_module_names)
+
+
+def test_ask_only_third_party_import_is_anthropic() -> None:
+    """함수 안까지 모두 봐도 표준 라이브러리가 아닌 것은 anthropic 하나다 (httpx·fastapi·pydantic·src.* 없음)."""
+    modules = _imports([_ask_tree()], at_import_time=False)
+    assert sorted(modules - sys.stdlib_module_names) == ["anthropic"]
+
+
+def test_importing_ask_and_main_does_not_load_the_sdk() -> None:
+    """다른 테스트가 이미 SDK를 올렸을 수 있어 새 프로세스에서 본다. main은 모듈 끝에서 앱을 만든다."""
+    code = (
+        "import json, sys\n"
+        "import src.ask, src.main\n"
+        "print(json.dumps([m for m in ('anthropic', 'httpx2') if m in sys.modules]))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == []
+
+
+def test_only_ask_module_mentions_anthropic() -> None:
+    """완료 기준 `grep -rn "anthropic" src/ --include=*.py -l`의 결과가 src/ask.py 하나다.
+
+    main.py·schemas.py는 주석과 docstring에도 소문자 anthropic을 쓰지 않는다."""
+    mentions = sorted(
+        path.relative_to(SRC).as_posix()
+        for path in SRC.rglob("*.py")
+        if "anthropic" in path.read_text(encoding="utf-8")
+    )
+    assert mentions == ["ask.py"]
