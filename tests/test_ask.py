@@ -563,6 +563,17 @@ SYMBOL_LISTS: dict[str, tuple[list[Any], list[tuple[str | None, str]], bool]] = 
         [(None, "에코프로비엠")],
         False,
     ),
+    # 코드가 없는 후보의 asked는 질문 글과 대조할 때처럼 공백을 빼고 대소문자를 무시해 견준다
+    "no-code-asked-space-differs-keeps-first": (
+        [NO_CODE_SAMSUNG, {"code": None, "asked": "삼성전자"}],
+        [(None, "삼성 전자")],
+        False,
+    ),
+    "no-code-asked-case-differs-keeps-first": (
+        [{"code": None, "asked": "qqq"}, {"code": None, "asked": "QQQ"}],
+        [(None, "qqq")],
+        False,
+    ),
     "no-code-different-asked-keeps-both": (
         [NO_CODE_ECO, NO_CODE_SAMSUNG],
         [(None, "에코프로비엠"), (None, "삼성 전자")],

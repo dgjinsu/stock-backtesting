@@ -186,7 +186,7 @@ class _Dropped:
 
 
 def _squash(text: str) -> str:
-    """공백을 빼고 대소문자를 없앤 글. asked가 질문 글 안에 있는지 볼 때 쓴다."""
+    """공백을 빼고 대소문자를 없앤 글. asked가 질문 글 안에 있는지, 두 asked가 같은지 볼 때 쓴다."""
     return "".join(text.split()).casefold()
 
 
@@ -341,8 +341,9 @@ def _symbols(value: object, question: str, dropped: _Dropped) -> tuple[AskSymbol
     seen: set[str] = set()
     kept: list[AskSymbol] = []
     for symbol in _candidates(value, question, dropped):
-        # 코드에는 공백이 없으니, 코드가 없는 후보의 열쇠는 공백으로 시작해 코드와 겹치지 않는다
-        key = symbol.code if symbol.code is not None else f" {symbol.asked.casefold()}"
+        # 코드가 없는 후보는 asked로 견준다 (질문 글과 대조할 때처럼 공백을 빼고 대소문자 무시).
+        # 코드에는 공백이 없으니, 열쇠를 공백으로 시작하게 해서 코드와 겹치지 않게 한다
+        key = symbol.code if symbol.code is not None else f" {_squash(symbol.asked)}"
         if key in seen:
             continue
         seen.add(key)
