@@ -6,7 +6,7 @@ body:
     id: step
     attributes:
       label: 단계
-      description: docs/5_개발계획.md의 단계 번호와 이름 (0~14)
+      description: docs/5_개발계획.md의 단계 번호와 이름 (0~15)
       placeholder: "3. 계산 엔진"
     validations:
       required: true
