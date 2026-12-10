@@ -2785,9 +2785,23 @@ select.field,
   align-items: center;
   gap: 6px 12px;
 }
-/* 계산 중에는 범례 두 줄(32px 버튼 두 줄과 틈) 자리를 비워 두어, 그린 뒤 칸이 덜 밀리게 한다 */
+/* 계산 중에는 범례 두 줄(32px 버튼 두 줄과 틈) 자리를 비워 두어, 아래 그래프 자리와 함께 그린 뒤
+   칸이 밀리지 않게 한다 (한 칸만 계산되면 범례가 한 줄이라 그만큼 올라간다) */
 .compare-chart .box-body[aria-busy="true"] .compare-legends {
   min-height: calc(2 * 32px + 6px);
+}
+/* 그래프 자리 340px에 그래프와 그 아래 안내를 함께 둔다. 안내는 서버가 점을 줄였는지에 따라 있거나
+   없어서, 자리 밖에 두면 그린 뒤 두 칸이 그만큼 밀린다. 안내가 있으면 그만큼 그래프가 낮아진다 (d101) */
+.compare-plot {
+  height: 340px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.compare-plot > .chart-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  height: auto;
 }
 .compare-legend-row {
   display: contents;

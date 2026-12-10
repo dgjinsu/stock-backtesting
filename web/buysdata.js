@@ -481,7 +481,8 @@ export function csvName(data, options) {
 /**
  * CSV 파일 { name, text }. options는 { scope: "all" | "one", symbol, invest, daily, header }다.
  * 날마다 평가금을 켰으면 daily({ [종목]: daily })를 줘야 한다 (블록이 조용히 빠진 파일을 만들지 않는다).
- * 지금 종목만이면 이름과 조건 한 줄도 그 종목 하나로 쓴다.
+ * 지금 종목만이면 이름과 조건 한 줄도 그 종목 하나로 쓴다. 환율 변동 제외(params.include_fx false)
+ * 결과면 날마다 머리에 그 표시를 붙인다 (조건 한 줄을 끈 파일에서도 알 수 있게, 결정 보드 d101).
  */
 export function csvFile(data, options, daily = null) {
   if (options.daily && !daily) throw new Error("날마다 평가금 데이터가 없습니다");
@@ -493,6 +494,7 @@ export function csvFile(data, options, daily = null) {
       invest: options.invest,
       head: options.header ? csvCondition(results, params) : null,
       daily: options.daily ? daily : null,
+      includeFx: fxIncluded(params),
     }),
   };
 }

@@ -1290,12 +1290,21 @@ function layoutPanel() {
   if (collapsed && focusInPanel) $("cond-toggle").focus(); // 줄을 먼저 보이게 한 뒤에 옮긴다
 }
 
+/** 나란히 비교를 열기 직전의 창 스크롤 자리. 닫을 때 앞 화면을 이 자리로 되돌린다. */
+let scrollBeforeCompare = 0;
+
 /**
  * 나란히 비교(F-21) 동안 조건 패널·접힌 줄·처음 안내·결과를 CSS로 가린다. hidden 속성과 resultView는
- * 건드리지 않으므로 클래스를 빼면 앞 화면(보던 탭, F-11 접힘)이 그대로 돌아온다.
+ * 건드리지 않으므로 클래스를 빼면 앞 화면(보던 탭, F-11 접힘)이 그대로 돌아온다. 가렸다 되돌리면 문서
+ * 높이가 바뀌어 스크롤 자리가 남지 않으므로, 켤 때 떠 둔 자리로 되돌린다 (닫는 곳 모두). 열린 비교를 새
+ * 비교로 바꿀 때(이미 켜짐)는 처음 연 때의 자리를 그대로 둔다.
  */
 function setComparing(on) {
-  document.querySelector(".layout").classList.toggle("comparing", on);
+  const layout = document.querySelector(".layout");
+  if (layout.classList.contains("comparing") === on) return;
+  if (on) scrollBeforeCompare = window.scrollY;
+  layout.classList.toggle("comparing", on);
+  if (!on) window.scrollTo(0, scrollBeforeCompare);
 }
 
 /**
@@ -1483,7 +1492,9 @@ function init() {
     notice,
     send: sendBacktest,
     setComparing,
-    returnFocus: () => $("saved-open").focus(),
+    // 머리 줄은 늘 보인다. 그냥 focus()는 html scroll-padding-top 때문에 창을 스크롤해, 닫을 때 되돌린
+    // 스크롤 자리를 옮긴다
+    returnFocus: () => $("saved-open").focus({ preventScroll: true }),
   });
   // 폼 계산이나 비교 계산 중에는 서랍 줄 누르기·[고른 2개 비교]를 막는다
   initSaved({ load: openSaved, busy: () => state.loading || compareBusy(), compare: openCompare });

@@ -565,8 +565,10 @@ test("sparkline: domain null은 주지 않은 것과 같다 (카드 그래프)",
 });
 
 // ---------- CSV 옵션 (F-16, 이슈 #69): 투자 통화 두 열 빼기, 조건 한 줄, 날마다 평가금 블록 ----------
-// buysCsv(results, investCurrency, { invest = true, head = null, daily = null } = {})
+// buysCsv(results, investCurrency,
+//   { invest = true, head = null, daily = null, includeFx = true } = {})
 // 옵션을 풀어 부르는 일(종목 고르기, 조건 한 줄 글, 파일 이름)은 buysdata.js csvFile이 한다.
+// includeFx(F-24, false면 환율 변동 제외 표시)는 아래 "날마다 머리의 환율 변동 제외 표시"에서 본다.
 
 const BOM = "﻿";
 const CSV_TITLE =
@@ -629,6 +631,11 @@ const CSV_SAME_AS_DEFAULT = [
   { id: "빈 옵션", options: {} },
   { id: "기본값을 그대로 적은 옵션", options: { invest: true, head: null, daily: null } },
   { id: "head·daily만 null인 옵션", options: { head: null, daily: null } },
+  { id: "includeFx true만 있는 옵션", options: { includeFx: true } },
+  {
+    id: "includeFx까지 기본값을 모두 적은 옵션",
+    options: { invest: true, head: null, daily: null, includeFx: true },
+  },
 ];
 
 for (const { id, options } of CSV_SAME_AS_DEFAULT) {
@@ -739,6 +746,80 @@ test("buysCsv: 옵션을 줘도 UTF-8 BOM(EF BB BF)은 맨 앞 하나뿐이다",
   assert.deepEqual([...bytes.slice(0, 3)], [0xef, 0xbb, 0xbf]);
   assert.equal(text.indexOf(BOM, 1), -1);
 });
+
+// ---------- 날마다 머리의 환율 변동 제외 표시 (F-24, PR #90 리뷰 참고 2, 결정 보드 d101) ----------
+// includeFx가 false이고 daily가 있으면 날마다 머리의 평가금·수익률 두 칸에 ", 환율 변동 제외"를
+// 붙인다 (쉼표가 있어 따옴표로 싼다). 투자금은 넣은 돈이라 그대로이고 다른 줄은 바뀌지 않는다. 조건
+// 한 줄을 끈 파일에서도 환율 변동을 뺐는지 알 수 있게 하려는 것이다 (결정 보드 d82 (7)을 바꿈).
+// 옵션 이름과 기본값(includeFx = true)은 같은 뜻의 results.js afterTax, analysisdata.js
+// profitIntro·profitNotes 옵션과 같다.
+
+const DAILY_TITLE_FX_OFF =
+  '날짜,종목,"평가금(KRW, 환율 변동 제외)",투자금(KRW),"수익률(%, 환율 변동 제외)"';
+
+test("buysCsv: includeFx false와 daily를 주면 날마다 머리의 평가금·수익률에 ', 환율 변동 제외'", () => {
+  assert.equal(
+    buysCsv(RESULTS, "KRW", { daily: DAILY, includeFx: false }),
+    csvText([CSV_TITLE, ...CSV_ROWS, "", DAILY_TITLE_FX_OFF, ...DAILY_QQQ, ...DAILY_KS]),
+  );
+});
+
+test("buysCsv: includeFx false 날마다 머리의 통화도 investCurrency (달러 투자면 USD)", () => {
+  const text = buysCsv(RESULTS, "USD", { daily: DAILY, includeFx: false });
+  const lines = text.slice(1).split("\r\n");
+  const gap = lines.indexOf("");
+  assert.ok(gap > 0, "빈 줄이 없다");
+  assert.equal(
+    lines[gap + 1],
+    '날짜,종목,"평가금(USD, 환율 변동 제외)",투자금(USD),"수익률(%, 환율 변동 제외)"',
+  );
+});
+
+test("buysCsv: includeFx false는 날마다 머리만 바꾸고 조건 줄·매수 머리·매수 줄·날마다 줄은 그대로", () => {
+  const head = "2개 종목 · 매월 1일 200만원 · 5년 · 환율 제외, 평균 매수 환율로 평가";
+  assert.equal(
+    buysCsv(RESULTS, "KRW", { invest: false, head, daily: DAILY, includeFx: false }),
+    csvText([
+      `"${head}"`,
+      CSV_TITLE_ASSET,
+      ...CSV_ROWS_ASSET,
+      "",
+      DAILY_TITLE_FX_OFF,
+      ...DAILY_QQQ,
+      ...DAILY_KS,
+    ]),
+  );
+});
+
+test("buysCsv: includeFx를 true로 주면 daily가 있어도 날마다 머리는 지금 그대로", () => {
+  assert.equal(
+    buysCsv(RESULTS, "KRW", { daily: DAILY, includeFx: true }),
+    csvText([CSV_TITLE, ...CSV_ROWS, "", DAILY_TITLE, ...DAILY_QQQ, ...DAILY_KS]),
+  );
+});
+
+/** includeFx false를 줬지만 날마다 블록이 없는 옵션과, 옵션 없이 부른 파일의 줄 (위에서 본 글). */
+const FX_OFF_NO_DAILY_CASES = [
+  { id: "includeFx false만", options: { includeFx: false }, want: [CSV_TITLE, ...CSV_ROWS] },
+  {
+    id: "daily null",
+    options: { includeFx: false, daily: null },
+    want: [CSV_TITLE, ...CSV_ROWS],
+  },
+  {
+    id: "조건 한 줄·invest false와 같이",
+    options: { includeFx: false, invest: false, head: "조건" },
+    want: ["조건", CSV_TITLE_ASSET, ...CSV_ROWS_ASSET],
+  },
+];
+
+for (const { id, options, want } of FX_OFF_NO_DAILY_CASES) {
+  test(`buysCsv: includeFx false여도 daily가 없으면 includeFx 없이 부른 파일과 같다 - ${id}`, () => {
+    const text = buysCsv(RESULTS, "KRW", options);
+    assert.equal(text, csvText(want));
+    assert.equal(text.includes("환율 변동 제외"), false);
+  });
+}
 
 // ---------- 가격 눈금 (strategydata.js에서 옮겨 내보냄, 이슈 #69) ----------
 // priceTicks(lo, hi, unit, { steps = [1, 2, 5], max = 4 } = {}): [lo, hi] 안의 step 배수를 큰 값부터.
