@@ -14,11 +14,13 @@ color: purple
 web/ ──HTTP──▶ src/main.py ──▶ src/engine.py    표준 라이브러리만. 입출력·현재 시각 없음
                    │
                    ├──▶ src/market.py ──▶ Yahoo, data/prices/*.json
+                   ├──▶ src/ask.py ──▶ Claude API    질문을 조건으로 (F-25). 계산·Yahoo·파일·현재 시각 없음
                    └──▶ src/schemas.py         pydantic. main만 쓴다
 ```
 
 - engine은 다른 src 모듈을 import하지 않는다. 같은 입력이면 늘 같은 출력이다.
 - 바깥 데이터 출처는 market만 안다. 바깥에 보이는 함수는 `get_series(symbol)`, `search(q)`.
+- Claude API는 ask만 안다. ask는 engine·market·main을 import하지 않는다.
 - pydantic 모델은 schemas에만 둔다. engine의 입출력은 dataclass이고, 둘 사이 변환은 main이 한다.
 - 오늘 날짜·환경변수·설정은 main에서 읽어 인자로 넘긴다.
 - 종목 하나가 실패해도 서버는 죽지 않는다. 실패는 응답의 `errors`에 담는다.
