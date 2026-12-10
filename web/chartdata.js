@@ -153,7 +153,13 @@ export function buysCsv(
   if (daily) {
     const cur = investCurrency;
     const off = includeFx ? "" : ", 환율 변동 제외"; // 쉼표가 있어 csvCell이 따옴표로 싼다
-    const dailyTitle = ["날짜", "종목", `평가금(${cur}${off})`, `투자금(${cur})`, `수익률(%${off})`];
+    const dailyTitle = [
+      "날짜",
+      "종목",
+      `평가금(${cur}${off})`,
+      `투자금(${cur})`,
+      `수익률(%${off})`,
+    ];
     lines.push("", dailyTitle.map(csvCell).join(","));
     for (const result of results) {
       const d = daily[result.symbol];
