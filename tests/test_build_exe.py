@@ -1,15 +1,17 @@
-"""exe 빌드 스크립트(scripts/build_exe.py)와 exe 진입 파일(scripts/exe_entry.py)을 확인한다 (이슈 #83).
+"""exe 빌드 스크립트(scripts/build_exe.py)와 exe 진입 파일(scripts/exe_entry.py)을 확인한다 (이슈 #83, #117).
 
-PyInstaller 없이 돈다. 빌드 인자 목록, 묶을 배포판 모으기, 고지 글, 빌드 뒤 확인의 content-type 판정,
-진입 파일이 종료 코드를 돌려주고 대화형 창에서만 기다리는지를 본다. 두 스크립트는 패키지가 아니라 파일에서 불러온다.
+PyInstaller 없이 돈다. 빌드 인자 목록, 묶을 배포판 모으기, 고지 글, 빌드 뒤 확인의 content-type 판정과
+환경·주소 확인, 진입 파일이 종료 코드를 돌려주고 대화형 창에서만 기다리는지를 본다. 두 스크립트는 패키지가
+아니라 파일에서 불러온다.
 """
 
 import importlib.metadata
 import importlib.util
+import json
 import os
 import re
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 
@@ -18,7 +20,8 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_EXE_PATH = ROOT / "scripts" / "build_exe.py"
 EXE_ENTRY_PATH = ROOT / "scripts" / "exe_entry.py"
-RUNTIME_REQUIREMENTS = ["fastapi", "httpx", "uvicorn"]
+# requirements.txt에 적힌 순서 그대로다 (이슈 #117에서 anthropic이 더해졌다)
+RUNTIME_REQUIREMENTS = ["anthropic", "fastapi", "httpx", "uvicorn"]
 
 
 def _load(name: str, path: Path) -> ModuleType:
@@ -142,10 +145,10 @@ def test_requirement_names_skips_comments_blank_and_include_lines(build_exe: Mod
     assert build_exe.requirement_names(text) == ["fastapi", "httpx"]
 
 
-def test_requirement_names_repo_requirements_lists_three_runtime_libraries(
+def test_requirement_names_repo_requirements_lists_four_runtime_libraries(
     build_exe: ModuleType,
 ) -> None:
-    """실행 라이브러리는 requirements.txt의 셋뿐이다 (아키텍처 2절)."""
+    """실행 라이브러리는 requirements.txt의 넷(anthropic·fastapi·httpx·uvicorn)뿐이다 (아키텍처 2절)."""
     text = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert build_exe.requirement_names(text) == RUNTIME_REQUIREMENTS
 
@@ -170,6 +173,13 @@ def runtime_dists(build_exe: ModuleType) -> list[str]:
         "anyio",
         "idna",
         "certifi",
+        "anthropic",
+        "httpx2",
+        "httpcore2",
+        "jiter",
+        "docstring-parser",
+        "sniffio",
+        "truststore",
     ],
     ids=[
         "fastapi",
@@ -183,6 +193,13 @@ def runtime_dists(build_exe: ModuleType) -> list[str]:
         "anyio",
         "idna",
         "certifi",
+        "anthropic",
+        "httpx2",
+        "httpcore2",
+        "jiter",
+        "docstring-parser",
+        "sniffio",
+        "truststore",
     ],
 )
 def test_runtime_distributions_from_requirements_includes_dependency(
@@ -259,8 +276,8 @@ def test_notices_text_fastapi_with_python_and_chartjs_includes_part(
 def test_notices_text_runtime_libraries_in_completion_criteria_are_all_listed(
     build_exe: ModuleType,
 ) -> None:
-    """완료 기준: fastapi·starlette·pydantic·uvicorn·httpx와 Python 라이선스 글이 있다."""
-    names = ["fastapi", "starlette", "pydantic", "uvicorn", "httpx"]
+    """완료 기준: fastapi·starlette·pydantic·uvicorn·httpx·anthropic과 Python 라이선스 글이 있다."""
+    names = ["fastapi", "starlette", "pydantic", "uvicorn", "httpx", "anthropic"]
     text = build_exe.notices_text(names, python_license="PSF LICENSE TEXT", extra=[])
     assert [name for name in names if name not in text] == []
     assert "PSF LICENSE TEXT" in text
@@ -284,6 +301,148 @@ def test_content_type_is_javascript_value_decides(
 ) -> None:
     """`<script type="module">`는 자바스크립트 content-type이 아니면 거부된다 (#83 첫 댓글)."""
     assert build_exe.content_type_is_javascript(value) is expected
+
+
+# 빌드 뒤 확인이 exe에 물을 주소와 정상 답 (상태, content-type, 본문). _fetch를 바꿔 끼워 서버 없이 본다
+GOOD_ROUTES: dict[str, tuple[int, str, bytes]] = {
+    "/healthz": (200, "application/json", b'{"status":"ok"}'),
+    "/": (200, "text/html; charset=utf-8", "<title>적립식 백테스트</title>".encode()),
+    "/app.js": (200, "text/javascript; charset=utf-8", b""),
+    "/vendor/chart.umd.min.js": (200, "text/javascript; charset=utf-8", b""),
+    "/openapi.json": (200, "application/json", '{"info": {"title": "적립식 백테스트"}}'.encode()),
+    "/api/backtest": (422, "application/json", b'{"detail": []}'),
+    "/api/ask": (200, "application/json", b'{"available":false,"max_chars":300}'),
+}
+BASE = "http://127.0.0.1:8999"
+
+
+class FakeExe:
+    """build_exe._fetch 대신. routes로 답하고 부른 경로를 적는다. routes에 없는 경로는 응답 없음(None)."""
+
+    def __init__(self, routes: Mapping[str, tuple[int, str, bytes]]) -> None:
+        self.routes = dict(routes)
+        self.paths: list[str] = []
+
+    def __call__(self, url: str, *, body: bytes | None = None) -> tuple[int, str, bytes] | None:
+        path = url.removeprefix(BASE)
+        self.paths.append(path)
+        return self.routes.get(path)
+
+
+def _check_routes_with(
+    build_exe: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    api_ask: tuple[int, str, bytes] | None = None,
+) -> tuple[list[str], FakeExe]:
+    """GOOD_ROUTES로 답하는 가짜 exe에 빌드 뒤 확인을 돌린다. api_ask를 주면 GET /api/ask 답만 바꾼다."""
+    routes = dict(GOOD_ROUTES)
+    if api_ask is not None:
+        routes["/api/ask"] = api_ask
+    fake = FakeExe(routes)
+    monkeypatch.setattr(build_exe, "_fetch", fake)
+    problems: list[str] = build_exe._check_routes(BASE)
+    return problems, fake
+
+
+def test_check_routes_exe_without_credentials_passes_and_asks_api_ask(
+    build_exe: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """이슈 #117: 확인용 환경에는 자격 증명이 없으니 exe의 GET /api/ask는 200, available false다."""
+    problems, fake = _check_routes_with(build_exe, monkeypatch)
+    assert problems == []
+    assert "/api/ask" in fake.paths
+
+
+def test_check_routes_api_ask_reads_json_not_text(
+    build_exe: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """띄어쓰기나 칸 순서가 달라도 같은 답이다 (글자 견주기를 쓰지 않는다)."""
+    body = json.dumps({"max_chars": 300, "available": False}, indent=2).encode()
+    problems, _ = _check_routes_with(
+        build_exe, monkeypatch, api_ask=(200, "application/json", body)
+    )
+    assert problems == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (200, "application/json", b'{"available": true, "max_chars": 300}'),
+        (200, "application/json", b'{"available": false, "max_chars": 200}'),
+        (200, "application/json", b'{"max_chars": 300}'),
+        (200, "text/html", b"<html></html>"),
+        (404, "application/json", b'{"detail": "Not Found"}'),
+        (500, "text/plain", b"Internal Server Error"),
+    ],
+    ids=["available-true", "other-max-chars", "no-available", "not-json", "not-found", "error-500"],
+)
+def test_check_routes_wrong_api_ask_answer_reports_api_ask_problem(
+    build_exe: ModuleType, monkeypatch: pytest.MonkeyPatch, answer: tuple[int, str, bytes]
+) -> None:
+    problems, _ = _check_routes_with(build_exe, monkeypatch, api_ask=answer)
+    assert [p for p in problems if "/api/ask" in p] != [], problems
+
+
+# ---------- 빌드 뒤 확인: exe에 줄 환경 (이슈 #117) ----------
+
+SMOKE_OVERRIDES = {"HOST": "127.0.0.1", "PORT": "8999", "DATA_DIR": "D", "TEMP": "T", "TMP": "T"}
+
+
+@pytest.fixture
+def smoke_base() -> dict[str, str]:
+    """이 PC의 환경 흉내: 자격 증명 변수(대소문자 섞임), 진짜 APPDATA, 꼭 남아야 하는 변수."""
+    return {
+        "ANTHROPIC_API_KEY": "sk-ant-FAKE-key",
+        "anthropic_auth_token": "FAKE-token",
+        "Anthropic_Profile": "work",
+        "ANTHROPIC_BASE_URL": "https://gateway.example",
+        "APPDATA": "C:/Users/someone/AppData/Roaming",
+        "PATH": "C:/Windows/system32",
+        "SYSTEMROOT": "C:/Windows",
+        "NOT_ANTHROPIC_SETTING": "keep",
+        "HOST": "0.0.0.0",
+    }
+
+
+def test_smoke_env_drops_every_anthropic_variable_ignoring_case(
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+) -> None:
+    env = build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+    assert [name for name in env if name.upper().startswith("ANTHROPIC_")] == []
+
+
+def test_smoke_env_points_appdata_to_empty_folder(
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+) -> None:
+    """exe가 이 PC의 로그인 프로필(%APPDATA%/Anthropic)을 찾지 못하게 한다."""
+    env = build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+    assert env["APPDATA"] == str(tmp_path)
+
+
+def test_smoke_env_without_appdata_in_base_still_sets_it(
+    build_exe: ModuleType, tmp_path: Path
+) -> None:
+    """APPDATA가 없으면 SDK가 USERPROFILE 아래 진짜 프로필을 보므로 늘 넣는다."""
+    env = build_exe.smoke_env({"PATH": "p"}, SMOKE_OVERRIDES, tmp_path)
+    assert env["APPDATA"] == str(tmp_path)
+
+
+def test_smoke_env_overrides_win_and_other_variables_stay(
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+) -> None:
+    env = build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+    assert {name: env[name] for name in SMOKE_OVERRIDES} == SMOKE_OVERRIDES
+    assert env["PATH"] == "C:/Windows/system32"
+    assert env["SYSTEMROOT"] == "C:/Windows"
+    assert env["NOT_ANTHROPIC_SETTING"] == "keep"
+
+
+def test_smoke_env_leaves_base_unchanged(
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+) -> None:
+    before = dict(smoke_base)
+    build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+    assert smoke_base == before
 
 
 def test_pyinstaller_args_excludes_both_pydantic_mypy_plugins(build_exe: ModuleType) -> None:
@@ -460,8 +619,7 @@ def test_runtime_not_seen_stdlib_only_toc_reports_every_runtime_requirement(
     build_exe: ModuleType,
 ) -> None:
     """toc에서 site-packages 모듈을 하나도 못 찾으면 확인이 돌지 않은 것이다 (통과로 치지 않는다)."""
-    required = ["fastapi", "httpx", "uvicorn"]
-    assert build_exe.runtime_not_seen(set(), {}, required) == required
+    assert build_exe.runtime_not_seen(set(), {}, RUNTIME_REQUIREMENTS) == RUNTIME_REQUIREMENTS
 
 
 def test_runtime_not_seen_maps_top_names_to_distributions(build_exe: ModuleType) -> None:

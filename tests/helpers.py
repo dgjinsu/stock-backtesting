@@ -1,7 +1,8 @@
-"""테스트 공통 도우미: 기준값, fixture 읽기, 사례 id, 가짜 Yahoo, 말로 묻기의 모델 출력."""
+"""테스트 공통 도우미: 기준값, fixture 읽기, 사례 id, 가짜 Yahoo, 말로 묻기의 모델 출력과 가짜 Asker."""
 
 import asyncio
 import json
+import sys
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from functools import cache
@@ -14,6 +15,9 @@ from src.engine import Series
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 YAHOO = FIXTURES / "yahoo"
+# Claude SDK가 로그인 프로필을 찾는 자리의 바탕 환경변수: Windows는 %APPDATA%\Anthropic,
+# 그 밖은 ~/.config/anthropic (이슈 #117 설계 메모 5절). conftest의 격리와 test_ask의 프로필 사례가 쓴다
+PROFILE_HOME_ENV = "APPDATA" if sys.platform == "win32" else "HOME"
 
 # expected.json 사례 이름 → 테스트 이름에 쓸 ASCII id. 사례를 더하면 여기에도 더한다
 CASE_IDS = {
@@ -226,3 +230,13 @@ def ask_output(**over: Any) -> dict[str, Any]:
 def ask_symbols(*codes: str) -> list[dict[str, str]]:
     """모델 출력의 symbols 값: 코드마다 asked가 code와 같은 항목 하나."""
     return [{"code": code, "asked": code} for code in codes]
+
+
+class FakeAsker:
+    """가짜 Asker (src.ask.Asker 모양): create_app(asker=...)에 넣어 SDK 없이 말로 묻기 상태를 정한다.
+
+    available을 바꾸면 다음 요청에 바로 보인다 (main은 요청마다 읽는다). helpers는 수집 때 읽히므로
+    src.ask를 import하지 않는다. #119에서 ask와 호출 기록을 더한다."""
+
+    def __init__(self, *, available: bool = True) -> None:
+        self.available = available
