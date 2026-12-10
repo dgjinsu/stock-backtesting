@@ -2121,6 +2121,152 @@ for (const options of CSV_COMBOS) {
   });
 }
 
+// ----- 날마다 머리의 환율 변동 제외 표시 (F-24, PR #90 리뷰 참고 2, 결정 보드 d101) -----
+// csvFile은 buysCsv에 includeFx: fxIncluded(params)를 넘긴다. 응답 params.include_fx가 false면 날마다
+// 머리의 평가금·수익률에 ", 환율 변동 제외"를 붙인다. 조건 한 줄을 끈 파일에서도 알 수 있게 하는 것이고,
+// 결과 머리 "· 환율 제외"처럼 담은 종목이 모두 투자 통화여도 붙인다. 투자금 칸과 다른 줄은 그대로다
+// (결정 보드 d82 (7)을 바꿈).
+
+const DAILY_TITLE_FX_OFF =
+  '날짜,종목,"평가금(KRW, 환율 변동 제외)",투자금(KRW),"수익률(%, 환율 변동 제외)"';
+/**
+ * 9-8 네 종목을 환율 변동 제외(include_fx: false)로 계산한 화면 데이터. 매수 줄의 CSV 칸(가격·환율·
+ * 수량·평단가·투자금)은 매수 때 정해져 끔에서도 같아(계산 규칙 9-9) FOUR_98을 그대로 쓴다. 날마다 값도
+ * SMALL_DAILY를 그대로 넘긴다: csvFile은 받은 값을 옮기기만 해서 머리 글과 줄이 그대로인지만 본다.
+ */
+const FX_OFF_98 = { params: { ...PARAMS, include_fx: false }, results: FOUR_98 };
+/** FX_OFF_98의 조건 한 줄: 제목 끝 "환율 제외", 둘째 줄 끝 "평균 매수 환율로 평가" (csvCondition). */
+const FX_OFF_HEAD =
+  `"${TITLE_98} · 환율 제외 · 2021-11-25 ~ 2026-11-24 · ${BUYS_98_TEXT} · ` +
+  '평가 2026-11-23 종가, 평균 매수 환율로 평가"';
+
+test("csvFile: include_fx false에 날마다 평가금을 켜면 날마다 머리 평가금·수익률에 '환율 변동 제외'", () => {
+  const file = csvFile(FX_OFF_98, optionsOf({ daily: true }), SMALL_DAILY);
+  assert.equal(file.name, NAME_ALL);
+  const { buys, daily } = csvParts(file.text);
+  assert.equal(buys[0], FX_OFF_HEAD);
+  assert.equal(buys[1], CSV_TITLE);
+  assert.equal(buys.length, 2 + 240);
+  assert.equal(daily[0], DAILY_TITLE_FX_OFF);
+  assert.equal(daily.length, 1 + 4 * 3);
+  assert.deepEqual(daily.slice(4, 7), QLD_DAILY_LINES);
+  // 조건 한 줄과 날마다 머리 말고는 환율 변동을 넣은 파일(DATA_98)과 줄마다 같다
+  const on = csvParts(csvFile(DATA_98, optionsOf({ daily: true }), SMALL_DAILY).text);
+  assert.deepEqual(buys.slice(1), on.buys.slice(1));
+  assert.deepEqual(daily.slice(1), on.daily.slice(1));
+  // 빈 줄은 CRLF만이고 하나뿐이다
+  assert.ok(file.text.includes(`SOXL,${LINE_60}\r\n\r\n${DAILY_TITLE_FX_OFF}\r\n`));
+  assert.equal(file.text.includes("\r\n\r\n\r\n"), false);
+});
+
+test("csvFile: 조건 한 줄을 끈 파일에서도 날마다 머리로 환율 변동 제외를 알 수 있다 (PR #90 리뷰)", () => {
+  const options = optionsOf({ header: false, daily: true });
+  const { buys, daily } = csvParts(csvFile(FX_OFF_98, options, SMALL_DAILY).text);
+  assert.equal(buys[0], CSV_TITLE);
+  assert.equal(buys.length, 1 + 240);
+  assert.equal(daily[0], DAILY_TITLE_FX_OFF);
+  assert.deepEqual(daily.slice(4, 7), QLD_DAILY_LINES);
+});
+
+test("csvFile: 담은 종목이 모두 투자 통화(원화로 산 한국 종목)여도 환율 변동 제외면 날마다 머리에 붙인다", () => {
+  // 통화가 같아 값은 켬과 같지만(9-9) 결과 머리 "· 환율 제외"처럼 조건을 적는 글이라 붙인다.
+  // 끝 줄은 cases "…_삼성전자"의 평가금·투자금·수익률이다 (SAMSUNG.summary)
+  const data = { params: { ...SAMSUNG_PARAMS, include_fx: false }, results: [SAMSUNG] };
+  const s = SAMSUNG.summary;
+  const daily = {
+    "005930.KS": {
+      dates: [s.first_buy, SAMSUNG.data_through],
+      value: [2_000_000, s.value],
+      invested: [2_000_000, s.invested],
+      return_pct: [0, s.return_pct],
+    },
+  };
+  const options = optionsOf({ symbol: "005930.KS", daily: true });
+  const parts = csvParts(csvFile(data, options, daily).text);
+  assert.equal(parts.buys[0], `1개 종목 · 매월 1일 200만원 · 5년 · 환율 제외 · ${SAMSUNG_SUB}`);
+  assert.deepEqual(parts.daily, [
+    DAILY_TITLE_FX_OFF,
+    "2021-12-01,005930.KS,2000000,2000000,0",
+    "2026-11-24,005930.KS,297777653,120000000,148.15",
+  ]);
+});
+
+const FX_ON_CASES = [
+  // PARAMS에는 include_fx 키가 없다 (F-24 전 응답 모양이고 켬으로 본다)
+  { id: "include_fx 키가 없는 응답", params: PARAMS },
+  { id: "include_fx true", params: { ...PARAMS, include_fx: true } },
+];
+
+for (const { id, params } of FX_ON_CASES) {
+  test(`csvFile: 환율 변동을 넣은 응답이면 날마다 머리는 지금 그대로 (includeFx true) - ${id}`, () => {
+    const data = { params, results: FOUR_98 };
+    const { text } = csvFile(data, optionsOf({ daily: true }), SMALL_DAILY);
+    assert.equal(csvParts(text).daily[0], DAILY_TITLE);
+    assert.equal(text.includes("환율 변동 제외"), false);
+    const head = csvCondition(FOUR_98, params);
+    const options = { invest: true, head, daily: SMALL_DAILY, includeFx: true };
+    assert.equal(text, buysCsv(FOUR_98, "KRW", options));
+  });
+}
+
+test("csvFile: 환율 변동 제외여도 날마다 평가금을 끄면 날마다 블록도 '환율 변동 제외'도 없다", () => {
+  const off = csvFile(FX_OFF_98, optionsOf({ daily: false }), SMALL_DAILY);
+  assert.deepEqual(csvParts(off.text).daily, []);
+  assert.equal(off.text.includes("환율 변동 제외"), false);
+  assert.equal(off.text, csvFile(FX_OFF_98, optionsOf()).text);
+  // 조건 한 줄까지 끄면 환율 변동을 넣은 파일과 바이트까지 같다
+  const plain = optionsOf({ daily: false, header: false });
+  assert.equal(csvFile(FX_OFF_98, plain, SMALL_DAILY).text, csvFile(DATA_98, plain).text);
+});
+
+test("csvFile: 달러 투자에 환율 변동 제외면 날마다 머리는 '평가금(USD, 환율 변동 제외)'·'투자금(USD)'", () => {
+  // 위 "달러 투자면 …" 테스트와 같은 데이터(cases "월1일_1500달러_5년" QQQ)를 끔으로 계산한 것
+  const usd = {
+    params: { ...PARAMS, symbols: ["QQQ"], currency: "USD", amount: 1500, include_fx: false },
+    results: [
+      result98("QQQ", {
+        summary: { ...caseOf("월1일_1500달러_5년").QQQ, avg_buy_fx: null },
+        buys: FULL_NONE.slice(0, 2).map((row) => ({ ...row, fx: 1 })),
+      }),
+    ],
+  };
+  const daily = { QQQ: smallDaily("QQQ") };
+  const parts = csvParts(csvFile(usd, optionsOf({ symbol: "QQQ", daily: true }), daily).text);
+  assert.equal(
+    parts.buys[1],
+    "종목,통화,회차,날짜,종가,환율,산 수량,누적 수량,누적 평단가,달러 평단가,누적 투자금(USD)",
+  );
+  assert.equal(
+    parts.daily[0],
+    '날짜,종목,"평가금(USD, 환율 변동 제외)",투자금(USD),"수익률(%, 환율 변동 제외)"',
+  );
+});
+
+test("csvFile: 지금 종목만(QLD)에 환율 변동 제외·날마다를 켜면 그 종목 세 줄과 끔 머리", () => {
+  const file = csvFile(FX_OFF_98, optionsOf({ scope: "one", daily: true }), SMALL_DAILY);
+  assert.equal(file.name, NAME_QLD);
+  const { buys, daily } = csvParts(file.text);
+  assert.equal(buys.length, 2 + 60);
+  assert.deepEqual(daily, [DAILY_TITLE_FX_OFF, ...QLD_DAILY_LINES]);
+});
+
+test("csvFile: include_fx false면 글은 buysCsv(…, { invest, head, daily, includeFx: false })다", () => {
+  const one = [QLD_98];
+  const picked = { scope: "one", symbol: "QLD", invest: false, daily: true, header: true };
+  const text = csvFile(FX_OFF_98, picked, SMALL_DAILY).text;
+  assert.equal(
+    text,
+    buysCsv(one, "KRW", {
+      invest: false,
+      head: csvCondition(one, FX_OFF_98.params),
+      daily: SMALL_DAILY,
+      includeFx: false,
+    }),
+  );
+  // buysCsv가 includeFx를 모르면 위 같음은 저절로 맞으므로, 머리가 실제로 바뀌었는지도 본다
+  assert.equal(csvParts(text).daily[0], DAILY_TITLE_FX_OFF);
+});
+
 // ---------- 다시 받은 날마다 평가금 확인 ----------
 
 const DAILY_FAIL = "날마다 평가금을 받지 못했습니다.";
