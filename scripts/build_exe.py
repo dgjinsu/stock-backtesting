@@ -359,7 +359,37 @@ def _check_routes(base: str) -> list[str]:
     if title != "적립식 백테스트":
         problems.append(f"/openapi.json: info.title {title!r}")
     expect("/api/backtest", 422, body=b"{}")
+    _, status = expect("/api/ask", 200)
+    try:
+        ask = json.loads(status)
+    except ValueError:
+        ask = None
+    # 확인용 환경에는 자격 증명이 없다 (smoke_env). 200이면 exe 안에서 SDK를 불러와 클라이언트를 만든 것이다
+    if (
+        not isinstance(ask, dict)
+        or ask.get("available") is not False
+        or ask.get("max_chars") != 300
+    ):
+        problems.append(f"/api/ask: {ask!r} (기대 available false, max_chars 300)")
     return problems
+
+
+def smoke_env(
+    base: Mapping[str, str], overrides: Mapping[str, str], empty_appdata: Path
+) -> dict[str, str]:
+    """빌드 뒤 확인에서 exe에 줄 환경. base는 바꾸지 않는다.
+
+    빌드하는 PC의 Claude API 자격 증명을 보지 않게, 이름이 ANTHROPIC_로 시작하는 것(대소문자 무시)을
+    모두 빼고 APPDATA(로그인 프로필을 찾는 곳)를 empty_appdata로 돌린 뒤 overrides를 덮는다.
+    """
+    env = {
+        name: value
+        for name, value in base.items()
+        if not name.upper().startswith("ANTHROPIC_") and name.upper() != "APPDATA"
+    }
+    env["APPDATA"] = str(empty_appdata)
+    env.update(overrides)
+    return env
 
 
 def smoke_check(exe: Path, timeout_s: float = SMOKE_TIMEOUT_S) -> list[str]:
@@ -374,15 +404,17 @@ def smoke_check(exe: Path, timeout_s: float = SMOKE_TIMEOUT_S) -> list[str]:
         tempfile.TemporaryFile() as log,
     ):
         data_dir, unpack_dir = Path(work) / "data", Path(work) / "tmp"
+        appdata_dir = Path(work) / "appdata"
         unpack_dir.mkdir()
-        env = {
-            **os.environ,
+        appdata_dir.mkdir()
+        overrides = {
             "HOST": "127.0.0.1",
             "PORT": str(port),
             "DATA_DIR": str(data_dir),
             "TEMP": str(unpack_dir),
             "TMP": str(unpack_dir),
         }
+        env = smoke_env(os.environ, overrides, appdata_dir)
         process = subprocess.Popen(
             [str(exe), "--no-open"],
             env=env,
