@@ -199,6 +199,23 @@ def test_ask_status_without_credentials_is_unavailable_and_other_routes_work(
     assert outbound == []
 
 
+def test_ask_status_with_bad_base_url_is_unavailable_and_other_routes_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outbound: list[str]
+) -> None:
+    """F-25: 잘못된 ANTHROPIC_BASE_URL(SDK 생성자가 httpx2.InvalidURL)이어도 서버는 켜지고 말로 묻기만 꺼진다."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://[::1")
+    with _serve_finding_credentials(tmp_path) as client:
+        status = client.get("/api/ask")
+        health = client.get("/healthz")
+        invalid = client.post("/api/backtest", json={})
+    assert status.status_code == 200
+    assert status.json() == {"available": False, "max_chars": 300}
+    assert health.status_code == 200
+    assert invalid.status_code == 422
+    assert outbound == []
+
+
 def test_ask_status_with_only_fake_api_key_is_available_without_outbound_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outbound: list[str]
 ) -> None:

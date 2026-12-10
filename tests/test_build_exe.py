@@ -404,6 +404,35 @@ def smoke_base() -> dict[str, str]:
     }
 
 
+ASK_LOG_CASES = [
+    (
+        "2026-12-11 08:00:00,000 INFO src.ask: 말로 묻기를 끕니다: Claude API 자격 증명을 찾지 못했습니다\n",
+        True,
+    ),
+    (
+        "x INFO uvicorn.error: Started\nx INFO src.ask: ????\n",
+        True,
+    ),  # 콘솔 인코딩이 달라 한국어가 깨져도
+    ("x WARNING src.ask: ???? (InvalidURL: Invalid port)\n", False),
+    ("x INFO src.ask: a\nx WARNING src.ask: b\n", False),
+    ("x INFO uvicorn.error: Started\n", False),
+    ("", False),
+]
+
+
+@pytest.mark.parametrize(("output", "ok"), ASK_LOG_CASES)
+def test_check_ask_log_needs_one_info_line_from_src_ask_and_no_warning(
+    build_exe: ModuleType, output: str, ok: bool
+) -> None:
+    """connect는 클라이언트를 못 만들어도 서버를 켠다. exe 안에서 만들었는지는 로그 줄로 본다."""
+    problems = build_exe.check_ask_log(output)
+    if ok:
+        assert problems == []
+    else:
+        assert len(problems) == 1
+        assert "src.ask" in problems[0]
+
+
 def test_smoke_env_drops_every_anthropic_variable_ignoring_case(
     build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
 ) -> None:

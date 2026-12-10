@@ -480,16 +480,19 @@ class ClaudeAsker:
 def connect(model: str) -> ClaudeAsker:
     """SDK 기본 방식으로 자격 증명을 찾아 ClaudeAsker를 만든다. 요청은 보내지 않는다. 상세 설계 7절.
 
-    자격 증명이 없거나 설정이 깨져(AnthropicError) 있으면 예외 없이 available이 False인 것을 돌려준다.
-    SDK가 없거나 프록시 주소가 틀린 것처럼 그 밖의 예외는 그대로 올린다.
+    자격 증명이 없거나 SDK 설정이 깨져 생성자가 실패하면(없는 프로필은 AnthropicError, 잘못된
+    ANTHROPIC_BASE_URL은 httpx2.InvalidURL) 예외 없이 available이 False인 것을 돌려준다. 말로 묻기 때문에
+    서버가 켜지지 못하는 일은 없게 한다 (기능 명세 F-25). SDK가 없거나 일부가 빠진 것(ImportError)만 올린다.
     """
     import anthropic  # 여기서만 불러온다. 1초 넘게 걸려서 import src.ask 때는 부르지 않는다
 
     try:
         client = anthropic.AsyncAnthropic()
-    except anthropic.AnthropicError as error:
+    except ImportError:
+        raise  # exe에 SDK 일부가 빠진 것. 빌드 뒤 확인이 서버가 켜지지 않는 것으로 잡게 한다
+    except Exception as error:  # 형을 다 셀 수 없다. 어떤 설정 오류든 말로 묻기만 끈다
         logger.warning(
-            "말로 묻기를 끕니다: Claude API 자격 증명 설정을 읽지 못했습니다 (%s: %s)",
+            "말로 묻기를 끕니다: Claude API 클라이언트를 만들지 못했습니다 (%s: %s)",
             type(error).__name__,
             error,
         )

@@ -1000,6 +1000,7 @@ FAKE_KEY = f"sk-ant-FAKE-{SECRET_MARK}-api-key"
 FAKE_TOKEN = f"sk-ant-FAKE-{SECRET_MARK}-auth-token"
 FAKE_IDENTITY = f"FAKE-{SECRET_MARK}-identity-token"
 FEDERATION = {"ANTHROPIC_FEDERATION_RULE_ID": "rule", "ANTHROPIC_ORGANIZATION_ID": "org"}
+BAD_BASE_URL = "http://[::1"  # 포트 자리가 깨진 주소. SDK 생성자가 AnthropicError가 아닌 httpx2.InvalidURL을 던진다
 
 # connect 환경별 (설계 메모 2절 표): (더할 환경변수, SDK가 스스로 찾는 configs/default.json 내용,
 # available, src.ask 로그 한 줄의 수준). 자격 증명이 없는 바탕은 conftest가 만든다
@@ -1012,6 +1013,13 @@ CONNECT_CASES: list[tuple[dict[str, str], str | None, bool, int]] = [
     ({"ANTHROPIC_PROFILE": "typo"}, None, False, logging.WARNING),
     ({"ANTHROPIC_CONFIG_DIR": EMPTY_DIR}, None, False, logging.WARNING),
     ({}, BROKEN_PROFILE, False, logging.INFO),
+    ({"ANTHROPIC_BASE_URL": BAD_BASE_URL}, None, False, logging.WARNING),
+    (
+        {"ANTHROPIC_API_KEY": "test", "ANTHROPIC_BASE_URL": BAD_BASE_URL},
+        None,
+        False,
+        logging.WARNING,
+    ),
 ]
 CONNECT_IDS = [
     "nothing",
@@ -1022,9 +1030,11 @@ CONNECT_IDS = [
     "profile-typo-warns",
     "config-dir-empty-folder-warns",
     "broken-auto-discovered-profile",
+    "bad-base-url-warns",
+    "api-key-with-bad-base-url-warns",
 ]
 
-# 가짜 비밀값을 둔 환경: (환경변수, available). 뒤의 둘은 생성자가 실패하는 길이다
+# 가짜 비밀값을 둔 환경: (환경변수, available). 뒤의 셋은 생성자가 실패하는 길이다
 SECRET_CASES: list[tuple[dict[str, str], bool]] = [
     ({"ANTHROPIC_API_KEY": FAKE_KEY}, True),
     ({"ANTHROPIC_AUTH_TOKEN": FAKE_TOKEN}, True),
@@ -1040,6 +1050,8 @@ SECRET_CASES: list[tuple[dict[str, str], bool]] = [
         },
         False,
     ),
+    # 주소의 사용자 정보 자리에 둔 키도 경고에 섞이지 않는다 (httpx2.InvalidURL의 메시지)
+    ({"ANTHROPIC_API_KEY": FAKE_KEY, "ANTHROPIC_BASE_URL": f"http://user:{FAKE_KEY}@[::1"}, False),
 ]
 SECRET_IDS = [
     "api-key",
@@ -1049,6 +1061,7 @@ SECRET_IDS = [
     "federation-identity-token",
     "fails-profile-typo-with-identity-token",
     "fails-federation-over-http-with-identity-token",
+    "fails-bad-base-url-with-key-in-userinfo",
 ]
 
 
@@ -1154,7 +1167,7 @@ def test_connect_without_credentials_logs_info_that_ask_is_off(
 def test_connect_with_broken_profile_setting_logs_one_warning_with_error_type_without_traceback(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """생성자의 CredentialsError(AnthropicError)만 잡고, 형 이름과 SDK 메시지를 한 줄로 남긴다."""
+    """생성자가 던진 CredentialsError(AnthropicError)를 잡고, 형 이름과 SDK 메시지를 한 줄로 남긴다."""
     monkeypatch.setenv("ANTHROPIC_PROFILE", "typo")
     caplog.set_level(logging.DEBUG)
     asker = ask.connect(MODEL)
@@ -1166,6 +1179,36 @@ def test_connect_with_broken_profile_setting_logs_one_warning_with_error_type_wi
     assert "CredentialsError" in message
     assert "typo" in message  # SDK 메시지의 프로필 이름
     assert records[0].exc_info is None
+
+
+def test_connect_with_bad_base_url_logs_one_warning_with_error_type_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, outbound: list[str]
+) -> None:
+    """F-25: 말로 묻기 설정이 깨져도 서버는 켜진다. AnthropicError가 아닌 생성자 예외도 잡아 끈다 (PR #122 리뷰)."""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", BAD_BASE_URL)
+    caplog.set_level(logging.DEBUG)
+    asker = ask.connect(MODEL)
+    _close(asker)
+    records = _ask_records(caplog)
+    assert asker.available is False
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert "InvalidURL" in records[0].getMessage()
+    assert records[0].exc_info is None
+    assert outbound == []
+
+
+def test_connect_with_import_error_in_constructor_raises_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SDK 일부가 빠진 것(exe)은 잡지 않는다. 빌드 뒤 확인이 서버가 켜지지 않는 것으로 잡는다."""
+    import anthropic
+
+    def missing(*_: object, **__: object) -> None:
+        raise ImportError("빠진 모듈")
+
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", missing)
+    with pytest.raises(ImportError, match="빠진 모듈"):
+        ask.connect(MODEL)
 
 
 @pytest.mark.parametrize(("env", "available"), SECRET_CASES, ids=SECRET_IDS)
