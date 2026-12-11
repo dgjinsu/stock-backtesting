@@ -51,10 +51,10 @@ Git Bash에서는 `.venv/Scripts/python`으로 쓴다. 환경변수 `HOST`, `POR
 
 - `src/engine.py`는 표준 라이브러리만 쓰고, 네트워크·파일·현재 시각을 읽지 않는다.
 - Yahoo 호출과 캐시 파일은 `src/market.py`에서만 다룬다. 테스트는 네트워크를 쓰지 않는다 (fixture, `httpx.MockTransport`). 실제 Yahoo 확인은 `@pytest.mark.live`로 표시해 기본 실행에서 뺀다.
-- Claude API 호출은 `src/ask.py`에서만 한다. 테스트는 실제 Claude를 부르지 않고(가짜 응답), 실제 호출 확인은 `@pytest.mark.live`로 표시한다.
+- Claude 호출(Claude API SDK와 Claude Code `claude -p` 실행)은 `src/ask.py`에서만 한다. 테스트는 실제 Claude를 부르지 않고(가짜 응답·가짜 실행 파일), 실제 호출 확인은 `@pytest.mark.live`로 표시한다.
 - 계산 결과가 기준값과 다르면 기준값이 아니라 엔진을 고친다. 기준값은 계산 규칙 문서를 바꿀 때만 `python tests/reference_calc.py --write`로 다시 만들고, 이유를 PR에 적는다.
 - v1 이슈에 v2 기능(F-11~F-25)을 넣지 않는다. 시안 "v1" 페이지에 없는 것은 v2다.
 - main에 직접 커밋하거나 푸시하지 않는다. force push는 자기 PR 브랜치에 `--force-with-lease`로만 한다.
-- API 키 같은 비밀값은 커밋하지 않는다. 설정은 환경변수(`HOST`, `PORT`, `DATA_DIR`, `ASK_MODEL`, `ASK_DAILY_LIMIT`)로 받는다. Claude API 키는 SDK가 환경변수나 로그인에서 직접 읽고, 우리 코드는 그 값을 읽거나 남기지 않는다.
+- API 키 같은 비밀값은 커밋하지 않는다. 설정은 환경변수(`HOST`, `PORT`, `DATA_DIR`, `ASK_MODEL`, `ASK_DAILY_LIMIT`)로 받는다. Claude API 키는 SDK가 환경변수나 로그인에서 직접 읽고, 우리 코드는 그 값을 읽거나 남기지 않는다. Claude Code 로그인은 `claude`가 읽는다.
 - 문서와 코드가 다르면 멈추고 사용자에게 묻는다. 동작이 바뀌면 같은 PR에서 문서도 고친다.
 - 커밋 메시지와 PR 제목은 Conventional Commits 형식, 설명은 한국어로 쓴다 (docs/7 5절).
