@@ -28,6 +28,7 @@ import {
   todayKst,
   validate,
 } from "../../web/conditions.js";
+import * as conditionsModule from "../../web/conditions.js";
 
 const BASE = {
   codes: ["QQQ", "QLD"],
@@ -824,5 +825,36 @@ for (const { id, change } of DEFAULTS_ROUND_TRIPS) {
   test(`readQuery: 주소에서 읽은 값을 COND_DEFAULTS에 얹으면 그 조건이 돌아온다 - ${id}`, () => {
     const cond = { ...SPAN, ...COND_DEFAULTS, ...change };
     assert.deepEqual({ ...COND_DEFAULTS, ...readQuery(toQuery(cond)) }, cond);
+  });
+}
+
+// ---------- 통화별 기본 금액 (이슈 #120) ----------
+// 투자 통화를 바꿀 때의 금액 기본값 바꾸기(상세 설계 5절 "투자 통화": 2,000,000원 ↔ $1,500)는 app.js에서
+// conditions.js로 옮긴다. 말로 묻기에서 통화만 바뀔 때(askdata.js mergeAsk)도 같은 규칙을 쓴다.
+// 두 이름은 네임스페이스로 읽는다 (위의 이름 import에 넣으면 이름이 없을 때 이 파일 전체가 실패한다).
+const { DEFAULT_AMOUNTS, amountAfterCurrency } = conditionsModule;
+
+test("DEFAULT_AMOUNTS: 원화 2,000,000, 달러 1,500이고 얼려 두었다", () => {
+  assert.deepEqual({ ...DEFAULT_AMOUNTS }, { KRW: 2_000_000, USD: 1_500 });
+  assert.equal(Object.isFrozen(DEFAULT_AMOUNTS), true);
+});
+
+test("COND_DEFAULTS: 금액은 원화 기본 금액(DEFAULT_AMOUNTS.KRW)", () => {
+  assert.equal(COND_DEFAULTS.amount, DEFAULT_AMOUNTS.KRW);
+});
+
+const CURRENCY_CASES = [
+  { id: "원화 기본값 → 달러: 1,500", args: [2_000_000, "KRW", "USD"], want: 1_500 },
+  { id: "달러 기본값 → 원화: 2,000,000", args: [1_500, "USD", "KRW"], want: 2_000_000 },
+  { id: "원화 기본값이 아님 → 달러: 그대로", args: [3_000_000, "KRW", "USD"], want: 3_000_000 },
+  { id: "달러 기본값이 아님 → 원화: 그대로", args: [100, "USD", "KRW"], want: 100 },
+  { id: "앞 통화가 아닌 새 통화의 기본값 → 그대로", args: [1_500, "KRW", "USD"], want: 1_500 },
+  { id: "같은 통화(원화) → 그대로", args: [2_000_000, "KRW", "KRW"], want: 2_000_000 },
+  { id: "같은 통화(달러) → 그대로", args: [1_500, "USD", "USD"], want: 1_500 },
+];
+
+for (const { id, args, want } of CURRENCY_CASES) {
+  test(`amountAfterCurrency: ${id}`, () => {
+    assert.equal(amountAfterCurrency(...args), want);
   });
 }
