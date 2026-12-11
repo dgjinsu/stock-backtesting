@@ -1,6 +1,7 @@
 """HTTP 진입점(src/main.py)을 확인한다. Yahoo는 fixture를 물린 가짜로 바꿔 네트워크 없이 부른다."""
 
 import asyncio
+import dataclasses
 import json
 import logging
 import math
@@ -28,12 +29,15 @@ from src.market import Market, PriceHistory
 from tests.helpers import (
     CASE_IDS,
     CLAUDE_VERSION_STDOUT,
+    COMPARE_OUTPUT,
     LATE_FX_FIRST_DAY,
     LATE_FX_NULL_ANCHORS,
     MONTH_END_CASES,
     NPM_CLAUDE_EXE_PARTS,
     FakeAsker,
     FakeYahoo,
+    ask_output,
+    ask_symbols,
     fake_claude_command,
     inverted_fx_payload,
     load_expected,
@@ -3552,3 +3556,1021 @@ def test_strategy_response_has_no_checks_and_skips_base_etf(api: Api) -> None:
     assert "checks" not in body["result"]
     assert "checks" not in schemas.StrategyResponse.model_fields
     assert _called(api.yahoo) == Counter({"SOXL": 1, "USDKRW=X": 1, "QQQ": 1})
+
+
+# ---------- POST /api/ask: 말로 묻기 (F-25, 이슈 #119) ----------
+# 기준은 이슈 #119 본문의 완료 기준과 설계 메모(문구 표, 응답 모양, 하루 한도 세는 때, 로그 한 줄)다.
+# asker는 결과·오류를 정해 둔 FakeAsker, Yahoo 검색은 FakeYahoo.search_payload(검색어와 상관없이 같은 답)다.
+# 실제 Claude·Yahoo는 부르지 않는다. 서버는 asker를 넣어 켜서 Claude Code 찾기·판정을 타지 않는다.
+
+ASK_TODAY = date(2026, 12, 10)  # 이슈 완료 기준의 오늘 (한국 날짜)
+ASK_NEXT_DAY = date(2026, 12, 11)
+COMPARE_QUESTION = "QQQ와 QLD를 최근 2년 비교해 줘"  # 완료 기준 첫 줄의 질문
+MARK = "ASKMARK-7f3a"  # 질문 글이 남으면 안 되는 곳(로그, 422 본문, Yahoo 검색어)에서 찾는 표식
+YEARS_2: dict[str, Any] = {"kind": "years", "years": 2, "start": None, "end": None}  # 모델 출력 꼴
+# 조건 패널의 처음 값: /api/backtest 요청 칸에서 ma_days·switch_ref·include_daily를 뺀 12칸
+ASK_PANEL: dict[str, Any] = {
+    "symbols": ["QQQ", "QLD"],
+    "start": "2021-12-11",
+    "end": "2026-12-10",
+    "freq": "monthly",
+    "anchor": 1,
+    "amount": 2_000_000,
+    "currency": "KRW",
+    "fractional": True,
+    "fee_pct": 0,
+    "tax": False,
+    "rule": "none",
+    "include_fx": True,
+}
+# 위 패널을 main이 칸마다 옮긴 값 (asker가 받는 지금 조건)
+ASK_PANEL_CONDITIONS = ask.PanelConditions(
+    symbols=("QQQ", "QLD"),
+    start=date(2021, 12, 11),
+    end=date(2026, 12, 10),
+    freq="monthly",
+    anchor=1,
+    amount=2_000_000,
+    currency="KRW",
+    fractional=True,
+    fee_pct=0,
+    tax=False,
+    rule="none",
+    include_fx=True,
+)
+COMPARE_ANSWER = ask.parse_output(COMPARE_OUTPUT, question=COMPARE_QUESTION)
+# 이 순서대로 모두 확인되는 아홉 종목 (완료 기준: 확인된 종목 9개)
+NINE_CODES = ("QQQ", "QLD", "TQQQ", "SOXL", "SPY", "VOO", "SCHD", "IVV", "DIA")
+BACKENDS = ["claude-code", "api"]
+
+# 문구: 이슈 #119 본문 "안내 문구"·"실패 문구"와 설계 메모 "문구" 표 글자 그대로 (claude-code의 no_key·auth는
+# 2026-12-11 사용자 답으로 고친 것)
+ASK_NOTICES = {
+    "advice": "종목 추천과 전망은 답하지 않습니다. 과거에 이렇게 샀다면 어땠는지만 계산합니다.",
+    "ignored": "조건 패널에 없는 내용은 반영하지 않았습니다.",
+    "off_topic": "적립식 백테스트 조건을 묻는 질문이 아니어서 계산하지 않았습니다.",
+    "not_understood": (
+        "질문에서 조건을 찾지 못했습니다. 종목·기간·주기·금액을 넣어 다시 물어봐 주세요."
+    ),
+    "refused": "Claude가 이 질문에는 답하지 않았습니다. 질문을 바꿔 다시 물어봐 주세요.",
+}
+NO_KEY_MESSAGES = {
+    "api": 'Claude API 키가 없어 말로 묻기를 쓸 수 없습니다. 준비 방법은 README의 "말로 묻기 준비"에 있습니다.',
+    "claude-code": (
+        "이 PC에서 Claude Code를 찾지 못했거나 실행하지 못해 말로 묻기를 쓸 수 없습니다. "
+        '설치한 뒤 서버를 다시 켜 주세요. 준비 방법은 README의 "말로 묻기 준비"에 있습니다.'
+    ),
+}
+TIMEOUT_MESSAGE = "30초 안에 답을 받지 못했습니다. 잠시 뒤 다시 물어봐 주세요."
+# AskError kind → (HTTP 상태, 방법 → message)
+ASK_FAILURES: dict[str, tuple[int, dict[str, str]]] = {
+    "timeout": (504, {"api": TIMEOUT_MESSAGE, "claude-code": TIMEOUT_MESSAGE}),
+    "auth": (
+        502,
+        {
+            "api": "Claude API 키가 받아들여지지 않았습니다. 키를 확인해 주세요.",
+            "claude-code": (
+                "Claude Code에 로그인돼 있지 않거나 로그인이 받아들여지지 않았습니다. "
+                "터미널에서 claude를 켜 로그인한 뒤 다시 물어봐 주세요."
+            ),
+        },
+    ),
+    "busy": (
+        503,
+        {
+            "api": "Claude API가 지금 요청을 받지 못합니다. 잠시 뒤 다시 물어봐 주세요.",
+            "claude-code": (
+                "Claude 사용량 한도에 닿았거나 Claude가 지금 요청을 받지 못합니다. "
+                "잠시 뒤 다시 물어봐 주세요."
+            ),
+        },
+    ),
+    "upstream": (
+        502,
+        {
+            "api": "Claude API를 부르지 못했습니다. 잠시 뒤 다시 물어봐 주세요.",
+            "claude-code": "Claude Code를 부르지 못했습니다. 잠시 뒤 다시 물어봐 주세요.",
+        },
+    ),
+}
+FAILURE_CASES = [(kind, backend) for kind in ASK_FAILURES for backend in BACKENDS]
+LOOKUP_MESSAGE = "종목을 확인하지 못했습니다. 잠시 뒤 다시 물어봐 주세요."
+QUESTION_MESSAGE = "질문은 1~300자로 넣어 주세요"  # 422 field question
+QUESTION_CHARS_MESSAGE = "질문에 쓸 수 없는 글자가 있습니다"  # 422 field question (UTF-8로 못 바꿈)
+PANEL_MESSAGE = (
+    "조건 패널 값을 읽지 못했습니다. 새로고침한 뒤 다시 물어봐 주세요"  # 422 field conditions
+)
+
+
+class Today:
+    """바꿀 수 있는 오늘(한국 날짜). 처음은 ASK_TODAY이고 부른 수를 센다."""
+
+    def __init__(self) -> None:
+        self.day = ASK_TODAY
+        self.count = 0
+
+    def __call__(self) -> date:
+        self.count += 1
+        return self.day
+
+
+@dataclasses.dataclass
+class AskApi:
+    """말로 묻기 테스트용 서버 하나: TestClient, 가짜 Yahoo, 가짜 Asker, 오늘, 캐시 폴더."""
+
+    client: TestClient
+    yahoo: FakeYahoo
+    asker: FakeAsker
+    today: Today
+    data_dir: Path
+
+
+@contextmanager
+def _serve_ask(
+    tmp_path: Path,
+    *,
+    backend: str = "claude-code",
+    limit: int = 50,
+    asker: FakeAsker | None = None,
+) -> Iterator[AskApi]:
+    """asker를 넣은 서버 (찾기·판정을 타지 않는다). 방법(ASK_BACKEND)과 하루 한도는 Settings로 준다."""
+    fake = asker if asker is not None else FakeAsker()
+    today = Today()
+    data_dir = tmp_path / "data"
+    with _fake_market(data_dir) as (market, yahoo, _):
+        settings = Settings(data_dir=data_dir, ask_backend=backend, ask_daily_limit=limit)  # type: ignore[arg-type]
+        server = create_app(settings, market=market, today=today, asker=fake)
+        with TestClient(server) as client:
+            yield AskApi(client, yahoo, fake, today, data_dir)
+
+
+@pytest.fixture
+def ask_api(tmp_path: Path) -> Iterator[AskApi]:
+    """기본 방법(claude-code), 하루 한도 50인 서버. asker 결과와 검색 답은 테스트가 정한다."""
+    with _serve_ask(tmp_path) as server:
+        yield server
+
+
+def _quotes(*codes: str, quote_type: str = "ETF") -> dict[str, Any]:
+    """Yahoo 검색 응답: 코드마다 한 줄."""
+    return {
+        "quotes": [
+            {"symbol": code, "shortname": code, "exchDisp": "NYSEArca", "quoteType": quote_type}
+            for code in codes
+        ]
+    }
+
+
+def _ask(client: TestClient, question: str, **panel_changes: Any) -> httpx.Response:
+    """처음 패널 값(ASK_PANEL)을 panel_changes로 고쳐 POST /api/ask에 본문으로 보낸다."""
+    body = {"question": question, "conditions": {**ASK_PANEL, **panel_changes}}
+    return client.post("/api/ask", json=body)
+
+
+def _answer(question: str, **output: Any) -> ask.AskResult:
+    """FakeAsker가 돌려줄 결과: 모델 출력(ask_output)을 ask.parse_output으로 바꾼 것."""
+    return ask.parse_output(ask_output(**output), question=question)
+
+
+def _main_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == "src.main"]
+
+
+# 완료 기준
+
+
+def test_ask_compare_question_fills_symbols_and_period_only_with_usage_one(
+    ask_api: AskApi,
+) -> None:
+    """완료 기준 1: 응답 전체가 정확히 이 모양이다 (질문에 없던 칸은 키가 없다). asker는 앞뒤 공백을 뺀 질문,
+    칸마다 옮긴 지금 조건, 오늘(2026-12-10)을 받는다. 종목 확인은 검색 두 번이고 질문 글은 되돌려 주지 않는다."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    response = _ask(ask_api.client, f"  {COMPARE_QUESTION} \n")
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "filled",
+        "conditions": {"symbols": ["QQQ", "QLD"], "period": {"kind": "years", "years": 2}},
+        "notices": [],
+        "usage": {"used": 1, "limit": 50},
+    }
+    assert ask_api.asker.calls == [(COMPARE_QUESTION, ASK_PANEL_CONDITIONS, ASK_TODAY)]
+    assert ask_api.yahoo.calls == ["/v1/finance/search"] * 2
+    assert COMPARE_QUESTION not in response.text
+
+
+def test_ask_unknown_symbol_is_left_out_with_not_found_notice(ask_api: AskApi) -> None:
+    """완료 기준 2: QQQ는 검색에 있고 AAA는 없다 → QQQ만 채우고 not_found(일부) 안내."""
+    question = "QQQ와 AAA를 최근 2년 비교해 줘"
+    ask_api.asker.result = _answer(question, symbols=ask_symbols("QQQ", "AAA"), period=YEARS_2)
+    ask_api.yahoo.search_payload = _quotes("QQQ")
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "filled",
+        "conditions": {"symbols": ["QQQ"], "period": {"kind": "years", "years": 2}},
+        "notices": [
+            {
+                "kind": "not_found",
+                "message": "찾지 못한 종목: AAA. 코드나 영문 이름으로 다시 물어봐 주세요.",
+            }
+        ],
+        "usage": {"used": 1, "limit": 50},
+    }
+
+
+def test_ask_no_symbol_confirmed_returns_none_with_empty_conditions(ask_api: AskApi) -> None:
+    """완료 기준 3: 종목을 모두 못 찾으면 기간이 있어도 none이고 conditions는 {}다 (다른 종목으로 계산되지 않게)."""
+    question = "AAA와 BBB를 최근 2년 비교해 줘"
+    ask_api.asker.result = _answer(question, symbols=ask_symbols("AAA", "BBB"), period=YEARS_2)
+    ask_api.yahoo.search_payload = _quotes("QQQ")
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "none",
+        "conditions": {},
+        "notices": [
+            {
+                "kind": "not_found",
+                "message": (
+                    "찾지 못한 종목: AAA, BBB. 종목을 하나도 확인하지 못해 계산하지 않았습니다. "
+                    "코드나 영문 이름으로 다시 물어봐 주세요."
+                ),
+            }
+        ],
+        "usage": {"used": 1, "limit": 50},
+    }
+
+
+@pytest.mark.parametrize(
+    ("codes", "dropped"),
+    [(NINE_CODES, "DIA"), ((*NINE_CODES, "QQQM"), "DIA, QQQM")],
+    ids=["nine", "ten"],
+)
+def test_ask_nine_confirmed_symbols_fill_first_eight_with_too_many_notice(
+    ask_api: AskApi, codes: tuple[str, ...], dropped: str
+) -> None:
+    """완료 기준 4: 확인된 종목이 8개를 넘으면 질문 순서로 앞의 8개만 채우고, 넣지 않은 코드를 too_many로 알린다."""
+    question = " ".join(codes) + " 최근 2년"
+    ask_api.asker.result = _answer(question, symbols=ask_symbols(*codes), period=YEARS_2)
+    ask_api.yahoo.search_payload = _quotes(*codes)
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "filled"
+    assert body["conditions"] == {
+        "symbols": list(codes[:8]),
+        "period": {"kind": "years", "years": 2},
+    }
+    assert body["notices"] == [
+        {
+            "kind": "too_many",
+            "message": f"종목은 8개까지라 앞의 8개만 넣었습니다. 넣지 않은 종목: {dropped}.",
+        }
+    ]
+
+
+def test_ask_advice_with_two_symbols_is_filled_with_advice_notice(ask_api: AskApi) -> None:
+    """완료 기준 5: 추천을 묻는 표시 + 종목 둘 → filled이고 advice 안내가 있다."""
+    question = "QQQ와 QLD 중 뭘 사야 해?"
+    ask_api.asker.result = _answer(question, symbols=ask_symbols("QQQ", "QLD"), asks_advice=True)
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "filled",
+        "conditions": {"symbols": ["QQQ", "QLD"]},
+        "notices": [{"kind": "advice", "message": ASK_NOTICES["advice"]}],
+        "usage": {"used": 1, "limit": 50},
+    }
+
+
+def test_ask_off_topic_returns_none_with_off_topic_notice_without_search(ask_api: AskApi) -> None:
+    """완료 기준 5: 앱과 무관 표시면 조건 칸이 있어도 none이고 off_topic 안내다. 종목 확인(Yahoo)도 하지 않는다."""
+    question = "QQQ 최근 2년 말고 오늘 날씨 알려 줘"
+    ask_api.asker.result = _answer(
+        question, symbols=ask_symbols("QQQ"), period=YEARS_2, off_topic=True
+    )
+    ask_api.yahoo.search_payload = _quotes("QQQ")
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "none",
+        "conditions": {},
+        "notices": [{"kind": "off_topic", "message": ASK_NOTICES["off_topic"]}],
+        "usage": {"used": 1, "limit": 50},
+    }
+    assert ask_api.yahoo.calls == []
+
+
+def test_ask_daily_limit_two_third_request_is_429_and_next_day_starts_at_one(
+    tmp_path: Path,
+) -> None:
+    """완료 기준 6: 한도 2로 만든 앱의 셋째 요청은 429 limit이고 asker를 부르지 않는다. 오늘이 2026-12-11로
+    바뀌면 다시 200이고 used는 1부터다 (그날 날짜를 asker에도 넘긴다)."""
+    asker = FakeAsker(result=COMPARE_ANSWER)
+    with _serve_ask(tmp_path, limit=2, asker=asker) as server:
+        server.yahoo.search_payload = _quotes("QQQ", "QLD")
+        first = _ask(server.client, COMPARE_QUESTION)
+        second = _ask(server.client, COMPARE_QUESTION)
+        third = _ask(server.client, COMPARE_QUESTION)
+        calls_by_third = len(asker.calls)
+        server.today.day = ASK_NEXT_DAY
+        next_day = _ask(server.client, COMPARE_QUESTION)
+    assert [first.status_code, second.status_code] == [200, 200]
+    assert [first.json()["usage"], second.json()["usage"]] == [
+        {"used": 1, "limit": 2},
+        {"used": 2, "limit": 2},
+    ]
+    assert third.status_code == 429
+    assert third.json() == {
+        "detail": {
+            "code": "limit",
+            "message": (
+                "오늘 질문 한도 2회를 다 썼습니다. 한국 시각 자정이 지나면 다시 쓸 수 있습니다."
+            ),
+        }
+    }
+    assert calls_by_third == 2
+    assert next_day.status_code == 200
+    assert next_day.json()["usage"] == {"used": 1, "limit": 2}
+    assert asker.calls[-1][2] == ASK_NEXT_DAY
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=BACKENDS)
+def test_ask_unavailable_asker_returns_503_no_key_by_backend_without_call_or_count(
+    tmp_path: Path, backend: str
+) -> None:
+    """완료 기준 7: available false면 503 no_key이고 방법마다 문구가 다르다. asker도 Yahoo도 부르지 않고 한도도
+    쓰지 않는다: 그 뒤 available true인 첫 요청의 used가 1이다."""
+    asker = FakeAsker(available=False, result=COMPARE_ANSWER)
+    with _serve_ask(tmp_path, backend=backend, asker=asker) as server:
+        server.yahoo.search_payload = _quotes("QQQ", "QLD")
+        refused = _ask(server.client, COMPARE_QUESTION)
+        calls_while_off = list(asker.calls)
+        yahoo_while_off = list(server.yahoo.calls)
+        asker.available = True
+        allowed = _ask(server.client, COMPARE_QUESTION)
+    assert refused.status_code == 503
+    assert refused.json() == {"detail": {"code": "no_key", "message": NO_KEY_MESSAGES[backend]}}
+    assert calls_while_off == []
+    assert yahoo_while_off == []
+    assert allowed.status_code == 200
+    assert allowed.json()["usage"] == {"used": 1, "limit": 50}
+
+
+NO_QUESTION = object()  # 본문에 question 키를 넣지 않는다
+# id → (question 값, 422 message). 짝 없는 서로게이트는 JSON 이스케이프(\ud800)로 실려 서버에서 그대로 살아난다
+BAD_QUESTIONS: dict[str, tuple[object, str]] = {
+    "301-chars": ("가" * 301, QUESTION_MESSAGE),
+    "spaces-only": (" \t\n　 ", QUESTION_MESSAGE),
+    "empty": ("", QUESTION_MESSAGE),
+    "missing": (NO_QUESTION, QUESTION_MESSAGE),
+    "null": (None, QUESTION_MESSAGE),
+    "number": (123, QUESTION_MESSAGE),
+    "lone-surrogate": ("QQQ \ud800 최근 2년", QUESTION_CHARS_MESSAGE),
+}
+
+
+@pytest.mark.parametrize(
+    ("question", "message"), list(BAD_QUESTIONS.values()), ids=list(BAD_QUESTIONS)
+)
+def test_ask_bad_question_returns_422_question_without_call(
+    ask_api: AskApi, question: object, message: str
+) -> None:
+    """완료 기준 8: 질문이 앞뒤 공백을 뺀 1~300자가 아니거나 글이 아니거나 UTF-8로 바꿀 수 없으면 422
+    field question이다. asker·Yahoo를 부르지 않고 한도도 쓰지 않는다 (다음 요청의 used가 1)."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    body: dict[str, Any] = {"conditions": ASK_PANEL}
+    if question is not NO_QUESTION:
+        body["question"] = question
+    response = ask_api.client.post(
+        "/api/ask", content=json.dumps(body), headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": [{"field": "question", "message": message}]}
+    assert ask_api.asker.calls == []
+    assert ask_api.yahoo.calls == []
+    assert _ask(ask_api.client, COMPARE_QUESTION).json()["usage"] == {"used": 1, "limit": 50}
+
+
+@pytest.mark.parametrize("text", ["가" * 300, "\U0001f600" * 300], ids=["hangul-300", "emoji-300"])
+def test_ask_question_of_300_chars_with_spaces_is_accepted(ask_api: AskApi, text: str) -> None:
+    """경계: 앞뒤 공백을 빼면 300자(코드 포인트)인 질문은 받고, asker에는 공백을 뺀 글이 간다."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    response = _ask(ask_api.client, f"  {text}\n ")
+    assert response.status_code == 200
+    assert [call[0] for call in ask_api.asker.calls] == [text]
+
+
+# id → (패널 고칠 것, asker가 받을 지금 조건에서 ASK_PANEL_CONDITIONS와 다른 칸)
+FAILING_PANELS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+    "empty-and-out-of-range": (
+        {"symbols": [], "start": "", "amount": None, "fee_pct": 99, "anchor": 40},
+        {"symbols": (), "start": None, "amount": None, "fee_pct": 99, "anchor": 40},
+    ),
+    "reversed-future-dates-negative-amount": (
+        {
+            "start": "2027-01-01",
+            "end": "",
+            "freq": "weekly",
+            "anchor": 9,
+            "amount": -5,
+            "fee_pct": None,
+        },
+        {
+            "start": date(2027, 1, 1),
+            "end": None,
+            "freq": "weekly",
+            "anchor": 9,
+            "amount": -5,
+            "fee_pct": None,
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"), list(FAILING_PANELS.values()), ids=list(FAILING_PANELS)
+)
+def test_ask_panel_failing_checks_is_accepted(
+    ask_api: AskApi, changes: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """완료 기준 8: 조건 패널이 검사에 걸린 상태(종목 0개, 빈 날짜, 금액 없음, 범위 밖 기준일·수수료)여도 200이다.
+    요청은 형만 보고, 빈 날짜("")는 None으로 asker에 넘긴다."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    response = _ask(ask_api.client, COMPARE_QUESTION, **changes)
+    assert response.status_code == 200
+    assert response.json()["outcome"] == "filled"
+    assert ask_api.asker.calls[0][1] == dataclasses.replace(ASK_PANEL_CONDITIONS, **expected)
+
+
+def test_ask_panel_with_backtest_only_fields_drops_them(ask_api: AskApi) -> None:
+    """패널에 /api/backtest에만 있는 칸(ma_days·switch_ref·include_daily)이 와도 보지 않고 버린다."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    response = _ask(
+        ask_api.client, COMPARE_QUESTION, ma_days=50, switch_ref="QQ Q", include_daily="yes"
+    )
+    assert response.status_code == 200
+    assert ask_api.asker.calls[0][1] == ASK_PANEL_CONDITIONS
+
+
+_PANEL_WITHOUT_CURRENCY = {name: value for name, value in ASK_PANEL.items() if name != "currency"}
+# id → 본문의 conditions 값. None이면 conditions 키를 넣지 않는다
+MALFORMED_PANELS: dict[str, dict[str, Any] | None] = {
+    "nine-symbols": {**ASK_PANEL, "symbols": [f"S{i}" for i in range(9)]},
+    "code-21-chars": {**ASK_PANEL, "symbols": ["A" * 21]},
+    "symbol-not-text": {**ASK_PANEL, "symbols": [1]},
+    "impossible-date": {**ASK_PANEL, "start": "2026-02-31"},
+    "slash-date": {**ASK_PANEL, "end": "2026/12/10"},
+    "unknown-freq": {**ASK_PANEL, "freq": "yearly"},
+    "unknown-currency": {**ASK_PANEL, "currency": "JPY"},
+    "unknown-rule": {**ASK_PANEL, "rule": "lump_sum"},
+    "amount-text": {**ASK_PANEL, "amount": "many"},
+    "missing-currency": _PANEL_WITHOUT_CURRENCY,
+    "no-conditions": None,
+}
+
+
+@pytest.mark.parametrize("conditions", list(MALFORMED_PANELS.values()), ids=list(MALFORMED_PANELS))
+def test_ask_malformed_panel_returns_422_conditions_without_call(
+    ask_api: AskApi, conditions: dict[str, Any] | None
+) -> None:
+    """설계 메모 "새로 정함 3": 종목 8개·코드 20자를 넘거나 형이 틀리면(화면 버그) 422 field conditions다.
+    asker를 부르지 않고 한도도 쓰지 않는다."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    body: dict[str, Any] = {"question": COMPARE_QUESTION}
+    if conditions is not None:
+        body["conditions"] = conditions
+    response = ask_api.client.post("/api/ask", json=body)
+    assert response.status_code == 422
+    assert response.json() == {"detail": [{"field": "conditions", "message": PANEL_MESSAGE}]}
+    assert ask_api.asker.calls == []
+    assert _ask(ask_api.client, COMPARE_QUESTION).json()["usage"] == {"used": 1, "limit": 50}
+
+
+@pytest.mark.parametrize(
+    ("kind", "backend"), FAILURE_CASES, ids=[f"{kind}-{backend}" for kind, backend in FAILURE_CASES]
+)
+def test_ask_failure_kind_maps_to_status_and_backend_message(
+    tmp_path: Path, kind: str, backend: str
+) -> None:
+    """완료 기준 9: asker의 AskError timeout·auth·busy·upstream → 504·502·503·502이고 message는 방법별 문구다
+    (auth·busy·upstream은 AskError 메시지가 아니라 main의 표). 부른 뒤라 실패도 세어 다음 요청의 used가 2다."""
+    asker = FakeAsker(error=ask.AskError(kind))  # type: ignore[arg-type]
+    with _serve_ask(tmp_path, backend=backend, asker=asker) as server:
+        server.yahoo.search_payload = _quotes("QQQ", "QLD")
+        failed = _ask(server.client, COMPARE_QUESTION)
+        asker.error, asker.result = None, COMPARE_ANSWER
+        after = _ask(server.client, COMPARE_QUESTION)
+    status, messages = ASK_FAILURES[kind]
+    assert failed.status_code == status
+    assert failed.json() == {"detail": {"code": kind, "message": messages[backend]}}
+    assert len(asker.calls) == 2
+    assert after.status_code == 200
+    assert after.json()["usage"] == {"used": 2, "limit": 50}
+    assert server.yahoo.calls == ["/v1/finance/search"] * 2  # 실패한 요청은 종목을 확인하지 않는다
+
+
+def test_ask_search_failure_returns_503_lookup_and_counts(ask_api: AskApi) -> None:
+    """완료 기준 10: 종목 검색이 실패하면(FakeYahoo.fail) 503 lookup이다. asker를 부른 뒤라 센다."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.fail = True
+    failed = _ask(ask_api.client, COMPARE_QUESTION)
+    ask_api.yahoo.fail = False
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    after = _ask(ask_api.client, COMPARE_QUESTION)
+    assert failed.status_code == 503
+    assert failed.json() == {"detail": {"code": "lookup", "message": LOOKUP_MESSAGE}}
+    assert after.status_code == 200
+    assert after.json()["usage"] == {"used": 2, "limit": 50}
+
+
+def test_ask_touches_only_yahoo_search_and_writes_no_files(
+    tmp_path: Path, outbound: list[str]
+) -> None:
+    """완료 기준 11: 요청 뒤 Yahoo 호출은 /v1/finance/search뿐이고(차트 없음) 캐시 폴더와 tmp_path에 새 파일이 없다."""
+    with _serve_ask(tmp_path, asker=FakeAsker(result=COMPARE_ANSWER)) as server:
+        server.yahoo.search_payload = _quotes("QQQ", "QLD")
+        before = sorted(tmp_path.rglob("*"))
+        response = _ask(server.client, COMPARE_QUESTION)
+        after = sorted(tmp_path.rglob("*"))
+    assert response.status_code == 200
+    assert server.yahoo.calls
+    assert set(server.yahoo.calls) == {"/v1/finance/search"}
+    assert after == before
+    assert not server.data_dir.exists()
+    assert outbound == []
+
+
+MARK_QUESTION = f"QQQ와 {MARK} 종목을 최근 2년 비교해 줘"
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=BACKENDS)
+def test_ask_logs_one_main_line_without_question_text(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, backend: str
+) -> None:
+    """완료 기준 12: 로그(모든 로거, INFO)에 질문 글이 없다. 질문과 코드 없는 후보의 asked에 표식을 넣는다.
+    src.main 줄은 하나이고 꼴은 "ask <방법>: <글자 수>자, <결과>, 확인한 종목 <수>개, <초>s"다 (설계 메모)."""
+    answer = _answer(
+        MARK_QUESTION,
+        symbols=[{"code": "QQQ", "asked": "QQQ"}, {"code": None, "asked": f"{MARK} 종목"}],
+        period=YEARS_2,
+    )
+    assert answer.conditions.symbols is not None
+    assert (
+        MARK in answer.conditions.symbols[1].asked
+    )  # 표식이 후보에 살아 있어야 이 확인이 뜻이 있다
+    with _serve_ask(tmp_path, backend=backend, asker=FakeAsker(result=answer)) as server:
+        server.yahoo.search_payload = _quotes("QQQ")
+        caplog.set_level(logging.INFO)
+        caplog.clear()
+        response = _ask(server.client, MARK_QUESTION)
+        lines = _main_lines(caplog)
+        text = caplog.text
+    assert response.status_code == 200
+    body = response.json()
+    assert body["conditions"]["symbols"] == ["QQQ"]
+    assert body["notices"] == [
+        {
+            "kind": "not_found",
+            "message": f"찾지 못한 종목: {MARK} 종목. 코드나 영문 이름으로 다시 물어봐 주세요.",
+        }
+    ]
+    assert MARK not in text
+    assert len(lines) == 1, [line.getMessage() for line in lines]
+    assert lines[0].levelno == logging.INFO
+    pattern = rf"ask {backend}: {len(MARK_QUESTION)}자, filled, 확인한 종목 1개, \d+\.\d\ds"
+    assert re.fullmatch(pattern, lines[0].getMessage()), lines[0].getMessage()
+
+
+LOG_OUTCOMES = ["filled", "none", "no_key", "limit", "timeout", "lookup"]
+
+
+@pytest.mark.parametrize("outcome", LOG_OUTCOMES, ids=LOG_OUTCOMES)
+def test_ask_logs_one_main_line_per_outcome_and_warns_only_for_lookup(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, outcome: str
+) -> None:
+    """설계 메모 "로그": 422가 아니면 어느 길로 끝나든 src.main 한 줄이고 결과 자리에 filled·none·실패 code가
+    들어간다. lookup만 WARNING이고 나머지는 INFO다 (timeout 등은 src.ask가 이미 경고한다)."""
+    asker = FakeAsker(result=COMPARE_ANSWER)
+    with _serve_ask(tmp_path, limit=1 if outcome == "limit" else 50, asker=asker) as server:
+        server.yahoo.search_payload = _quotes("QQQ", "QLD")
+        if outcome == "none":
+            asker.result = _answer(COMPARE_QUESTION, off_topic=True)
+        elif outcome == "no_key":
+            asker.available = False
+        elif outcome == "limit":
+            assert _ask(server.client, COMPARE_QUESTION).status_code == 200  # 한도 1을 다 쓴다
+        elif outcome == "timeout":
+            asker.error = ask.AskError("timeout")
+        elif outcome == "lookup":
+            server.yahoo.fail = True
+        caplog.set_level(logging.INFO)
+        caplog.clear()
+        _ask(server.client, COMPARE_QUESTION)
+        lines = _main_lines(caplog)
+        text = caplog.text
+    assert len(lines) == 1, [line.getMessage() for line in lines]
+    message = lines[0].getMessage()
+    pattern = (
+        rf"ask claude-code: {len(COMPARE_QUESTION)}자, {outcome}, 확인한 종목 \d+개, \d+\.\d\ds"
+    )
+    assert re.fullmatch(pattern, message), message
+    assert lines[0].levelno == (logging.WARNING if outcome == "lookup" else logging.INFO)
+    assert COMPARE_QUESTION not in text
+
+
+# 더 볼 것 (설계 메모 "테스트를 둘 곳" 14~27)
+
+
+@pytest.mark.parametrize("kind", ["not_understood", "refused"], ids=["not-understood", "refused"])
+def test_ask_not_understood_and_refused_return_200_none_with_ask_error_text(
+    ask_api: AskApi, kind: str
+) -> None:
+    """알아듣지 못함·거절은 실패가 아니라 200 none이고 안내는 그 kind 하나(str(AskError))다. 부른 뒤라 센다."""
+    ask_api.asker.error = ask.AskError(kind)  # type: ignore[arg-type]
+    response = _ask(ask_api.client, COMPARE_QUESTION)
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "none",
+        "conditions": {},
+        "notices": [{"kind": kind, "message": ASK_NOTICES[kind]}],
+        "usage": {"used": 1, "limit": 50},
+    }
+    assert ask_api.yahoo.calls == []
+
+
+def test_ask_empty_result_from_asker_is_none_with_not_understood_notice(ask_api: AskApi) -> None:
+    """안전망: 가짜 asker가 약속을 어겨 조건도 표시도 없는 결과를 내도 none의 notices는 비지 않는다."""
+    ask_api.asker.result = ask.AskResult(conditions=ask.AskConditions())
+    response = _ask(ask_api.client, COMPARE_QUESTION)
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "none",
+        "conditions": {},
+        "notices": [{"kind": "not_understood", "message": ASK_NOTICES["not_understood"]}],
+        "usage": {"used": 1, "limit": 50},
+    }
+
+
+def test_ask_first_search_hit_with_other_code_is_not_filled(ask_api: AskApi) -> None:
+    """검색 첫 결과가 QQQ여도 후보 QQQM으로 바꿔 넣지 않는다 (코드가 똑같을 때만 채운다)."""
+    question = "QQQM과 QLD를 최근 2년 비교해 줘"
+    ask_api.asker.result = _answer(question, symbols=ask_symbols("QQQM", "QLD"), period=YEARS_2)
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "filled"
+    assert body["conditions"] == {"symbols": ["QLD"], "period": {"kind": "years", "years": 2}}
+    assert body["notices"] == [
+        {
+            "kind": "not_found",
+            "message": "찾지 못한 종목: QQQM. 코드나 영문 이름으로 다시 물어봐 주세요.",
+        }
+    ]
+
+
+def test_ask_search_match_ignores_case(ask_api: AskApi) -> None:
+    """검색 결과 "005930.ks"와 후보 005930.KS는 대소문자만 달라 같은 종목이다. 채우는 것은 후보 코드다."""
+    question = "005930.KS 최근 2년"
+    ask_api.asker.result = _answer(question, symbols=ask_symbols("005930.KS"), period=YEARS_2)
+    ask_api.yahoo.search_payload = _quotes("005930.ks", quote_type="EQUITY")
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["conditions"] == {"symbols": ["005930.KS"], "period": {"kind": "years", "years": 2}}
+    assert body["notices"] == []
+
+
+def test_ask_candidate_without_code_is_not_searched_and_reported_by_asked_text(
+    ask_api: AskApi,
+) -> None:
+    """코드가 없는 후보(모델이 코드를 모름)는 찾지 않고 못 찾음이다. 안내에는 사용자가 친 글(asked)이 들어간다."""
+    question = "삼성전자를 최근 2년 샀다면?"
+    ask_api.asker.result = _answer(
+        question, symbols=[{"code": None, "asked": "삼성전자"}], period=YEARS_2
+    )
+    ask_api.yahoo.search_payload = _quotes("005930.KS", quote_type="EQUITY")
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "none",
+        "conditions": {},
+        "notices": [
+            {
+                "kind": "not_found",
+                "message": (
+                    "찾지 못한 종목: 삼성전자. 종목을 하나도 확인하지 못해 계산하지 않았습니다. "
+                    "코드나 영문 이름으로 다시 물어봐 주세요."
+                ),
+            }
+        ],
+        "usage": {"used": 1, "limit": 50},
+    }
+    assert ask_api.yahoo.queries == []
+    assert ask_api.yahoo.calls == []
+
+
+def test_ask_searches_yahoo_with_codes_only(ask_api: AskApi) -> None:
+    """Yahoo 검색어는 후보의 코드뿐이다. 질문 조각(asked)은 보내지 않고, 응답에도 질문 글이 없다."""
+    question = f"{MARK} QQQ와 QLD를 최근 2년"
+    answer = _answer(
+        question,
+        symbols=[{"code": "QQQ", "asked": f"{MARK} QQQ"}, {"code": "QLD", "asked": "QLD"}],
+        period=YEARS_2,
+    )
+    assert answer.conditions.symbols is not None
+    assert MARK in answer.conditions.symbols[0].asked
+    ask_api.asker.result = answer
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    assert sorted(ask_api.yahoo.queries) == ["QLD", "QQQ"]
+    assert MARK not in response.text
+
+
+def test_ask_search_rejecting_query_counts_as_not_found_not_lookup(ask_api: AskApi) -> None:
+    """Yahoo가 검색어를 받지 않으면(400 Invalid Search Query) market은 결과 없음이라 lookup이 아니라 못 찾음이다."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.search_status = 400
+    response = _ask(ask_api.client, COMPARE_QUESTION)
+    assert response.status_code == 200
+    assert response.json()["outcome"] == "none"
+    assert response.json()["notices"] == [
+        {
+            "kind": "not_found",
+            "message": (
+                "찾지 못한 종목: QQQ, QLD. 종목을 하나도 확인하지 못해 계산하지 않았습니다. "
+                "코드나 영문 이름으로 다시 물어봐 주세요."
+            ),
+        }
+    ]
+
+
+# id → (모델 출력의 표시, 안내 kind 순서)
+FLAG_ONLY: dict[str, tuple[dict[str, bool], list[str]]] = {
+    "advice": ({"asks_advice": True}, ["advice"]),
+    "ignored": ({"unsupported": True}, ["ignored"]),
+    "advice-and-ignored": ({"asks_advice": True, "unsupported": True}, ["advice", "ignored"]),
+}
+
+
+@pytest.mark.parametrize(("flags", "kinds"), list(FLAG_ONLY.values()), ids=list(FLAG_ONLY))
+def test_ask_flags_only_result_returns_none_with_flag_notices(
+    ask_api: AskApi, flags: dict[str, bool], kinds: list[str]
+) -> None:
+    """채울 칸 없이 표시만 있으면 none이고 conditions는 {}, 안내는 advice → ignored 순이다. 검색하지 않는다."""
+    ask_api.asker.result = _answer("뭘 사야 오를까?", **flags)
+    response = _ask(ask_api.client, "뭘 사야 오를까?")
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "none",
+        "conditions": {},
+        "notices": [{"kind": kind, "message": ASK_NOTICES[kind]} for kind in kinds],
+        "usage": {"used": 1, "limit": 50},
+    }
+    assert ask_api.yahoo.calls == []
+
+
+def test_ask_notices_come_in_not_found_too_many_advice_ignored_order(ask_api: AskApi) -> None:
+    """filled의 안내 순서는 not_found → too_many → advice → ignored다 (설계 메모 outcome과 notices 표)."""
+    codes = (NINE_CODES[0], "AAA", *NINE_CODES[1:])
+    question = " ".join(codes) + " 뭐가 오를까"
+    ask_api.asker.result = _answer(
+        question,
+        symbols=ask_symbols(*codes),
+        asks_advice=True,
+        unsupported=True,
+    )
+    ask_api.yahoo.search_payload = _quotes(*NINE_CODES)
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "filled"
+    assert body["conditions"] == {"symbols": list(NINE_CODES[:8])}
+    assert body["notices"] == [
+        {
+            "kind": "not_found",
+            "message": "찾지 못한 종목: AAA. 코드나 영문 이름으로 다시 물어봐 주세요.",
+        },
+        {
+            "kind": "too_many",
+            "message": "종목은 8개까지라 앞의 8개만 넣었습니다. 넣지 않은 종목: DIA.",
+        },
+        {"kind": "advice", "message": ASK_NOTICES["advice"]},
+        {"kind": "ignored", "message": ASK_NOTICES["ignored"]},
+    ]
+
+
+def test_ask_no_symbol_confirmed_keeps_advice_and_ignored_after_not_found(ask_api: AskApi) -> None:
+    """하나도 확인하지 못한 none에도 advice·ignored 안내는 not_found 뒤에 붙는다."""
+    question = "AAA를 살까? 배당 재투자도"
+    ask_api.asker.result = _answer(
+        question, symbols=ask_symbols("AAA"), asks_advice=True, unsupported=True
+    )
+    ask_api.yahoo.search_payload = _quotes("QQQ")
+    response = _ask(ask_api.client, question)
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "none",
+        "conditions": {},
+        "notices": [
+            {
+                "kind": "not_found",
+                "message": (
+                    "찾지 못한 종목: AAA. 종목을 하나도 확인하지 못해 계산하지 않았습니다. "
+                    "코드나 영문 이름으로 다시 물어봐 주세요."
+                ),
+            },
+            {"kind": "advice", "message": ASK_NOTICES["advice"]},
+            {"kind": "ignored", "message": ASK_NOTICES["ignored"]},
+        ],
+        "usage": {"used": 1, "limit": 50},
+    }
+
+
+# id → (모델 출력의 period, 응답 conditions.period)
+PERIOD_SHAPES: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+    "years": (
+        {"kind": "years", "years": 3, "start": None, "end": None},
+        {"kind": "years", "years": 3},
+    ),
+    "all": ({"kind": "all", "years": None, "start": None, "end": None}, {"kind": "all"}),
+    "dates-open-end": (
+        {"kind": "dates", "years": None, "start": "2022-01-01", "end": None},
+        {"kind": "dates", "start": "2022-01-01", "end": None},
+    ),
+    "dates": (
+        {"kind": "dates", "years": None, "start": "2022-01-01", "end": "2023-12-31"},
+        {"kind": "dates", "start": "2022-01-01", "end": "2023-12-31"},
+    ),
+}
+
+
+@pytest.mark.parametrize(("period", "want"), list(PERIOD_SHAPES.values()), ids=list(PERIOD_SHAPES))
+def test_ask_period_shapes_follow_kind(
+    ask_api: AskApi, period: dict[str, Any], want: dict[str, Any]
+) -> None:
+    """기간은 kind가 쓰는 칸만 나간다. dates의 end는 null이어도 키가 남는다 (화면이 오늘로 둔다)."""
+    ask_api.asker.result = _answer("기간만 바꿔 줘", period=period)
+    response = _ask(ask_api.client, "기간만 바꿔 줘")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "filled"
+    assert body["conditions"] == {"period": want}
+    assert body["notices"] == []
+    assert ask_api.yahoo.calls == []
+
+
+# id → 모델 출력에서 종목·기간 말고 채울 칸 (응답 conditions에 그대로 키로 나간다)
+PANEL_FIELD_ANSWERS: dict[str, dict[str, Any]] = {
+    "truthy": {
+        "freq": "weekly",
+        "anchor": 4,
+        "amount": 100_000,
+        "currency": "KRW",
+        "rule": "ma_dip",
+        "fractional": True,
+        "fee_pct": 0.25,
+        "tax": True,
+        "include_fx": True,
+    },
+    "falsy": {
+        "freq": "monthly",
+        "anchor": 31,
+        "amount": 1500,
+        "currency": "USD",
+        "rule": "none",
+        "fractional": False,
+        "fee_pct": 0,
+        "tax": False,
+        "include_fx": False,
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "fields", list(PANEL_FIELD_ANSWERS.values()), ids=list(PANEL_FIELD_ANSWERS)
+)
+def test_ask_answer_panel_fields_are_returned_as_keys_even_when_falsy(
+    ask_api: AskApi, fields: dict[str, Any]
+) -> None:
+    """질문에 있던 칸은 값이 false·0·"none"이어도 키로 나간다 (None만 질문에 없던 것이다)."""
+    ask_api.asker.result = _answer("조건만 바꿔 줘", **fields)
+    response = _ask(ask_api.client, "조건만 바꿔 줘")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "filled"
+    assert body["conditions"] == fields
+    assert ask_api.yahoo.calls == []
+
+
+def test_ask_422_body_does_not_echo_question(
+    ask_api: AskApi, caplog: pytest.LogCaptureFixture
+) -> None:
+    """422 본문과 로그에 질문 글이 없다. 422는 main 로그 줄도 남기지 않는다 (설계 메모 데이터 흐름 2·12)."""
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    response = _ask(ask_api.client, MARK * 30)  # 360자
+    assert response.status_code == 422
+    assert response.json() == {"detail": [{"field": "question", "message": QUESTION_MESSAGE}]}
+    assert MARK not in response.text
+    assert MARK not in caplog.text
+    assert _main_lines(caplog) == []
+
+
+def test_ask_calls_today_once_per_request(ask_api: AskApi) -> None:
+    """오늘은 요청마다 한 번만 읽어 한도와 asker에 같이 쓴다 (자정에 둘이 갈리지 않게)."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    before = ask_api.today.count
+    response = _ask(ask_api.client, COMPARE_QUESTION)
+    assert response.status_code == 200
+    assert ask_api.today.count - before == 1
+
+
+def test_ask_panel_fields_match_panel_conditions() -> None:
+    """요청 conditions의 칸은 ask.PanelConditions의 칸과 같다 (schemas는 ask를 import하지 않는다)."""
+    panel_fields = {field.name for field in dataclasses.fields(ask.PanelConditions)}
+    assert set(schemas.AskPanel.model_fields) == panel_fields
+    assert set(ASK_PANEL) == panel_fields
+
+
+def test_ask_literal_codes_cover_ask_error_kinds() -> None:
+    """200 안내 kind와 실패 code의 값. AskErrorKind의 둘은 안내, 넷은 실패 쪽에 같은 글자로 있다."""
+    outcomes = set(get_args(schemas.AskOutcome))
+    notices = set(get_args(schemas.AskNoticeKind))
+    failures = set(get_args(schemas.AskFailureCode))
+    error_kinds = set(get_args(ask.AskErrorKind))
+    assert outcomes == {"filled", "none"}
+    assert notices == {
+        "off_topic",
+        "not_understood",
+        "refused",
+        "not_found",
+        "too_many",
+        "advice",
+        "ignored",
+    }
+    assert failures == {"no_key", "limit", "timeout", "auth", "busy", "upstream", "lookup"}
+    assert notices & error_kinds == {"not_understood", "refused"}
+    assert failures & error_kinds == {"timeout", "auth", "busy", "upstream"}
+    assert (notices | failures) >= error_kinds
+
+
+def test_ask_failure_messages_cover_both_backends() -> None:
+    """방법마다 다른 문구 넷(no_key·auth·busy·upstream)이 두 방법 모두에 있고 이슈의 문구와 같다."""
+    table = main_module._ASK_FAILURE_MESSAGES
+    assert set(table) == set(get_args(ask.Backend))
+    expected = {
+        backend: {
+            "no_key": NO_KEY_MESSAGES[backend],
+            **{kind: ASK_FAILURES[kind][1][backend] for kind in ("auth", "busy", "upstream")},
+        }
+        for backend in BACKENDS
+    }
+    assert {backend: dict(messages) for backend, messages in table.items()} == expected
+
+
+def test_openapi_ask_post_takes_body_only_and_returns_ask_response(ask_api: AskApi) -> None:
+    """질문은 본문으로만 받는다 (쿼리 인자 없음). 200은 AskResponse, 429·502·503·504는 AskErrorResponse다."""
+    openapi = ask_api.client.get("/openapi.json").json()
+    operations = openapi["paths"]["/api/ask"]
+    assert "get" in operations
+    post = operations["post"]
+    assert "parameters" not in post
+    body_schema = post["requestBody"]["content"]["application/json"]["schema"]
+    assert body_schema == {"$ref": "#/components/schemas/AskRequest"}
+    responses = post["responses"]
+    assert responses["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/AskResponse"
+    }
+    for status in ("429", "502", "503", "504"):
+        schema = responses[status]["content"]["application/json"]["schema"]
+        assert schema == {"$ref": "#/components/schemas/AskErrorResponse"}, status
+    components = openapi["components"]["schemas"]
+    assert list(components["AskRequest"]["properties"]) == ["question", "conditions"]
+    assert list(components["AskResponse"]["properties"]) == [
+        "outcome",
+        "conditions",
+        "notices",
+        "usage",
+    ]
+
+
+def test_get_ask_does_not_use_daily_limit(tmp_path: Path) -> None:
+    """GET /api/ask는 한도를 쓰지 않는다: 여러 번 부른 뒤 한도 1인 앱의 첫 POST가 200이고 used는 1이다."""
+    with _serve_ask(tmp_path, limit=1, asker=FakeAsker(result=COMPARE_ANSWER)) as server:
+        server.yahoo.search_payload = _quotes("QQQ", "QLD")
+        statuses = [server.client.get("/api/ask").status_code for _ in range(3)]
+        response = _ask(server.client, COMPARE_QUESTION)
+    assert statuses == [200, 200, 200]
+    assert response.status_code == 200
+    assert response.json()["usage"] == {"used": 1, "limit": 1}
