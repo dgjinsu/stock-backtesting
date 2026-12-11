@@ -93,13 +93,16 @@ def load_series(symbol: str) -> Series:
 class FakeYahoo:
     """저장한 fixture로 답하는 가짜 Yahoo (httpx.MockTransport의 handler).
 
-    부른 경로와 동시에 처리 중인 요청 수를 센다. fail이면 500, fixture가 없거나 missing에
-    넣은 종목은 404, chart_override가 있으면 차트 요청에 그 JSON을 200으로 돌려준다.
-    extra에 넣은 종목은 fixture 대신 그 JSON으로 답한다.
+    부른 경로와 동시에 처리 중인 요청 수를 센다. 검색 요청은 검색어(q)도 queries에 적는다 (fail이어도).
+    fail이면 500, fixture가 없거나 missing에 넣은 종목은 404, chart_override가 있으면 차트 요청에 그
+    JSON을 200으로 돌려준다. extra에 넣은 종목은 fixture 대신 그 JSON으로 답한다. 검색은 검색어와
+    상관없이 search_payload 하나로 답한다. 검색어별로 fail_queries에 넣으면 500, search_delays에 넣으면
+    그 초만큼 늦게 답한다. 답을 돌려준(끊기지 않은) 검색어는 search_answered에 적는다.
     """
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.queries: list[str] = []
         self.in_flight = 0
         self.max_in_flight = 0
         self.fail = False
@@ -109,16 +112,25 @@ class FakeYahoo:
         self.search_payload: Any = {"quotes": []}
         self.search_status = 200  # Yahoo는 한글 같은 검색어에 400을 준다
         self.search_error = "Invalid Search Query"  # 200이 아닐 때 본문의 description
+        self.fail_queries: set[str] = set()
+        self.search_delays: dict[str, float] = {}
+        self.search_answered: list[str] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         self.calls.append(request.url.path)
+        searching = request.url.path.startswith("/v1/finance/search")
+        query = request.url.params.get("q", "") if searching else ""
+        if searching:
+            self.queries.append(query)
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
-            await asyncio.sleep(0.01)
-            if self.fail:
+            await asyncio.sleep(0.01 + self.search_delays.get(query, 0.0))
+            if searching:
+                self.search_answered.append(query)
+            if self.fail or query in self.fail_queries:
                 return httpx.Response(500, json={"error": "down"})
-            if request.url.path.startswith("/v1/finance/search"):
+            if searching:
                 if self.search_status != 200:
                     error = {"code": "Bad Request", "description": self.search_error}
                     body = {"finance": {"result": None, "error": error}}
@@ -239,13 +251,28 @@ def ask_symbols(*codes: str) -> list[dict[str, str]]:
 
 
 class FakeAsker:
-    """가짜 Asker (src.ask.Asker 모양): create_app(asker=...)에 넣어 SDK 없이 말로 묻기 상태를 정한다.
+    """가짜 Asker (src.ask.Asker 모양): create_app(asker=...)에 넣어 SDK 없이 말로 묻기 상태와 답을 정한다.
 
-    available을 바꾸면 다음 요청에 바로 보인다 (main은 요청마다 읽는다). helpers는 수집 때 읽히므로
-    src.ask를 import하지 않는다. #119에서 ask와 호출 기록을 더한다."""
+    available을 바꾸면 다음 요청에 바로 보인다 (main은 요청마다 읽는다). ask는 받은 것을 calls에
+    (질문, 지금 조건, 오늘)로 먼저 적고, error가 있으면 그것을 던지고, 아니면 result를 돌려준다 (#119).
+    helpers는 수집 때 읽히므로 src.ask를 import하지 않는다: result(ask.AskResult)와 error(ask.AskError)는
+    테스트가 만들어 넣는다."""
 
-    def __init__(self, *, available: bool = True) -> None:
+    def __init__(
+        self, *, available: bool = True, result: Any = None, error: BaseException | None = None
+    ) -> None:
         self.available = available
+        self.result = result
+        self.error = error
+        self.calls: list[tuple[str, Any, date]] = []
+
+    async def ask(self, question: str, current: Any, today: date) -> Any:
+        self.calls.append((question, current, today))
+        if self.error is not None:
+            raise self.error
+        if self.result is None:
+            raise AssertionError("FakeAsker: result나 error를 정하지 않고 불렀다")
+        return self.result
 
 
 # ---------- 가짜 claude (Claude Code로 묻기·판정, 이슈 #124·#125) ----------

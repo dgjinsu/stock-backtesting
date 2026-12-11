@@ -25,7 +25,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -38,8 +38,20 @@ from src.market import Market, MarketError, PriceHistory
 from src.schemas import (
     FIELD_MESSAGES,
     MAX_QUESTION_CHARS,
+    MAX_SYMBOLS,
     AnalysisOut,
+    AskAllOut,
+    AskConditionsOut,
+    AskDatesOut,
+    AskErrorResponse,
+    AskFailureCode,
+    AskNoticeOut,
+    AskPanel,
+    AskRequest,
+    AskResponse,
     AskStatusResponse,
+    AskUsageOut,
+    AskYearsOut,
     BacktestRequest,
     BacktestResponse,
     BaseMissingOut,
@@ -384,6 +396,8 @@ def _to_params(request: Conditions, today: date) -> engine.Params:
 
 
 def _validation_errors(exc: RequestValidationError) -> list[FieldError]:
+    """검사 오류를 항목별 줄로. 같은 field·message 줄은 한 번만 싣는다 (POST /api/ask의 conditions처럼
+    칸 여럿을 한 줄로 묶는 자리에서 되풀이되지 않게)."""
     details: list[FieldError] = []
     for error in exc.errors():
         location = [part for part in error.get("loc", ()) if part not in ("body", "query", "path")]
@@ -394,7 +408,9 @@ def _validation_errors(exc: RequestValidationError) -> list[FieldError]:
             message = "종목 코드는 문자열로 넣어 주세요"
         else:
             message = FIELD_MESSAGES.get(field, "요청 형식이 올바르지 않습니다")
-        details.append(FieldError(field=field, message=message))
+        detail = FieldError(field=field, message=message)
+        if detail not in details:
+            details.append(detail)
     return details
 
 
@@ -967,6 +983,269 @@ async def run_strategy(market: Market, request: StrategyRequest, today: date) ->
     return StrategyResponse(params=request, result=result, errors=ref_errors)
 
 
+# ---------- 말로 묻기 (F-25, 상세 설계 4절 POST /api/ask) ----------
+
+# 실패 code → HTTP 상태
+_ASK_STATUS: Final[Mapping[AskFailureCode, int]] = {
+    "no_key": 503,
+    "limit": 429,
+    "timeout": 504,
+    "auth": 502,
+    "busy": 503,
+    "upstream": 502,
+    "lookup": 503,
+}
+_README_HINT: Final = '준비 방법은 README의 "말로 묻기 준비"에 있습니다.'
+# 방법마다 다른 실패 문구. timeout·not_understood·refused는 ask.AskError의 글을 그대로 쓴다
+_ASK_FAILURE_MESSAGES: Final[
+    Mapping[ask.Backend, Mapping[Literal["no_key", "auth", "busy", "upstream"], str]]
+] = {
+    "api": {
+        "no_key": f"Claude API 키가 없어 말로 묻기를 쓸 수 없습니다. {_README_HINT}",
+        "auth": "Claude API 키가 받아들여지지 않았습니다. 키를 확인해 주세요.",
+        "busy": "Claude API가 지금 요청을 받지 못합니다. 잠시 뒤 다시 물어봐 주세요.",
+        "upstream": "Claude API를 부르지 못했습니다. 잠시 뒤 다시 물어봐 주세요.",
+    },
+    "claude-code": {
+        # 찾기와 판정은 켤 때 한 번이라 다시 켜야 하고, 로그인은 물을 때마다 claude가 읽는다 (결정 d108)
+        "no_key": (
+            "이 PC에서 Claude Code를 찾지 못했거나 실행하지 못해 말로 묻기를 쓸 수 없습니다. "
+            f"설치한 뒤 서버를 다시 켜 주세요. {_README_HINT}"
+        ),
+        "auth": (
+            "Claude Code에 로그인돼 있지 않거나 로그인이 받아들여지지 않았습니다. "
+            "터미널에서 claude를 켜 로그인한 뒤 다시 물어봐 주세요."
+        ),
+        "busy": (
+            "Claude 사용량 한도에 닿았거나 Claude가 지금 요청을 받지 못합니다. "
+            "잠시 뒤 다시 물어봐 주세요."
+        ),
+        "upstream": "Claude Code를 부르지 못했습니다. 잠시 뒤 다시 물어봐 주세요.",
+    },
+}
+_ASK_LOOKUP_MESSAGE: Final = "종목을 확인하지 못했습니다. 잠시 뒤 다시 물어봐 주세요."
+_ASK_NOTICE_MESSAGES: Final[Mapping[Literal["advice", "ignored", "off_topic"], str]] = {
+    "advice": "종목 추천과 전망은 답하지 않습니다. 과거에 이렇게 샀다면 어땠는지만 계산합니다.",
+    "ignored": "조건 패널에 없는 내용은 반영하지 않았습니다.",
+    "off_topic": "적립식 백테스트 조건을 묻는 질문이 아니어서 계산하지 않았습니다.",
+}
+_NOT_FOUND_RETRY: Final = "코드나 영문 이름으로 다시 물어봐 주세요."
+
+
+class _AskFailedError(Exception):
+    """POST /api/ask를 200이 아닌 실패로 끝낸다. 라우트가 로그 한 줄을 남기고 HTTPException으로 바꾼다."""
+
+    def __init__(self, code: AskFailureCode, message: str) -> None:
+        super().__init__(message)
+        self.code: Final[AskFailureCode] = code
+        self.message: Final = message
+
+
+@dataclass(frozen=True, slots=True)
+class _Confirmed:
+    """종목 확인 결과."""
+
+    symbols: tuple[str, ...]  # 채울 코드, MAX_SYMBOLS개까지, 후보 순서
+    dropped: tuple[str, ...]  # 확인됐지만 MAX_SYMBOLS개를 넘어 넣지 않은 코드
+    not_found: tuple[str, ...]  # 찾지 못한 후보의 asked (사용자가 친 글)
+
+    @property
+    def count(self) -> int:
+        """확인한 종목 수 (넣지 않은 것 포함)."""
+        return len(self.symbols) + len(self.dropped)
+
+
+def _panel(panel: AskPanel) -> ask.PanelConditions:
+    """요청의 조건 패널 값을 칸마다 옮긴다. 값은 검사하지 않는다."""
+    return ask.PanelConditions(
+        symbols=tuple(panel.symbols),
+        start=panel.start,
+        end=panel.end,
+        freq=panel.freq,
+        anchor=panel.anchor,
+        amount=panel.amount,
+        currency=panel.currency,
+        fractional=panel.fractional,
+        fee_pct=panel.fee_pct,
+        tax=panel.tax,
+        rule=panel.rule,
+        include_fx=panel.include_fx,
+    )
+
+
+async def _confirm_symbols(market: Market, candidates: Sequence[ask.AskSymbol]) -> _Confirmed:
+    """후보마다 market.search(코드)로 찾는다. 결과에 코드가 똑같은(대소문자 무시) 종목이 있을 때만 확인이다.
+
+    검색어는 후보의 코드뿐이다 (질문 조각 asked는 보내지 않는다). 코드가 없는 후보는 찾지 않고 못 찾음이다.
+    같은 코드는 한 번만 찾고, 검색 첫 결과로 바꿔 넣지 않는다. 겹쳐 부르고(동시 수는 market이 정한다),
+    하나라도 MarketError면 남은 검색을 끄고 MarketError 하나를 올린다."""
+    codes = list(dict.fromkeys(c.code for c in candidates if c.code is not None))
+    found: set[str] = set()
+
+    async def check(code: str) -> None:
+        hits = await market.search(code)
+        if any(hit.symbol.upper() == code.upper() for hit in hits):
+            found.add(code)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            for code in codes:
+                group.create_task(check(code))
+    except* MarketError as errors:
+        raise MarketError(_ASK_LOOKUP_MESSAGE) from errors
+    symbols: list[str] = []
+    not_found: list[str] = []
+    for candidate in candidates:
+        if candidate.code is not None and candidate.code in found:
+            if candidate.code not in symbols:
+                symbols.append(candidate.code)
+        else:
+            not_found.append(candidate.asked)
+    return _Confirmed(
+        symbols=tuple(symbols[:MAX_SYMBOLS]),
+        dropped=tuple(symbols[MAX_SYMBOLS:]),
+        not_found=tuple(not_found),
+    )
+
+
+def _period_out(period: ask.AskPeriod) -> AskYearsOut | AskAllOut | AskDatesOut:
+    """기간은 kind가 쓰는 칸만 싣는다. dates의 end는 None이어도 싣는다 (화면이 오늘로 둔다)."""
+    match period:
+        case ask.AskPeriod(kind="years", years=int() as years):
+            return AskYearsOut(kind="years", years=years)
+        case ask.AskPeriod(kind="all"):
+            return AskAllOut(kind="all")
+        case ask.AskPeriod(kind="dates", start=date() as start):
+            return AskDatesOut(kind="dates", start=start, end=period.end)
+    raise ValueError(f"기간 모양이 맞지 않습니다: {period.kind}")
+
+
+def _filled_fields(conditions: ask.AskConditions) -> dict[str, object]:
+    """종목 말고 채울 칸. None이 아닌 칸만 담는다 (false·0·"none"도 질문에 있던 값이다)."""
+    fields: dict[str, object] = {}
+    if conditions.period is not None:
+        fields["period"] = _period_out(conditions.period)
+    for name in (
+        "freq",
+        "anchor",
+        "amount",
+        "currency",
+        "rule",
+        "fractional",
+        "fee_pct",
+        "tax",
+        "include_fx",
+    ):
+        value = getattr(conditions, name)
+        if value is not None:
+            fields[name] = value
+    return fields
+
+
+def _none_answer(notices: list[AskNoticeOut], usage: AskUsageOut) -> AskResponse:
+    """계산할 조건이 없는 200. notices가 비면 알아듣지 못함 안내를 넣는다 (화면이 늘 무언가 보이게)."""
+    if not notices:
+        notices = [AskNoticeOut(kind="not_understood", message=str(ask.AskError("not_understood")))]
+    return AskResponse(outcome="none", conditions=AskConditionsOut(), notices=notices, usage=usage)
+
+
+def _ask_answer(
+    result: ask.AskResult, confirmed: _Confirmed | None, usage: AskUsageOut
+) -> AskResponse:
+    """조건 결과와 종목 확인으로 200 응답을 만든다. 안내는 not_found → too_many → advice → ignored 순이다.
+
+    종목 후보가 있었는데 하나도 확인하지 못하면 다른 칸이 있어도 none이다 (다른 종목으로 계산되지 않게).
+    채울 칸이 없으면 none이다. off_topic은 라우트가 먼저 거른다."""
+    notices: list[AskNoticeOut] = []
+    fields: dict[str, object] = {}
+    if confirmed is not None:
+        if confirmed.not_found:
+            names = ", ".join(confirmed.not_found)
+            none_found = (
+                "" if confirmed.symbols else "종목을 하나도 확인하지 못해 계산하지 않았습니다. "
+            )
+            notices.append(
+                AskNoticeOut(
+                    kind="not_found",
+                    message=f"찾지 못한 종목: {names}. {none_found}{_NOT_FOUND_RETRY}",
+                )
+            )
+        if confirmed.dropped:
+            notices.append(
+                AskNoticeOut(
+                    kind="too_many",
+                    message=(
+                        f"종목은 {MAX_SYMBOLS}개까지라 앞의 {MAX_SYMBOLS}개만 넣었습니다. "
+                        f"넣지 않은 종목: {', '.join(confirmed.dropped)}."
+                    ),
+                )
+            )
+        if confirmed.symbols:
+            fields["symbols"] = list(confirmed.symbols)
+    if result.asks_advice:
+        notices.append(AskNoticeOut(kind="advice", message=_ASK_NOTICE_MESSAGES["advice"]))
+    if result.ignored:
+        notices.append(AskNoticeOut(kind="ignored", message=_ASK_NOTICE_MESSAGES["ignored"]))
+    if confirmed is not None and not confirmed.symbols:
+        return _none_answer(notices, usage)
+    fields.update(_filled_fields(result.conditions))
+    if not fields:
+        return _none_answer(notices, usage)
+    return AskResponse(
+        outcome="filled",
+        conditions=AskConditionsOut.model_validate(fields),
+        notices=notices,
+        usage=usage,
+    )
+
+
+async def _answer_question(
+    request: AskRequest,
+    *,
+    asker: ask.Asker,
+    limit: ask.DailyLimit,
+    market: Market,
+    backend: ask.Backend,
+    today: Callable[[], date],
+) -> tuple[AskResponse, int]:
+    """쓸 수 있나 → 하루 한도 → asker → 종목 확인 → 응답. (응답, 확인한 종목 수)를 돌려주고
+    200이 아니면 _AskFailedError를 던진다.
+
+    한도는 asker를 부르기 바로 앞에서 센다: 쓸 수 없음·한도 초과는 세지 않고, 그 뒤는 어떻게 끝나든 센다.
+    오늘은 한 번만 읽어 한도와 asker에 같이 쓴다 (자정에 둘이 갈리지 않게)."""
+    if not asker.available:
+        raise _AskFailedError("no_key", _ASK_FAILURE_MESSAGES[backend]["no_key"])
+    day = today()
+    if not limit.take(day):
+        raise _AskFailedError(
+            "limit",
+            f"오늘 질문 한도 {limit.limit}회를 다 썼습니다. "
+            "한국 시각 자정이 지나면 다시 쓸 수 있습니다.",
+        )
+    usage = AskUsageOut(used=limit.used(day), limit=limit.limit)
+    try:
+        result = await asker.ask(request.question, _panel(request.conditions), day)
+    except ask.AskError as error:
+        match error.kind:
+            case "not_understood" | "refused" as kind:
+                return _none_answer([AskNoticeOut(kind=kind, message=str(error))], usage), 0
+            case "timeout":
+                raise _AskFailedError("timeout", str(error)) from None
+            case kind:
+                raise _AskFailedError(kind, _ASK_FAILURE_MESSAGES[backend][kind]) from None
+    if result.off_topic:  # 조건 칸이 있어도 계산하지 않으니 종목도 확인하지 않는다
+        notice = AskNoticeOut(kind="off_topic", message=_ASK_NOTICE_MESSAGES["off_topic"])
+        return _none_answer([notice], usage), 0
+    candidates = result.conditions.symbols
+    confirmed: _Confirmed | None = None
+    if candidates:
+        try:
+            confirmed = await _confirm_symbols(market, candidates)
+        except MarketError:
+            raise _AskFailedError("lookup", _ASK_LOOKUP_MESSAGE) from None
+    return _ask_answer(result, confirmed, usage), 0 if confirmed is None else confirmed.count
+
+
 # ---------- 앱 ----------
 
 
@@ -983,6 +1262,7 @@ def create_app(
     asker는 settings.ask_backend로 고른다: api는 ask.connect, claude-code는 작업 폴더를 만들고
     claude_command()로 찾은 명령을 ask.connect_claude_code로 판정한다. claude_command를 넣지 않으면
     PATH에서 찾는다 (켤 때 부른다). asker를 넣으면 방법·찾기를 보지 않는다.
+    말로 묻기 하루 한도(settings.ask_daily_limit)도 켤 때 만든다. 서버를 다시 켜면 0부터다.
     """
     settings = settings or Settings.from_env(os.environ)
 
@@ -1017,6 +1297,7 @@ def create_app(
                     env=os.environ,
                     timeout_s=ask.PROBE_TIMEOUT_S,
                 )
+            app.state.ask_limit = ask.DailyLimit(settings.ask_daily_limit)
             yield
 
     app = FastAPI(title=APP_TITLE, version="0.1.0", lifespan=lifespan)
@@ -1074,6 +1355,43 @@ def create_app(
             max_chars=MAX_QUESTION_CHARS,
             backend=settings.ask_backend,
         )
+
+    @app.post(
+        "/api/ask",
+        response_model_exclude_unset=True,  # 조건은 채울 칸만 키로 나간다
+        responses={status: {"model": AskErrorResponse} for status in (429, 502, 503, 504)},
+    )
+    async def ask_question(request: AskRequest) -> AskResponse:
+        # 질문은 본문으로만 받는다. 로그에는 방법·글자 수·결과·확인한 종목 수·시간만 적는다 (질문 글은 없다)
+        started = time.monotonic()
+        outcome: str = "error"
+        confirmed = 0
+        try:
+            response, confirmed = await _answer_question(
+                request,
+                asker=app.state.asker,
+                limit=app.state.ask_limit,
+                market=app.state.market,
+                backend=settings.ask_backend,
+                today=today,
+            )
+            outcome = response.outcome
+            return response
+        except _AskFailedError as failure:
+            outcome = failure.code
+            detail = {"code": failure.code, "message": failure.message}
+            raise HTTPException(status_code=_ASK_STATUS[failure.code], detail=detail) from None
+        finally:
+            # timeout·auth·busy·upstream은 src.ask가 이미 경고했다. 종목 확인 실패만 여기서 경고한다
+            logger.log(
+                logging.WARNING if outcome == "lookup" else logging.INFO,
+                "ask %s: %d자, %s, 확인한 종목 %d개, %.2fs",
+                settings.ask_backend,
+                len(request.question),
+                outcome,
+                confirmed,
+                time.monotonic() - started,
+            )
 
     @app.get("/api/search")
     async def search(q: str = Query("", max_length=50)) -> list[SearchHitOut]:
