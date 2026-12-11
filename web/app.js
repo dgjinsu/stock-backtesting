@@ -26,7 +26,7 @@ import {
   validate as validateCond,
 } from "./conditions.js";
 import { analysisPanel } from "./analysis.js";
-import { askBox, asking, initAsk, syncAsk } from "./ask.js";
+import { askBox, asking, clearAskMessage, initAsk, syncAsk } from "./ask.js";
 import { buysSection, csvButton } from "./buys.js";
 import { cardBuysText, headLines } from "./buysdata.js";
 import { sparkline } from "./chartdata.js";
@@ -493,6 +493,8 @@ function setLoading(on) {
   if (on) focusBeforeLoading = document.activeElement;
   renderSymbols(); // 줄마다 "받는 중"을 켜고 끈다
   $("run").disabled = on || asking() || Object.keys(validate()).length > 0;
+  // 계산 중에는 [묻기]를 잠근다. 포커스를 되돌리기 전에 풀어야 [묻기]로 돌아간다
+  syncAsk();
   if (!on) {
     // 잠긴 버튼에 있던 포커스는 브라우저가 body로 옮긴다. 다른 곳으로 옮겨 가지 않았으면 되돌린다
     const lost = !document.activeElement || document.activeElement === document.body;
@@ -506,7 +508,6 @@ function setLoading(on) {
   $("run-label").textContent = on ? "계산 중…" : "계산하기";
   setStatus(on ? `${state.symbols.length}개 종목 주가를 받고 계산하는 중입니다` : "");
   $("output").classList.toggle("dim", on);
-  syncAsk(); // 계산 중에는 [묻기]를 잠근다
   if ($("output").hidden) {
     const busy = [
       h("p", { class: "empty-title", text: "계산하는 중입니다…" }),
@@ -559,6 +560,7 @@ async function run({ askNote = null } = {}) {
   const errors = validate();
   showErrors(errors);
   if (Object.keys(errors).length || state.loading) return;
+  clearAskMessage();
   // 계산 중에도 조건을 바꿀 수 있으니, 주소와 색은 보낸 때의 조건으로 만든다
   const sent = cond();
   const slots = new Map(state.symbols.map((s) => [s.code, s.slot]));

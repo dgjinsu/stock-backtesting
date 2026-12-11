@@ -59,6 +59,10 @@ export function initAsk({ cond, fill, setStatus, busy, refresh }) {
   $("ask-switch").addEventListener("click", toggle);
   const input = $("ask-q");
   input.addEventListener("keydown", onKey);
+  // 조합을 새로 시작하면 지난 Enter의 기다림은 버린다 (묻지 않은 채 남아 있다 저절로 묻지 않게)
+  input.addEventListener("compositionstart", () => {
+    ask.composing = false;
+  });
   input.addEventListener("compositionend", () => {
     if (!ask.composing) return;
     ask.composing = false;
@@ -86,6 +90,11 @@ export function asking() {
 /** 계산 중 상태가 바뀌면 [묻기] 잠금을 다시 맞춘다 (app.js setLoading이 부른다). */
 export function syncAsk() {
   render();
+}
+
+/** 계산을 시작하면 질문 칸 아래 글을 지운다. 지난 질문의 글이 새 결과와 섞여 보이지 않게 한다. */
+export function clearAskMessage() {
+  setMessage([]);
 }
 
 /**
@@ -143,18 +152,20 @@ function toggle() {
   render();
 }
 
-/** 질문 칸의 Enter는 [묻기]다. 폼 제출(계산하기)로 새지 않게 늘 막는다. */
+/**
+ * 질문 칸의 Enter는 [묻기]다. 꾸밈키를 같이 눌러도 폼 제출(계산하기)로 새지 않게 늘 막고,
+ * 묻기는 꾸밈키가 없을 때만 한다.
+ */
 function onKey(event) {
-  if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
-    return;
-  }
+  if (event.key !== "Enter") return;
   event.preventDefault();
-  // 한글 조합 중 Enter는 조합을 끝낸 뒤(compositionend) 한 번 묻는다
-  if (event.isComposing || event.keyCode === 229) {
+  if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+  // 한글 조합 중 Enter는 조합을 끝낸 뒤(compositionend) 한 번 묻는다. 맥 사파리처럼
+  // compositionend가 먼저 오면 이 keydown은 isComposing false·keyCode 229이니 바로 묻는다
+  if (event.isComposing) {
     ask.composing = true;
     return;
   }
-  ask.composing = false;
   submit();
 }
 
@@ -184,6 +195,7 @@ function setAsking(on) {
 }
 
 async function submit() {
+  ask.composing = false;
   if (ask.asking || app.busy() || askGate(ask.enabled, ask.status).locked) return;
   const question = $("ask-q").value.trim();
   if (!question) {
