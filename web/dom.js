@@ -1,5 +1,5 @@
 // DOM을 만드는 작은 도우미. 화면 모듈(app.js, charts.js, linechart.js, analysis.js, strategy.js, buys.js,
-// saved.js, compare.js)이 같이 쓴다.
+// saved.js, compare.js, ask.js)이 같이 쓴다.
 
 import { DASHES } from "./chartdata.js";
 

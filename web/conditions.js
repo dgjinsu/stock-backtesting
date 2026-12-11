@@ -38,6 +38,18 @@ export const BUY_RULES = [
 export const DEFAULT_RULE = "none";
 const RULE_KEYS = BUY_RULES.map((r) => r.key);
 
+/** 투자 통화마다 처음 금액 (상세 설계 5절 투자 통화: 2,000,000원 ↔ $1,500). */
+export const DEFAULT_AMOUNTS = Object.freeze({ KRW: 2_000_000, USD: 1_500 });
+
+/**
+ * 투자 통화를 바꿀 때의 금액. 금액이 앞 통화의 기본값이면 새 통화의 기본값, 아니면 그대로다.
+ * 통화 버튼(app.js)과 말로 묻기에서 통화만 바뀔 때(askdata.js)가 같이 쓴다.
+ */
+export function amountAfterCurrency(amount, from, to) {
+  if (from === to || amount !== DEFAULT_AMOUNTS[from]) return amount;
+  return DEFAULT_AMOUNTS[to] ?? amount;
+}
+
 /**
  * 조건 패널 기본값 (종목·기간 밖의 칸). 처음 화면(app.js state)과 저장한 조건 불러오기(F-21)가 같이 쓴다.
  * tax는 해외주식 양도세 어림(F-20), includeFx는 환율 변동 포함(F-24, 끄면 주소 fx=0), rule은 매수
@@ -47,7 +59,7 @@ export const COND_DEFAULTS = Object.freeze({
   freq: "monthly",
   monthDay: 1,
   weekDay: 0,
-  amount: 2_000_000,
+  amount: DEFAULT_AMOUNTS.KRW,
   currency: "KRW",
   fractional: true,
   fee: 0,
