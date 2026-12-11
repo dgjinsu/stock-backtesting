@@ -2789,13 +2789,16 @@ def test_claude_api_ask_sends_no_forced_tool_choice_and_opts_into_server_fallbac
     [
         [THINKING_BLOCK, _text(COMPARE_TEXT)],
         [FALLBACK_BLOCK, THINKING_BLOCK, _text(COMPARE_TEXT)],
+        [_text(COMPARE_TEXT[:40]), FALLBACK_BLOCK, THINKING_BLOCK, _text(COMPARE_TEXT)],
     ],
-    ids=["thinking-then-text", "after-fallback"],
+    ids=["thinking-then-text", "after-fallback", "declined-partial-then-fallback"],
 )
 def test_claude_api_ask_compare_output_maps_to_qqq_qld_two_years_without_freq_and_amount(
     outbound: list[str], content: list[dict[str, Any]]
 ) -> None:
-    """text 블록은 위치가 아니라 형으로 찾는다. 앞에 생각 블록(글이 빔)이나 폴백 경계 블록이 와도 같다."""
+    """text 블록은 위치가 아니라 형으로 찾는다. 앞에 생각 블록(글이 빔)이나 폴백 경계 블록이 와도 같다.
+
+    폴백 경계 앞은 거절한 모델이 내다 만 출력이다 (PR #130 Actions 리뷰 필수 1). 그 text는 읽지 않는다."""
     result = _api_ask(_api_asker(_FakeApi((200, sdk_message(content)))))
     assert _candidates(result) == COMPARE_CANDIDATES
     assert result.conditions.period == AskPeriod(kind="years", years=2)
@@ -2863,6 +2866,11 @@ API_KIND_CASES: dict[str, tuple[ApiReply, str]] = {
         "refused",
     ),
     "refused-after-fallback": ((200, sdk_message([FALLBACK_BLOCK], "refusal")), "refused"),
+    # 폴백 모델이 text를 내지 않았으면 거절한 모델의 text(경계 앞)는 맞는 JSON이어도 읽지 않는다
+    "text-only-before-fallback": (
+        (200, sdk_message([_text(COMPARE_TEXT), FALLBACK_BLOCK, THINKING_BLOCK])),
+        "not_understood",
+    ),
     "http-401": ((401, sdk_error(401, "authentication_error")), "auth"),
     "http-403": ((403, sdk_error(403, "permission_error")), "auth"),
     "credentials-error": ("CredentialsError", "auth"),
@@ -3080,15 +3088,20 @@ def test_connect_builds_sdk_client_with_two_retries_and_open_telemetry_off(
     import anthropic
 
     real = anthropic.AsyncAnthropic
-    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    calls: list[tuple[tuple[object, ...], dict[str, Any]]] = []
+    made: list[anthropic.AsyncAnthropic] = []
 
-    def record(*args: object, **kwargs: object) -> anthropic.AsyncAnthropic:
+    def record(*args: object, **kwargs: Any) -> anthropic.AsyncAnthropic:
         calls.append((args, kwargs))
-        return real(api_key="test", max_retries=0)
+        client = real(api_key="test", **kwargs)
+        made.append(client)
+        return client
 
     monkeypatch.setattr(anthropic, "AsyncAnthropic", record)
     _close(ask.connect(API_MODEL))
     assert calls == [((), {"max_retries": API_MAX_RETRIES, "open_telemetry": False})]
+    # 진짜 클라이언트에서도 꺼졌는지 본다 (SDK 2.19.0 기본은 켜짐. PR #130 리뷰 참고 3)
+    assert [client.open_telemetry["traces"]["enabled"] for client in made] == [False]
     assert outbound == []
 
 

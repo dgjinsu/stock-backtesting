@@ -733,14 +733,17 @@ def _api_kind(error: BaseException) -> AskErrorKind:
 def _read_message(message: "anthropic.types.beta.BetaMessage", *, question: str) -> AskResult:
     """응답을 조건이나 AskError로 바꾼다. 거절, 잘림, text 블록 순서로 본다.
 
-    text 블록은 위치가 아니라 형으로 찾는다 (앞에 생각 블록이나 폴백 블록이 올 수 있다). 모델 출력은
-    kind를 가르는 데만 쓰고 로그·예외 메시지에 넣지 않는다.
+    읽는 것은 마지막 fallback 블록 뒤(폴백이 없으면 처음부터)의 첫 text 블록이다. fallback 블록 앞은
+    거절한 모델이 내다 만 출력이라 읽지 않는다. text 블록은 위치가 아니라 형으로 찾는다 (앞에 생각
+    블록이 올 수 있다). 모델 출력은 kind를 가르는 데만 쓰고 로그·예외 메시지에 넣지 않는다.
     """
     if message.stop_reason == "refusal":
         raise AskError("refused")
     if message.stop_reason in _CUT_OFF:
         raise AskError("not_understood")
-    text = next((block.text for block in message.content if block.type == "text"), "")
+    blocks = message.content
+    last = max((i + 1 for i, block in enumerate(blocks) if block.type == "fallback"), default=0)
+    text = next((block.text for block in blocks[last:] if block.type == "text"), "")
     try:
         raw = json.loads(text)
     except ValueError:
