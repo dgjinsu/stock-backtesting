@@ -3692,15 +3692,17 @@ def _serve_ask(
     backend: str = "claude-code",
     limit: int = 50,
     asker: FakeAsker | None = None,
+    raise_server_exceptions: bool = True,
 ) -> Iterator[AskApi]:
-    """asker를 넣은 서버 (찾기·판정을 타지 않는다). 방법(ASK_BACKEND)과 하루 한도는 Settings로 준다."""
+    """asker를 넣은 서버 (찾기·판정을 타지 않는다). 방법(ASK_BACKEND)과 하루 한도는 Settings로 준다.
+    raise_server_exceptions가 False면 서버 오류를 500 응답으로 받는다."""
     fake = asker if asker is not None else FakeAsker()
     today = Today()
     data_dir = tmp_path / "data"
     with _fake_market(data_dir) as (market, yahoo, _):
         settings = Settings(data_dir=data_dir, ask_backend=backend, ask_daily_limit=limit)  # type: ignore[arg-type]
         server = create_app(settings, market=market, today=today, asker=fake)
-        with TestClient(server) as client:
+        with TestClient(server, raise_server_exceptions=raise_server_exceptions) as client:
             yield AskApi(client, yahoo, fake, today, data_dir)
 
 
@@ -4033,6 +4035,9 @@ MALFORMED_PANELS: dict[str, dict[str, Any] | None] = {
     "amount-text": {**ASK_PANEL, "amount": "many"},
     "missing-currency": _PANEL_WITHOUT_CURRENCY,
     "no-conditions": None,
+    # 칸이 여럿 틀려도 422는 한 줄이다 (같은 field·message 줄을 되풀이하지 않는다)
+    "two-fields-wrong": {**ASK_PANEL, "freq": "yearly", "currency": "JPY"},
+    "three-symbols-not-text": {**ASK_PANEL, "symbols": [1, 2, 3]},
 }
 
 
@@ -4087,6 +4092,47 @@ def test_ask_search_failure_returns_503_lookup_and_counts(ask_api: AskApi) -> No
     after = _ask(ask_api.client, COMPARE_QUESTION)
     assert failed.status_code == 503
     assert failed.json() == {"detail": {"code": "lookup", "message": LOOKUP_MESSAGE}}
+    assert after.status_code == 200
+    assert after.json()["usage"] == {"used": 2, "limit": 50}
+
+
+def test_ask_one_search_failure_returns_lookup_and_stops_other_searches(ask_api: AskApi) -> None:
+    """검색 하나만 실패해도 503 lookup이고 남은 검색은 끝까지 가지 않는다 (늦게 답할 QLD 검색을 끈다)."""
+    ask_api.asker.result = COMPARE_ANSWER
+    ask_api.yahoo.search_payload = _quotes("QQQ", "QLD")
+    ask_api.yahoo.fail_queries = {"QQQ"}
+    ask_api.yahoo.search_delays = {"QLD": 5.0}
+    started = time.monotonic()
+    response = _ask(ask_api.client, COMPARE_QUESTION)
+    elapsed = time.monotonic() - started
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "lookup", "message": LOOKUP_MESSAGE}}
+    assert sorted(ask_api.yahoo.queries) == ["QLD", "QQQ"]  # 둘 다 보냈고
+    assert ask_api.yahoo.search_answered == ["QQQ"]  # QLD는 답을 받기 전에 껐다
+    assert ask_api.yahoo.in_flight == 0
+    assert elapsed < 4
+
+
+def test_ask_asker_bug_is_500_counted_and_logged_as_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """asker가 AskError가 아닌 예외를 내면(코드 버그) 숨기지 않아 500이다. 부른 뒤라 세고, src.main 한 줄의
+    결과 자리는 error다. 질문 글은 로그에 없다."""
+    asker = FakeAsker(error=RuntimeError("버그"))
+    with _serve_ask(tmp_path, asker=asker, raise_server_exceptions=False) as server:
+        server.yahoo.search_payload = _quotes("QQQ", "QLD")
+        caplog.set_level(logging.INFO)
+        caplog.clear()
+        failed = _ask(server.client, COMPARE_QUESTION)
+        lines = _main_lines(caplog)
+        text = caplog.text
+        asker.error, asker.result = None, COMPARE_ANSWER
+        after = _ask(server.client, COMPARE_QUESTION)
+    assert failed.status_code == 500
+    assert len(lines) == 1, [line.getMessage() for line in lines]
+    pattern = rf"ask claude-code: {len(COMPARE_QUESTION)}자, error, 확인한 종목 0개, \d+\.\d\ds"
+    assert re.fullmatch(pattern, lines[0].getMessage()), lines[0].getMessage()
+    assert COMPARE_QUESTION not in text
     assert after.status_code == 200
     assert after.json()["usage"] == {"used": 2, "limit": 50}
 

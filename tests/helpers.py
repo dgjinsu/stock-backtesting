@@ -96,7 +96,8 @@ class FakeYahoo:
     부른 경로와 동시에 처리 중인 요청 수를 센다. 검색 요청은 검색어(q)도 queries에 적는다 (fail이어도).
     fail이면 500, fixture가 없거나 missing에 넣은 종목은 404, chart_override가 있으면 차트 요청에 그
     JSON을 200으로 돌려준다. extra에 넣은 종목은 fixture 대신 그 JSON으로 답한다. 검색은 검색어와
-    상관없이 search_payload 하나로 답한다.
+    상관없이 search_payload 하나로 답한다. 검색어별로 fail_queries에 넣으면 500, search_delays에 넣으면
+    그 초만큼 늦게 답한다. 답을 돌려준(끊기지 않은) 검색어는 search_answered에 적는다.
     """
 
     def __init__(self) -> None:
@@ -111,18 +112,25 @@ class FakeYahoo:
         self.search_payload: Any = {"quotes": []}
         self.search_status = 200  # Yahoo는 한글 같은 검색어에 400을 준다
         self.search_error = "Invalid Search Query"  # 200이 아닐 때 본문의 description
+        self.fail_queries: set[str] = set()
+        self.search_delays: dict[str, float] = {}
+        self.search_answered: list[str] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         self.calls.append(request.url.path)
-        if request.url.path.startswith("/v1/finance/search"):
-            self.queries.append(request.url.params.get("q", ""))
+        searching = request.url.path.startswith("/v1/finance/search")
+        query = request.url.params.get("q", "") if searching else ""
+        if searching:
+            self.queries.append(query)
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
-            await asyncio.sleep(0.01)
-            if self.fail:
+            await asyncio.sleep(0.01 + self.search_delays.get(query, 0.0))
+            if searching:
+                self.search_answered.append(query)
+            if self.fail or query in self.fail_queries:
                 return httpx.Response(500, json={"error": "down"})
-            if request.url.path.startswith("/v1/finance/search"):
+            if searching:
                 if self.search_status != 200:
                     error = {"code": "Bad Request", "description": self.search_error}
                     body = {"finance": {"result": None, "error": error}}
