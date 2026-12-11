@@ -914,13 +914,21 @@ function attr(tag, name) {
   return tag.match(new RegExp(`\\s${name}\\s*=\\s*"([^"]*)"`, "i"))?.[1] ?? null;
 }
 
-test('index.html 질문 칸(#ask-q): input, maxlength="300"(= ASK_MAX_CHARS), autocomplete="off"', () => {
+test('index.html 질문 칸(#ask-q): textarea rows="3", maxlength="300"(= ASK_MAX_CHARS), autocomplete="off"', () => {
   const input = openTag("ask-q");
-  assert.match(input, /^<input\b/i);
+  // 패널 폭 여러 줄 칸 (이슈 #132): 한 줄 칸은 짧은 질문도 앞이 잘렸다
+  assert.match(input, /^<textarea\b/i);
+  assert.equal(attr(input, "rows"), "3");
   assert.equal(attr(input, "maxlength"), String(ASK_MAX_CHARS));
   assert.equal(attr(input, "maxlength"), "300");
   // 브라우저 입력 기록에 질문 글이 남지 않게 (질문 글은 어디에도 남기지 않는다)
   assert.equal(attr(input, "autocomplete"), "off");
+});
+
+test("index.html [묻기]는 질문 칸 아래(뒤)에 온다 (질문 칸이 패널 폭을 다 쓴다, 이슈 #132)", () => {
+  assert.ok(HTML.indexOf('id="ask-q"') < HTML.indexOf('id="ask-go"'));
+  // 질문 칸과 [묻기]를 한 줄로 나눠 쓰던 .ask-row가 없다
+  assert.doesNotMatch(HTML, /class="ask-row"/);
 });
 
 test('index.html [묻기](#ask-go): type="button" (submit이면 누를 때마다 계산하기도 돈다)', () => {
