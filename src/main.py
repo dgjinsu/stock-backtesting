@@ -15,6 +15,7 @@ import mimetypes
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -148,13 +149,14 @@ class Settings:
     local_appdata: Path | None = None  # LOCALAPPDATA. exe의 기본 캐시 자리
     ask_model: str = DEFAULT_ASK_MODEL  # 말로 묻기의 Claude 모델 ID. ASK_MODEL
     ask_daily_limit: int = DEFAULT_ASK_DAILY_LIMIT  # 말로 묻기 하루 질문 수, 1 이상
+    ask_backend: ask.Backend = "claude-code"  # 말로 묻기 방법. ASK_BACKEND (결정 d107)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Settings":
         """환경변수에서 설정을 읽는다.
 
-        PORT가 1~65535 숫자가 아니거나 ASK_DAILY_LIMIT가 1 이상의 정수가 아니면 ValueError.
-        ASK_MODEL은 앞뒤 공백을 빼고, 빈 글이면 기본 모델이다.
+        PORT가 1~65535 숫자가 아니거나 ASK_DAILY_LIMIT가 1 이상의 정수가 아니거나 ASK_BACKEND가
+        claude-code·api가 아니면 ValueError. ASK_MODEL은 앞뒤 공백을 빼고, 빈 글이면 기본 모델이다.
         """
         port_text = env.get("PORT", str(DEFAULT_PORT))
         if not port_text.isdecimal() or not 0 < int(port_text) < 65536:
@@ -162,6 +164,7 @@ class Settings:
         limit_text = env.get("ASK_DAILY_LIMIT", str(DEFAULT_ASK_DAILY_LIMIT))
         if not limit_text.isdecimal() or int(limit_text) < 1:
             raise ValueError(f"ASK_DAILY_LIMIT는 1 이상의 정수여야 합니다: {limit_text!r}")
+        backend = _ask_backend(env.get("ASK_BACKEND", ""))
         return cls(
             host=env.get("HOST", "127.0.0.1"),
             port=int(port_text),
@@ -170,6 +173,7 @@ class Settings:
             local_appdata=_env_path(env.get("LOCALAPPDATA")),
             ask_model=env.get("ASK_MODEL", "").strip() or DEFAULT_ASK_MODEL,
             ask_daily_limit=int(limit_text),
+            ask_backend=backend,
         )
 
     def resolved_data_dir(self) -> Path:
@@ -182,6 +186,73 @@ class Settings:
             local_appdata=self.local_appdata,
             home=Path.home,
         )
+
+
+def _ask_backend(text: str) -> ask.Backend:
+    """ASK_BACKEND. 앞뒤 공백을 빼고 빈 글이면 claude-code. 대소문자를 가린다. 그 밖은 ValueError."""
+    value = text.strip()
+    if value in ("", "claude-code"):
+        return "claude-code"
+    if value == "api":
+        return "api"
+    raise ValueError(f"ASK_BACKEND는 claude-code 또는 api여야 합니다: {text!r}")
+
+
+# Windows에서 한 폴더 안에서 보는 차례. .cmd·.bat는 npm 설치의 감싸개라 그 옆 진짜 exe로 바꾼다
+_WINDOWS_CLAUDE_NAMES: Final = ("claude.exe", "claude.cmd", "claude.bat")
+
+
+def _path_entries(env: Mapping[str, str]) -> list[str]:
+    """env의 PATH 칸. Windows는 이름의 대소문자를 가리지 않는다 (Path 등)."""
+    if sys.platform == "win32":
+        text = next((value for name, value in env.items() if name.upper() == "PATH"), "")
+    else:
+        text = env.get("PATH", "")
+    return text.split(os.pathsep)
+
+
+def find_claude(env: Mapping[str, str]) -> Path | None:
+    """이 PC의 claude 실행 파일. 띄우지 않는다. 상세 설계 7절 "Claude Code 찾기와 판정".
+
+    env의 PATH를 앞에서부터 본다. 칸의 앞뒤 공백과 큰따옴표는 빼고, 비었거나 절대 경로가 아닌 칸(".")은
+    건너뛴다. 현재 폴더는 보지 않는다 (shutil.which는 Windows에서 현재 폴더를 먼저 본다). Windows는
+    폴더마다 claude.exe → claude.cmd → claude.bat 순이고, 처음 찾은 파일로 정한다. .cmd·.bat이면 그
+    폴더의 ask.NPM_CLAUDE_EXE가 파일일 때 그것이고, 없으면 INFO 한 줄과 None이다 (뒤 폴더는 보지
+    않는다). 그 밖 OS는 실행 권한이 있는 claude 파일이다.
+    """
+    for entry in _path_entries(env):
+        text = entry.strip().strip('"').strip()
+        if not text:
+            continue
+        folder = Path(text)
+        if not folder.is_absolute():
+            continue
+        if sys.platform != "win32":
+            candidate = folder / "claude"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+            continue
+        for name in _WINDOWS_CLAUDE_NAMES:
+            candidate = folder / name
+            if not candidate.is_file():
+                continue
+            if candidate.suffix.lower() == ".exe":
+                return candidate
+            exe = folder.joinpath(*ask.NPM_CLAUDE_EXE)
+            if exe.is_file():
+                return exe
+            logger.info(
+                "%s는 찾았지만 그 옆에 claude.exe가 없어 쓰지 않습니다 (README의 말로 묻기 준비)",
+                name,
+            )
+            return None
+    return None
+
+
+def _claude_command() -> tuple[str] | None:
+    """create_app의 기본 찾기: find_claude(os.environ)를 명령 꼴로."""
+    found = find_claude(os.environ)
+    return None if found is None else (str(found),)
 
 
 class InputError(Exception):
@@ -840,10 +911,14 @@ def create_app(
     market: Market | None = None,
     today: Callable[[], date] = today_kst,
     asker: ask.Asker | None = None,
+    claude_command: Callable[[], Sequence[str] | None] | None = None,
 ) -> FastAPI:
     """API 라우트를 먼저 두고, 남은 경로는 web/ 정적 파일로 넘긴다.
 
     테스트는 market, today, asker를 넣는다. 넣지 않은 market·asker는 켤 때(lifespan) 만들고 끌 때 닫는다.
+    asker는 settings.ask_backend로 고른다: api는 ask.connect, claude-code는 작업 폴더를 만들고
+    claude_command()로 찾은 명령을 ask.connect_claude_code로 판정한다. claude_command를 넣지 않으면
+    PATH에서 찾는다 (켤 때 부른다). asker를 넣으면 방법·찾기를 보지 않는다.
     """
     settings = settings or Settings.from_env(os.environ)
 
@@ -857,10 +932,25 @@ def create_app(
                 app.state.market = Market(settings.resolved_data_dir(), client)
             if asker is not None:
                 app.state.asker = asker
-            else:
+            elif settings.ask_backend == "api":
                 own = ask.connect(settings.ask_model)  # 요청은 보내지 않는다
                 stack.push_async_callback(own.aclose)
                 app.state.asker = own
+            else:
+                # 끌 때 지운다. Windows에서 끄지 못한 자손이 쥐고 있어도 끄기가 실패하지 않게 한다
+                workdir = stack.enter_context(
+                    tempfile.TemporaryDirectory(
+                        prefix="stock-backtesting-ask-", ignore_cleanup_errors=True
+                    )
+                )
+                command = (claude_command or _claude_command)()
+                app.state.asker = await ask.connect_claude_code(
+                    command,
+                    settings.ask_model,
+                    Path(workdir),
+                    env=os.environ,
+                    timeout_s=ask.PROBE_TIMEOUT_S,
+                )
             yield
 
     app = FastAPI(title=APP_TITLE, version="0.1.0", lifespan=lifespan)
@@ -913,7 +1003,11 @@ def create_app(
     @app.get("/api/ask")
     async def ask_status() -> AskStatusResponse:
         # 요청마다 읽는다. 자격 증명은 켤 때 한 번 찾았다 (상세 설계 4절)
-        return AskStatusResponse(available=app.state.asker.available, max_chars=MAX_QUESTION_CHARS)
+        return AskStatusResponse(
+            available=app.state.asker.available,
+            max_chars=MAX_QUESTION_CHARS,
+            backend=settings.ask_backend,
+        )
 
     @app.get("/api/search")
     async def search(q: str = Query("", max_length=50)) -> list[SearchHitOut]:
