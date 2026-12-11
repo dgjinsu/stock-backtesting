@@ -3,19 +3,26 @@
 AI는 질문을 조건으로 바꾸기만 하고 숫자는 엔진이 계산한다. 묻는 방법은 둘(Claude Code `claude -p`,
 Claude API)이고, 이 모듈에는 두 방법이 같이 쓰는 것(부르는 모양, 시스템 글, 넘기는 글, 출력 스키마,
 모델 출력 → 조건 변환, 실패 종류, 시간 한도, 로그)과 하루 한도, Claude API SDK 클라이언트(connect)가
-있다. 다른 src 모듈을 import하지 않고, 맨 위에서는 표준 라이브러리만 불러온다. SDK(anthropic)는
-connect 안에서만 불러온다. 파일과 오늘 날짜·현재 시각도 읽지 않는다 (자격 증명은 SDK가 읽고, 오늘
-날짜는 부르는 쪽이 넘긴다. 시간 한도와 걸린 시간에는 단조 시계만 쓴다).
+있고, Claude Code를 `claude -p`로 부르는 ClaudeCodeAsker가 있다. 다른 src 모듈을 import하지 않고, 맨
+위에서는 표준 라이브러리만 불러온다. SDK(anthropic)는 connect 안에서만 불러온다. 파일·환경변수와 오늘
+날짜·현재 시각도 읽지 않는다 (자격 증명은 SDK와 claude가 읽고, 자식 환경은 부르는 쪽이 넘긴 것을
+거르고, 오늘 날짜는 부르는 쪽이 넘긴다. 시간 한도와 걸린 시간에는 단조 시계만 쓴다).
 """
 
+import asyncio
+import contextlib
 import json
 import logging
 import math
+import os
 import re
+import signal
+import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import date
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args
 
 if TYPE_CHECKING:
@@ -650,3 +657,253 @@ def connect(model: str) -> ClaudeAsker:
     else:
         logger.info("말로 묻기를 끕니다: Claude API 자격 증명을 찾지 못했습니다")
     return asker
+
+
+# ---------- Claude Code ----------
+
+_MAX_RUNNING: Final = 2  # 동시에 띄우는 claude 수 (탭 둘)
+_KILL_WAIT_S: Final = 5  # taskkill을 기다리는 시간(초)
+_BATCH_SUFFIXES: Final = (".cmd", ".bat")
+# 자식 환경에서 남기는 CLAUDE 이름: 로그인을 둔 설정 폴더, Windows 셸 자리, setup-token 구독 로그인
+_KEEP_CLAUDE_VARS: Final = frozenset(
+    {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_OAUTH_TOKEN"}
+)
+_CHILD_ENV: Final[Mapping[str, str]] = {  # 자식 환경에 더하는 값
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",  # 모델 호출 말고는 보내지 않는다
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",  # 자동 기억을 읽지도 쓰지도 않는다
+    "CLAUDE_CODE_MAX_RETRIES": "2",  # 429·529 재시도가 시간 한도를 다 쓰지 않게
+}
+_SCHEMA_ARG: Final = json.dumps(OUTPUT_SCHEMA, separators=(",", ":"))
+
+
+def _child_env(base: Mapping[str, str]) -> dict[str, str]:
+    """claude에 넘길 환경. 이름으로만 거르고 값은 보지 않는다. 상세 설계 7절 "Claude Code로 묻기".
+
+    ANTHROPIC_로 시작하는 것(결정 d107 ③)과 CLAUDE로 시작하는 것(호스트 세션 변수)을 빼고,
+    남길 셋은 두고, 정한 셋을 더한다. 이름은 대소문자를 가리지 않는다.
+    """
+    env: dict[str, str] = {}
+    for name, value in base.items():
+        upper = name.upper()
+        if upper.startswith("ANTHROPIC_"):
+            continue
+        if upper.startswith("CLAUDE") and upper not in _KEEP_CLAUDE_VARS:
+            continue
+        env[name] = value
+    env.update(_CHILD_ENV)
+    return env
+
+
+def _claude_code_args(model: str) -> tuple[str, ...]:
+    """claude 옵션. 순서는 상세 설계 7절 표대로 고정한다. 질문 글은 여기에 없다 (표준 입력으로만)."""
+    return (
+        "-p",
+        "--output-format",
+        "json",
+        "--model",
+        model,
+        "--effort",
+        "low",
+        "--system-prompt",
+        SYSTEM_PROMPT,
+        "--json-schema",
+        _SCHEMA_ARG,
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--safe-mode",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--permission-prompts",
+        "none",
+    )
+
+
+def _last_result(stdout: bytes) -> dict[str, object] | None:
+    """표준 출력의 마지막 빈 줄 아닌 줄이 type "result"인 JSON 객체면 그것, 아니면 None."""
+    try:
+        text = stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    for line in reversed(text.split("\n")):  # splitlines는 U+2028 같은 글자에서도 자른다
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            return None
+        if isinstance(data, dict) and data.get("type") == "result":
+            return data
+        return None
+    return None
+
+
+def _read_result(exit_code: int, stdout: bytes, *, question: str) -> AskResult:
+    """claude의 종료 코드와 표준 출력을 조건이나 AskError로 바꾼다. 상세 설계 7절의 kind 표 순서다.
+
+    result 글은 kind를 가르는 데만 쓰고 로그·예외 메시지에 넣지 않는다.
+    """
+    result = _last_result(stdout)
+    if result is None:
+        raise AskError("not_understood" if exit_code == 0 else "upstream")
+    if result.get("stop_reason") == "refusal":
+        raise AskError("refused")
+    if result.get("subtype") == "error_max_structured_output_retries":
+        raise AskError("not_understood")
+    if result.get("is_error") is True:
+        status = result.get("api_error_status")
+        text = result.get("result")
+        if status in (401, 403) or (status is None and isinstance(text, str) and "/login" in text):
+            raise AskError("auth")
+        if status in (429, 529) or result.get("api_error_type") in (
+            "rate_limit_error",
+            "overloaded_error",
+        ):
+            raise AskError("busy")
+        raise AskError("upstream")
+    if exit_code != 0:
+        raise AskError("upstream")
+    output = result.get("structured_output")
+    if not isinstance(output, dict):
+        raise AskError("not_understood")
+    return parse_output(output, question=question)
+
+
+async def _kill_tree(process: asyncio.subprocess.Process) -> None:
+    """claude와 그 아래 프로세스를 모두 끄고 끝나기를 기다린다."""
+    if sys.platform == "win32":
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/PID",
+                str(process.pid),
+                "/T",
+                "/F",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), _KILL_WAIT_S)
+        except (OSError, TimeoutError):
+            pass  # 아래 kill로 적어도 자식은 끈다
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)  # start_new_session으로 따로 둔 그룹
+    await process.wait()
+
+
+class _Call:
+    """묻기 한 번에서 로그에 남길 것 (종료 코드, 띄우지 못한 예외 형)."""
+
+    __slots__ = ("cause", "exit_code")
+
+    def __init__(self) -> None:
+        self.exit_code: int | None = None
+        self.cause: type[BaseException] | None = None
+
+
+class ClaudeCodeAsker:
+    """이 PC의 Claude Code를 `claude -p`로 불러 묻는 Asker. 상세 설계 7절 "Claude Code로 묻기".
+
+    command가 None이면 꺼진 상태다 (available false, 아무것도 띄우지 않는다). 질문 글은 표준
+    입력으로만 넘기고, 명령줄에는 우리 상수와 모델 이름만 싣는다. 셸·.cmd를 거치지 않는다.
+    """
+
+    __slots__ = ("_args", "_command", "_env", "_running", "_timeout_s", "_workdir")
+
+    def __init__(
+        self,
+        command: Sequence[str] | None,
+        model: str,
+        workdir: Path,
+        *,
+        env: Mapping[str, str],
+        timeout_s: float = ASK_TIMEOUT_S,
+    ) -> None:
+        """command는 띄울 명령의 앞부분(진짜는 claude.exe 경로 하나), env는 서버 환경이다.
+
+        command[0]이 .cmd·.bat면 ValueError다. cmd.exe가 여러 줄 시스템 글에서 명령을 잘라 그 뒤
+        안전 옵션이 사라진 채 실행되기 때문이다 (.cmd를 exe로 바꾸는 것은 찾는 쪽이 한다).
+        """
+        if command is not None:
+            if not command:
+                raise ValueError("command가 비어 있습니다")
+            if Path(command[0]).suffix.lower() in _BATCH_SUFFIXES:
+                raise ValueError(".cmd·.bat는 받지 않습니다. claude.exe를 바로 넘겨 주세요")
+            command = tuple(command)
+        self._command = command
+        self._args = _claude_code_args(model)
+        self._workdir = workdir
+        self._env = _child_env(env)
+        self._timeout_s = timeout_s
+        self._running = asyncio.Semaphore(_MAX_RUNNING)
+
+    @property
+    def available(self) -> bool:
+        """claude 명령이 있나. 로그인 판정은 만드는 쪽이 먼저 한다 (#125)."""
+        return self._command is not None
+
+    async def ask(self, question: str, current: PanelConditions, today: date) -> AskResult:
+        """질문을 표준 입력으로 넘겨 claude를 띄우고 result JSON을 조건으로 바꾼다.
+
+        실패는 AskError 하나다. 시간 한도를 넘거나 취소되면 프로세스 트리를 끈다. 취소는
+        CancelledError를 그대로 올리고 로그를 남기지 않는다 (끝난 것이 아니라 버려진 것이다).
+        """
+        started = time.monotonic()
+        call = _Call()
+        try:
+            result = await self._ask(question, current, today, call)
+        except AskError as error:
+            self._log(question, started, error.kind, call)
+            raise
+        self._log(question, started, "ok", call)
+        return result
+
+    def _log(
+        self, question: str, started: float, outcome: Literal["ok"] | AskErrorKind, call: _Call
+    ) -> None:
+        _log_call(
+            "claude-code",
+            chars=len(question),
+            elapsed_s=time.monotonic() - started,
+            outcome=outcome,
+            exit_code=call.exit_code,
+            cause=call.cause,
+        )
+
+    async def _ask(
+        self, question: str, current: PanelConditions, today: date, call: _Call
+    ) -> AskResult:
+        if self._command is None:
+            raise AskError("upstream")
+        stdin = build_prompt(question, current, today).encode("utf-8")
+        process: asyncio.subprocess.Process | None = None
+        try:
+            async with asyncio.timeout(self._timeout_s), self._running:
+                try:
+                    process = await asyncio.create_subprocess_exec(
+                        *self._command,
+                        *self._args,
+                        cwd=self._workdir,
+                        env=self._env,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        start_new_session=sys.platform != "win32",
+                    )
+                except (OSError, NotImplementedError) as error:  # 없는 실행 파일, Selector 루프
+                    call.cause = type(error)
+                    raise AskError("upstream") from None
+                stdout, _ = await process.communicate(stdin)
+                exit_code = await process.wait()  # communicate 뒤라 바로 끝난다
+        except TimeoutError:
+            raise AskError("timeout") from None
+        finally:
+            if process is not None and process.returncode is None:
+                await asyncio.shield(_kill_tree(process))
+        call.exit_code = exit_code
+        return _read_result(exit_code, stdout, question=question)
