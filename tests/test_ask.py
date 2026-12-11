@@ -1630,15 +1630,17 @@ if plan["grandchild"]:
     grandchild = subprocess.Popen(
         [sys.executable, "-I", "-c", "import time; time.sleep(60)"],
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=None if plan["grandchild_stdout"] else subprocess.DEVNULL,  # None: 표준 출력을 물려받는다
         stderr=subprocess.DEVNULL,
     ).pid
+shown = set(plan["env_values"])  # 값을 적는 이름. 개발 PC의 환경 값이 임시 폴더에 남지 않게 고른다
 record = {
     "argv": sys.argv[2:],
     "stdin": stdin,
     "stdin_is_utf8": stdin_is_utf8,
     "cwd": os.getcwd(),
-    "env": dict(os.environ),
+    "env_names": sorted(os.environ),
+    "env": {name: value for name, value in os.environ.items() if name.upper() in shown},
     "pid": os.getpid(),
     "grandchild": grandchild,
 }
@@ -1707,7 +1709,9 @@ FAKE_PLAN: dict[str, Any] = {
     "exit": 0,
     "sleep": 0,
     "grandchild": False,
+    "grandchild_stdout": False,  # 손자가 가짜의 표준 출력을 물려받는다
     "running": False,
+    "env_values": [],  # 기록에 값을 적는 환경 이름 (대문자)
 }
 SLEEP_S = (
     10  # 자는 가짜의 잠(초). 시간 한도보다 훨씬 길고, 끄지 못하는 구현에서도 이만큼만 기다린다
@@ -2070,12 +2074,15 @@ def test_claude_code_ask_passes_designed_options_in_order(tmp_path: Path) -> Non
 def test_claude_code_ask_child_env_drops_anthropic_and_host_session_vars(tmp_path: Path) -> None:
     """서버 환경에 API 키·호스트 세션 변수가 있어도 자식에는 가지 않는다. 남길 셋·더할 셋·그 밖은 간다."""
     env = {**os.environ, **DROPPED_ENV, **KEPT_CLAUDE_ENV, **PLAIN_ENV}
-    asker, records = _fake_asker(tmp_path, env=env)
+    shown = [*KEPT_CLAUDE_ENV, *ADDED_CLAUDE_ENV, *PLAIN_ENV, "PATH"]
+    asker, records = _fake_asker(tmp_path, {"env_values": shown}, env=env)
     _ask(asker)
-    received = {name.upper(): value for name, value in _record(records)["env"].items()}
-    assert [name for name in received if name.startswith("ANTHROPIC_")] == []
-    assert [name for name in HOST_SESSION_ENV if name in received] == []
-    claude_names = sorted(name for name in received if name.startswith("CLAUDE"))
+    record = _record(records)
+    names = [name.upper() for name in record["env_names"]]
+    received = {name.upper(): value for name, value in record["env"].items()}
+    assert [name for name in names if name.startswith("ANTHROPIC_")] == []
+    assert [name for name in HOST_SESSION_ENV if name in names] == []
+    claude_names = sorted(name for name in names if name.startswith("CLAUDE"))
     assert claude_names == sorted([*KEPT_CLAUDE_ENV, *ADDED_CLAUDE_ENV])
     assert {name: received.get(name) for name in KEPT_CLAUDE_ENV} == KEPT_CLAUDE_ENV
     assert {name: received.get(name) for name in ADDED_CLAUDE_ENV} == ADDED_CLAUDE_ENV
@@ -2166,6 +2173,38 @@ def test_claude_code_ask_sleeping_child_with_half_second_limit_times_out_and_kil
     assert [r.levelno for r in logged] == [logging.WARNING]
     assert _mentions(logged[0].getMessage(), "timeout")
     assert "종료 코드" not in logged[0].getMessage()
+
+
+@pytest.mark.usefixtures("reap_fakes")
+def test_claude_code_ask_descendant_holding_stdout_after_child_exits_times_out(
+    tmp_path: Path,
+) -> None:
+    """PR #127 리뷰 권장 1: claude는 끝났는데 표준 출력을 물려받은 자손이 남으면 출력이 끝나지 않는다.
+
+    시간 한도로 timeout이 되고, POSIX에서는 프로세스 그룹을 꺼서 그 자손도 끈다. Windows의 taskkill /T는
+    끝난 claude에서 자손을 따라가지 못해 자손이 남는다 (상세 설계 7절 한계)."""
+    plan = {"grandchild": True, "grandchild_stdout": True}
+    asker, records = _fake_asker(tmp_path, plan, timeout_s=1.0)
+
+    async def ask_and_tidy() -> tuple[AskError, float, dict[str, Any]]:
+        started = time.monotonic()
+        with pytest.raises(AskError) as caught:
+            await asker.ask(Q_COMPARE, _panel(), TODAY)
+        elapsed = time.monotonic() - started
+        record = _record(records)
+        if sys.platform == "win32" and isinstance(record["grandchild"], int):
+            # 남은 손자를 끄고 표준 출력 통로가 닫히기를 기다린다. 루프가 닫힌 뒤 통로가 치워지면 경고가 난다
+            _kill_leftover(record["grandchild"])
+            await asyncio.sleep(0.5)
+        return caught.value, elapsed, record
+
+    error, elapsed, record = _run(ask_and_tidy())
+    assert error.kind == "timeout"
+    assert elapsed < 5.0, f"{elapsed:.2f}초 걸림"
+    assert record["grandchild"] is not None
+    assert _pid_alive(record["pid"]) is False, "자식이 아직 돈다"
+    if sys.platform != "win32":
+        assert _pid_alive(record["grandchild"]) is False, "손자가 아직 돈다"
 
 
 def test_claude_code_asker_constructor_shape_and_default_timeout(tmp_path: Path) -> None:
@@ -2316,6 +2355,27 @@ def test_claude_code_ask_runs_at_most_two_children_at_once(tmp_path: Path) -> No
     counts = [int(p.read_text(encoding="utf-8")) for p in tmp_path.glob("fake/counts/*.txt")]
     assert len(counts) == 3
     assert max(counts) == 2
+
+
+@pytest.mark.usefixtures("reap_fakes")
+def test_claude_code_ask_third_waits_for_a_slot_within_the_same_time_limit(tmp_path: Path) -> None:
+    """PR #127 리뷰 권장 2: 셋째는 자리를 기다리고, 그 시간도 한도에 든다 (상세 설계 7절).
+
+    앞의 둘은 약 1.5초에 끝나고, 셋째는 그 뒤 1.5초를 더 자야 해 2.5초 한도를 넘는다. 기다린 시간이
+    한도 밖이면 셋째도 성공해 이 테스트가 깨진다. 한도로 끝난 뒤에도 자리는 풀려 다음 묻기가 된다."""
+    asker, _ = _fake_asker(tmp_path, {"sleep": 1.5}, timeout_s=2.5)
+
+    async def ask_three() -> list[AskResult | BaseException]:
+        asks = (asker.ask(Q_COMPARE, _panel(), TODAY) for _ in range(3))
+        return list(await asyncio.gather(*asks, return_exceptions=True))
+
+    started = time.monotonic()
+    results = _run(ask_three())
+    elapsed = time.monotonic() - started
+    kinds = sorted(r.kind if isinstance(r, AskError) else "ok" for r in results)
+    assert kinds == ["ok", "ok", "timeout"], results
+    assert elapsed < 5.0, f"{elapsed:.2f}초 걸림"
+    assert _candidates(_ask(asker)) == COMPARE_CANDIDATES
 
 
 # ---------- Claude Code 실제 호출 (live, 사용자 터미널에서만) ----------
@@ -2505,6 +2565,22 @@ def test_ask_module_level_imports_only_standard_library() -> None:
     import가 약 1.6초라 `import src.ask`·`import src.main`이 SDK를 올리지 않게 한다 (설계 메모 3절)."""
     modules = _imports(_ask_tree().body, at_import_time=True)
     assert modules <= sys.stdlib_module_names, sorted(modules - sys.stdlib_module_names)
+
+
+def test_ask_module_reads_no_environment_and_opens_no_files() -> None:
+    """PR #127 리뷰 권장 3: ask는 환경변수를 읽지 않고(자식 환경은 main이 넘긴 것을 거른다) 파일을 열지 않는다.
+
+    `os`는 POSIX의 killpg 때문에 불러오므로 이름으로 막는다 (코드 컨벤션 ask 행, 아키텍처 ask 행)."""
+    banned_os = {"environ", "environb", "getenv", "getenvb", "putenv", "unsetenv"}
+    banned_names = {"open", "environ", "environb", "getenv", "getenvb", "putenv", "unsetenv"}
+    found: list[str] = []
+    for node in ast.walk(_ask_tree()):
+        if isinstance(node, ast.Attribute) and node.attr in banned_os:
+            if isinstance(node.value, ast.Name) and node.value.id == "os":
+                found.append(f"os.{node.attr} ({node.lineno}줄)")
+        elif isinstance(node, ast.Name) and node.id in banned_names:
+            found.append(f"{node.id} ({node.lineno}줄)")
+    assert found == []
 
 
 def test_ask_only_third_party_import_is_anthropic() -> None:

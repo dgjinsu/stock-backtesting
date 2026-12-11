@@ -772,8 +772,16 @@ def _read_result(exit_code: int, stdout: bytes, *, question: str) -> AskResult:
 
 
 async def _kill_tree(process: asyncio.subprocess.Process) -> None:
-    """claude와 그 아래 프로세스를 모두 끄고 끝나기를 기다린다."""
-    if sys.platform == "win32":
+    """claude와 그 아래 프로세스를 모두 끄고 claude가 끝나기를 기다린다.
+
+    POSIX는 start_new_session으로 따로 둔 프로세스 그룹을 끄므로, claude가 먼저 끝나고 표준 출력을
+    물려받은 자손만 남았어도 그 자손을 끈다. Windows의 taskkill /T는 살아 있는 claude에서 아래로
+    따라가므로, claude가 이미 끝났으면 부르지 않는다 (그 자손은 남는다. 상세 설계 7절 "시간 한도와 끄기").
+    """
+    if sys.platform != "win32":
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)  # 그룹 맨 앞이 끝났어도 그룹이 남아 있으면 끈다
+    elif process.returncode is None:
         try:
             killer = await asyncio.create_subprocess_exec(
                 "taskkill",
@@ -790,9 +798,6 @@ async def _kill_tree(process: asyncio.subprocess.Process) -> None:
             pass  # 아래 kill로 적어도 자식은 끈다
         with contextlib.suppress(ProcessLookupError):
             process.kill()
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)  # start_new_session으로 따로 둔 그룹
     await process.wait()
 
 
@@ -881,29 +886,38 @@ class ClaudeCodeAsker:
         if self._command is None:
             raise AskError("upstream")
         stdin = build_prompt(question, current, today).encode("utf-8")
-        process: asyncio.subprocess.Process | None = None
         try:
             async with asyncio.timeout(self._timeout_s), self._running:
-                try:
-                    process = await asyncio.create_subprocess_exec(
-                        *self._command,
-                        *self._args,
-                        cwd=self._workdir,
-                        env=self._env,
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.DEVNULL,
-                        start_new_session=sys.platform != "win32",
-                    )
-                except (OSError, NotImplementedError) as error:  # 없는 실행 파일, Selector 루프
-                    call.cause = type(error)
-                    raise AskError("upstream") from None
-                stdout, _ = await process.communicate(stdin)
-                exit_code = await process.wait()  # communicate 뒤라 바로 끝난다
+                exit_code, stdout = await self._run(self._command, stdin, call)
         except TimeoutError:
             raise AskError("timeout") from None
-        finally:
-            if process is not None and process.returncode is None:
-                await asyncio.shield(_kill_tree(process))
         call.exit_code = exit_code
         return _read_result(exit_code, stdout, question=question)
+
+    async def _run(self, command: Sequence[str], stdin: bytes, call: _Call) -> tuple[int, bytes]:
+        """claude 하나를 띄워 표준 입력을 넘기고 (종료 코드, 표준 출력)을 받는다. 자리를 쥔 채로 부른다.
+
+        출력을 다 받기 전에 끝나면(시간 한도, 취소) claude가 이미 끝났어도 트리를 끈다. 표준 출력을
+        물려받은 자손이 남아 있을 수 있어서다. 끄는 동안에도 자리를 쥐고 있어 동시에 2개를 넘지 않는다.
+        """
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                *self._args,
+                cwd=self._workdir,
+                env=self._env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=sys.platform != "win32",
+            )
+        except (OSError, NotImplementedError) as error:  # 없는 실행 파일, Selector 루프
+            call.cause = type(error)
+            raise AskError("upstream") from None
+        try:
+            stdout, _ = await process.communicate(stdin)
+            exit_code = await process.wait()  # communicate 뒤라 바로 끝난다
+        except BaseException:
+            await asyncio.shield(_kill_tree(process))
+            raise
+        return exit_code, stdout
