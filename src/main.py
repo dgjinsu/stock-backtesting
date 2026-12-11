@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -227,32 +227,94 @@ def find_claude(env: Mapping[str, str]) -> Path | None:
         folder = Path(text)
         if not folder.is_absolute():
             continue
-        if sys.platform != "win32":
+        if sys.platform == "win32":
+            decided, found = _windows_claude_in(folder)
+            if decided:
+                return found
+        else:
             candidate = folder / "claude"
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate
-            continue
-        for name in _WINDOWS_CLAUDE_NAMES:
-            candidate = folder / name
-            if not candidate.is_file():
-                continue
-            if candidate.suffix.lower() == ".exe":
-                return candidate
-            exe = folder.joinpath(*ask.NPM_CLAUDE_EXE)
-            if exe.is_file():
-                return exe
-            logger.info(
-                "%s는 찾았지만 그 옆에 claude.exe가 없어 쓰지 않습니다 (README의 말로 묻기 준비)",
-                name,
-            )
-            return None
     return None
+
+
+def _windows_claude_in(folder: Path) -> tuple[bool, Path | None]:
+    """한 폴더에서 claude.exe → claude.cmd → claude.bat 순으로 본다. (정했나, 찾은 exe)를 돌려준다.
+
+    처음 찾은 파일로 정한다: .exe면 그것이고, .cmd·.bat이면 옆의 ask.NPM_CLAUDE_EXE가 파일일 때 그것,
+    없으면 INFO 한 줄과 None이다 (경로는 남기지 않는다). 셋 다 없으면 (False, None)이라 다음 폴더를 본다.
+    """
+    for name in _WINDOWS_CLAUDE_NAMES:
+        candidate = folder / name
+        if not candidate.is_file():
+            continue
+        if candidate.suffix.lower() == ".exe":
+            return True, candidate
+        exe = folder.joinpath(*ask.NPM_CLAUDE_EXE)
+        if exe.is_file():
+            return True, exe
+        logger.info(
+            "%s는 찾았지만 그 옆에 claude.exe가 없어 쓰지 않습니다 (README의 말로 묻기 준비)",
+            name,
+        )
+        return True, None
+    return False, None
 
 
 def _claude_command() -> tuple[str] | None:
     """create_app의 기본 찾기: find_claude(os.environ)를 명령 꼴로."""
     found = find_claude(os.environ)
     return None if found is None else (str(found),)
+
+
+CTRL_CLOSE_EVENT: Final = 2  # Windows 콘솔 창을 닫을 때 오는 이벤트 (wincon.h)
+
+
+def _on_console_event(folder: Path, event: int) -> bool:
+    """콘솔 처리기의 몸통. 창 닫기 이벤트면 빈 작업 폴더를 지운다. 늘 False(다음 처리기로 넘김)다.
+
+    비어 있지 않거나 다른 프로세스가 현재 폴더로 쓰고 있으면 지우지 못하고 그대로 둔다 (예외를 내지 않는다).
+    Ctrl+C·Ctrl+Break는 lifespan 끄기가 돌아 거기서 지우니 건드리지 않는다.
+    """
+    if event == CTRL_CLOSE_EVENT:
+        with contextlib.suppress(OSError):
+            folder.rmdir()
+    return False
+
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _ConsoleHandler = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+    def _kernel32() -> ctypes.WinDLL:
+        return ctypes.WinDLL("kernel32", use_last_error=True)
+
+    @contextlib.contextmanager
+    def _remove_on_console_close(folder: Path) -> Iterator[None]:
+        """켜 있는 동안 콘솔 처리기를 걸어, 창을 X로 닫으면 빈 작업 폴더를 그 자리에서 지운다.
+
+        exe는 창을 닫아 끈다. 그때 Windows는 CTRL_CLOSE_EVENT를 주고 몇 초 안에 프로세스를 끝내서
+        lifespan 끄기(TemporaryDirectory 지우기)가 돌지 않는다. 처리기는 False를 돌려 원래 동작(끄기)은
+        그대로다. 걸지 못하면(콘솔 없음 등) 아무것도 하지 않는다.
+        """
+        handler = _ConsoleHandler(lambda event: _on_console_event(folder, event))
+        kernel32 = _kernel32()
+        if not kernel32.SetConsoleCtrlHandler(handler, True):
+            yield
+            return
+        try:
+            yield
+        finally:
+            kernel32.SetConsoleCtrlHandler(handler, False)
+
+else:
+
+    @contextlib.contextmanager
+    def _remove_on_console_close(folder: Path) -> Iterator[None]:
+        """Windows 밖에서는 아무것도 하지 않는다 (터미널을 닫아 끄는 경우는 다루지 않는다)."""
+        yield
 
 
 class InputError(Exception):
@@ -943,6 +1005,8 @@ def create_app(
                         prefix="stock-backtesting-ask-", ignore_cleanup_errors=True
                     )
                 )
+                # 창 X로 닫으면 lifespan 끄기가 돌지 않으니 그때는 콘솔 처리기가 지운다 (Windows)
+                stack.enter_context(_remove_on_console_close(Path(workdir)))
                 command = (claude_command or _claude_command)()
                 app.state.asker = await ask.connect_claude_code(
                     command,
