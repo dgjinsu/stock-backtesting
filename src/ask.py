@@ -23,7 +23,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args
 
 if TYPE_CHECKING:
@@ -811,13 +811,23 @@ async def _spawn(
         stdout, _ = await process.communicate(stdin)
         exit_code = await process.wait()  # communicate 뒤라 바로 끝난다
     except BaseException:
-        await asyncio.shield(_kill_tree(process))
+        await asyncio.shield(_kill_tree(process, taskkill=_taskkill_path(env)))
         raise
     return exit_code, stdout
 
 
-async def _kill_tree(process: asyncio.subprocess.Process) -> None:
-    """claude와 그 아래 프로세스를 모두 끄고 claude가 끝나기를 기다린다.
+def _taskkill_path(env: Mapping[str, str]) -> str:
+    """Windows taskkill.exe의 절대 경로. env의 SystemRoot(대소문자 무시) 아래 System32이고, 없으면 C:\\Windows다.
+
+    이름만 주면 CreateProcess가 exe가 놓인 폴더와 현재 폴더를 시스템 폴더보다 먼저 찾아, 내려받기 폴더의
+    exe 옆에 놓인 taskkill.exe를 띄울 수 있다 (claude를 PATH에서만 찾는 것과 같은 까닭).
+    """
+    root = next((value.strip() for name, value in env.items() if name.upper() == "SYSTEMROOT"), "")
+    return str(PureWindowsPath(root or "C:\\Windows", "System32", "taskkill.exe"))
+
+
+async def _kill_tree(process: asyncio.subprocess.Process, *, taskkill: str) -> None:
+    """claude와 그 아래 프로세스를 모두 끄고 claude가 끝나기를 기다린다. taskkill은 Windows에서 띄울 경로다.
 
     POSIX는 start_new_session으로 따로 둔 프로세스 그룹을 끄므로, claude가 먼저 끝나고 표준 출력을
     물려받은 자손만 남았어도 그 자손을 끈다. Windows의 taskkill /T는 살아 있는 claude에서 아래로
@@ -829,7 +839,7 @@ async def _kill_tree(process: asyncio.subprocess.Process) -> None:
     elif process.returncode is None:
         try:
             killer = await asyncio.create_subprocess_exec(
-                "taskkill",
+                taskkill,
                 "/PID",
                 str(process.pid),
                 "/T",

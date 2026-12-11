@@ -392,7 +392,12 @@ def smoke_env(
     (대소문자 무시) 모두 빼고 APPDATA(로그인 프로필을 찾는 곳)를 empty_appdata로 돌린다.
     api는 ASK_BACKEND=api를 넣는다. claude-code는 ASK_BACKEND 없이(기본 방법) 켜고, 빌드하는 PC의
     claude를 찾지 않게 PATH를 Windows 시스템 폴더 둘로만 둔다. 그 뒤 overrides를 덮는다.
+    모르는 방법 이름이면 ValueError다 (조용히 기본 방법으로 돌지 않게).
     """
+    if backend not in SMOKE_BACKENDS:
+        raise ValueError(
+            f"backend는 {', '.join(SMOKE_BACKENDS)} 가운데 하나여야 합니다: {backend!r}"
+        )
     env = {
         name: value
         for name, value in base.items()
@@ -420,7 +425,7 @@ def check_ask_log(output: str) -> list[str]:
     """
     if "INFO src.ask: " in output and "WARNING src.ask: " not in output:
         return []
-    return ["exe 출력: 말로 묻기 SDK 클라이언트를 만든 src.ask INFO 줄이 없거나 WARNING이 있음"]
+    return ["exe 출력: 말로 묻기 판정 src.ask INFO 줄이 없거나 WARNING이 있음"]
 
 
 def smoke_check(exe: Path, timeout_s: float = SMOKE_TIMEOUT_S) -> list[str]:

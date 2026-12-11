@@ -233,7 +233,7 @@ def find_claude(env: Mapping[str, str]) -> Path | None:
                 return found
         else:
             candidate = folder / "claude"
-            if candidate.is_file() and os.access(candidate, os.X_OK):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 return candidate
     return None
 
@@ -243,15 +243,17 @@ def _windows_claude_in(folder: Path) -> tuple[bool, Path | None]:
 
     처음 찾은 파일로 정한다: .exe면 그것이고, .cmd·.bat이면 옆의 ask.NPM_CLAUDE_EXE가 파일일 때 그것,
     없으면 INFO 한 줄과 None이다 (경로는 남기지 않는다). 셋 다 없으면 (False, None)이라 다음 폴더를 본다.
+    파일은 os.path.isfile로 본다. 닿지 않는 네트워크 폴더처럼 OSError가 나도 False다 (Python 3.12의
+    Path.is_file은 그런 OSError를 올려 서버가 켜지지 않는다. find_claude의 POSIX 가지도 같다).
     """
     for name in _WINDOWS_CLAUDE_NAMES:
         candidate = folder / name
-        if not candidate.is_file():
+        if not os.path.isfile(candidate):
             continue
         if candidate.suffix.lower() == ".exe":
             return True, candidate
         exe = folder.joinpath(*ask.NPM_CLAUDE_EXE)
-        if exe.is_file():
+        if os.path.isfile(exe):
             return True, exe
         logger.info(
             "%s는 찾았지만 그 옆에 claude.exe가 없어 쓰지 않습니다 (README의 말로 묻기 준비)",
@@ -1066,7 +1068,7 @@ def create_app(
 
     @app.get("/api/ask")
     async def ask_status() -> AskStatusResponse:
-        # 요청마다 읽는다. 자격 증명은 켤 때 한 번 찾았다 (상세 설계 4절)
+        # 요청마다 읽는다. 쓸 수 있는지는 켤 때 방법별로 한 번 판정했다 (상세 설계 4·7절)
         return AskStatusResponse(
             available=app.state.asker.available,
             max_chars=MAX_QUESTION_CHARS,
