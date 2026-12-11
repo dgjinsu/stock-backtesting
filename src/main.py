@@ -396,6 +396,8 @@ def _to_params(request: Conditions, today: date) -> engine.Params:
 
 
 def _validation_errors(exc: RequestValidationError) -> list[FieldError]:
+    """검사 오류를 항목별 줄로. 같은 field·message 줄은 한 번만 싣는다 (POST /api/ask의 conditions처럼
+    칸 여럿을 한 줄로 묶는 자리에서 되풀이되지 않게)."""
     details: list[FieldError] = []
     for error in exc.errors():
         location = [part for part in error.get("loc", ()) if part not in ("body", "query", "path")]
@@ -406,7 +408,9 @@ def _validation_errors(exc: RequestValidationError) -> list[FieldError]:
             message = "종목 코드는 문자열로 넣어 주세요"
         else:
             message = FIELD_MESSAGES.get(field, "요청 형식이 올바르지 않습니다")
-        details.append(FieldError(field=field, message=message))
+        detail = FieldError(field=field, message=message)
+        if detail not in details:
+            details.append(detail)
     return details
 
 
