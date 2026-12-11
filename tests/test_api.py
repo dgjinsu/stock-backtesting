@@ -22,6 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src import ask, engine, schemas
+from src import main as main_module
 from src.main import Settings, _to_series, app, create_app
 from src.market import Market, PriceHistory
 from tests.helpers import (
@@ -381,6 +382,117 @@ def test_claude_code_backend_workdir_exists_while_running_and_is_removed_on_stop
         assert list(workdir.iterdir()) == []
         assert tmp_path not in workdir.parents  # 앱이 만든 임시 폴더다 (테스트 폴더가 아니다)
     assert not workdir.exists()
+
+
+# ---------- 창 X로 닫을 때 작업 폴더 지우기 (#125 손 확인에서 찾음) ----------
+# exe는 창을 X로 닫아 끈다. 그때 Windows는 CTRL_CLOSE_EVENT를 주고 몇 초 뒤 프로세스를 끝내서 lifespan
+# 끄기가 돌지 않는다. 그래서 lifespan이 걸어 둔 콘솔 처리기가 빈 작업 폴더를 그 자리에서 지운다.
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows 콘솔 처리기다")
+
+
+def test_console_close_event_removes_empty_workdir_and_passes_on(tmp_path: Path) -> None:
+    """창 닫기 이벤트면 빈 폴더를 지우고, 다음 처리기로 넘긴다(False). 원래 끄는 동작은 그대로다."""
+    folder = tmp_path / "work"
+    folder.mkdir()
+    assert main_module._on_console_event(folder, main_module.CTRL_CLOSE_EVENT) is False
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("event", [0, 1, 5, 6], ids=["ctrl-c", "ctrl-break", "logoff", "shutdown"])
+def test_console_other_events_keep_workdir(tmp_path: Path, event: int) -> None:
+    """Ctrl+C·Ctrl+Break는 lifespan 끄기가 돌아 거기서 지운다. 로그오프·시스템 종료 이벤트는 건드리지 않는다."""
+    folder = tmp_path / "work"
+    folder.mkdir()
+    assert main_module._on_console_event(folder, event) is False
+    assert folder.is_dir()
+
+
+def test_console_close_keeps_non_empty_folder_and_ignores_missing_one(tmp_path: Path) -> None:
+    """비어 있지 않은 폴더는 지우지 않고(rmdir만), 없는 폴더도 예외 없이 넘어간다 (처리기에서 예외를 내지 않는다)."""
+    folder = tmp_path / "work"
+    folder.mkdir()
+    (folder / "keep.txt").write_text("x", encoding="utf-8")
+    assert main_module._on_console_event(folder, main_module.CTRL_CLOSE_EVENT) is False
+    assert (folder / "keep.txt").is_file()
+    assert (
+        main_module._on_console_event(tmp_path / "missing", main_module.CTRL_CLOSE_EVENT) is False
+    )
+
+
+class _FakeKernel32:
+    """SetConsoleCtrlHandler 호출을 적는 가짜. result는 돌려줄 값이다."""
+
+    def __init__(self, result: int = 1) -> None:
+        self.calls: list[tuple[Any, bool]] = []
+        self.result = result
+
+    def SetConsoleCtrlHandler(self, handler: Any, add: bool) -> int:  # noqa: N802 (Windows API 이름)
+        self.calls.append((handler, add))
+        return self.result
+
+
+@windows_only
+def test_remove_on_console_close_registers_then_unregisters_same_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """들어갈 때 처리기를 걸고 나올 때 같은 처리기를 뗀다. 건 처리기를 창 닫기로 부르면 폴더가 지워진다."""
+    fake = _FakeKernel32()
+    monkeypatch.setattr(main_module, "_kernel32", lambda: fake)
+    folder = tmp_path / "work"
+    folder.mkdir()
+    with main_module._remove_on_console_close(folder):
+        assert [add for _, add in fake.calls] == [True]
+        handler = fake.calls[0][0]
+        assert not handler(0)  # Ctrl+C는 넘긴다
+        assert folder.is_dir()
+    assert [add for _, add in fake.calls] == [True, False]
+    assert fake.calls[1][0] is handler
+    assert not handler(main_module.CTRL_CLOSE_EVENT)
+    assert not folder.exists()
+
+
+@windows_only
+def test_remove_on_console_close_without_console_does_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """처리기를 걸지 못하면(콘솔 없음 등) 그대로 지나가고 떼지도 않는다."""
+    fake = _FakeKernel32(result=0)
+    monkeypatch.setattr(main_module, "_kernel32", lambda: fake)
+    with main_module._remove_on_console_close(tmp_path):
+        pass
+    assert [add for _, add in fake.calls] == [True]
+
+
+def test_claude_code_backend_watches_console_close_for_its_workdir_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude Code 방법은 켜 있는 동안 작업 폴더를 창 닫기 처리기에 맡긴다. API 방법은 맡기지 않는다."""
+    watched: list[tuple[str, Path]] = []
+
+    @contextmanager
+    def record(folder: Path) -> Iterator[None]:
+        watched.append(("enter", folder))
+        yield
+        watched.append(("exit", folder))
+
+    monkeypatch.setattr(main_module, "_remove_on_console_close", record)
+    command = _fake_claude(tmp_path)
+    with _serve_with_claude(tmp_path, lambda: command):
+        workdir = Path(_fake_records(tmp_path)[0]["cwd"])
+        assert watched == [("enter", workdir)]
+    assert watched == [("enter", workdir), ("exit", workdir)]
+
+    watched.clear()
+    with _fake_market(tmp_path / "api") as (market, _, _):
+        server = create_app(
+            Settings(data_dir=tmp_path / "api", ask_backend="api"),
+            market=market,
+            today=lambda: TODAY,
+        )
+        with TestClient(server):
+            pass
+    assert watched == []
 
 
 def test_ask_status_api_backend_with_fake_key_is_available_without_outbound(
