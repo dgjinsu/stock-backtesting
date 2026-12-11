@@ -749,8 +749,25 @@ def test_ask_result_defaults_have_every_flag_off() -> None:
         (AskPeriod(kind="all"), "kind"),
         (AskConditions(), "freq"),
         (AskResult(AskConditions()), "ignored"),
+        (
+            ask.PanelConditions(
+                symbols=(),
+                start=None,
+                end=None,
+                freq="monthly",
+                anchor=1,
+                amount=None,
+                currency="KRW",
+                fractional=True,
+                fee_pct=None,
+                tax=False,
+                rule="none",
+                include_fx=True,
+            ),
+            "amount",
+        ),
     ],
-    ids=["symbol", "period", "conditions", "result"],
+    ids=["symbol", "period", "conditions", "result", "panel"],
 )
 def test_ask_dataclass_is_frozen_with_slots(value: object, name: str) -> None:
     with pytest.raises(FrozenInstanceError):
@@ -1280,10 +1297,6 @@ def test_claude_asker_aclose_closes_held_sdk_client() -> None:
 
 
 # ---------- 두 방법이 같이 쓰는 부분 (이슈 #123 설계 메모) ----------
-#
-# 새 이름(PanelConditions, build_prompt, SYSTEM_PROMPT, ASK_TIMEOUT_S, Backend, Asker.ask, ClaudeAsker.ask)은
-# 테스트 함수 안에서 `ask.<이름>`으로 읽는다. 모듈 맨 위 import나 parametrize 값에 쓰면, 이름이 없을 때
-# 이 파일 전체가 모이지 않는다.
 
 # 조건 패널의 처음 값 (설계 메모 "테스트를 둘 곳"의 _panel). 칸 순서는 설계 메모 1번 PanelConditions와 같다
 PANEL: dict[str, Any] = {
@@ -1466,15 +1479,6 @@ def test_panel_conditions_without_a_field_raises_type_error() -> None:
     values = {name: value for name, value in PANEL.items() if name != "amount"}
     with pytest.raises(TypeError):
         ask.PanelConditions(**values)
-
-
-def test_panel_conditions_is_frozen_with_slots() -> None:
-    """test_ask_dataclass_is_frozen_with_slots와 같은 확인. 그 parametrize 값은 모을 때 만들어져서,
-    PanelConditions가 없으면 파일 전체가 모이지 않아 따로 둔다."""
-    panel = _panel()
-    with pytest.raises(FrozenInstanceError):
-        panel.amount = 0.0  # type: ignore[misc]
-    assert not hasattr(panel, "__dict__")
 
 
 # 완료 기준 넷째 줄
