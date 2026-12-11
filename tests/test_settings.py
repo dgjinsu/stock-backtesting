@@ -4,6 +4,7 @@
 네트워크와 실제 소켓은 쓰지 않는다. HTTP(_http_get)·포트(_bind)·서버 켜기·브라우저는 가짜로 바꾼다.
 """
 
+import errno
 import json
 import logging
 import os
@@ -948,3 +949,24 @@ def test_find_claude_entry_in_double_quotes_is_found(tmp_path: Path) -> None:
 
 def test_find_claude_without_path_is_none() -> None:
     assert main_module.find_claude({}) is None
+
+
+def test_find_claude_skips_folder_whose_files_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """닿지 않는 네트워크 폴더·권한 없는 폴더처럼 파일을 볼 때 OSError가 나는 칸은 건너뛰고 뒤 칸에서 찾는다.
+
+    찾기에서 예외가 나면 서버가 켜지지 않는다. Python 3.12의 Path.is_file은 이런 OSError를 올린다
+    (PR #128 리뷰 권장 1). 그래서 CI 3.12에서 잡힌다."""
+    broken, later = tmp_path / "broken", tmp_path / "later"
+    broken.mkdir()
+    claude = _place(later, CLAUDE_FILE)
+    real_stat = os.stat
+
+    def stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if str(broken) in str(path):
+            raise OSError(errno.EINVAL, "닿지 않는 폴더")
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "stat", stat)
+    assert main_module.find_claude(_path_env(broken, later)) == claude

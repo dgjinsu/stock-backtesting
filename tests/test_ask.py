@@ -2731,6 +2731,23 @@ def test_is_claude_by_program_name_ignores_folder_and_case(program: str, expecte
     assert is_claude(program) is expected
 
 
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({"SystemRoot": r"D:\Win"}, r"D:\Win\System32\taskkill.exe"),
+        ({"SYSTEMROOT": r"E:\Windows"}, r"E:\Windows\System32\taskkill.exe"),
+        ({"SystemRoot": "  "}, r"C:\Windows\System32\taskkill.exe"),
+        ({}, r"C:\Windows\System32\taskkill.exe"),
+    ],
+    ids=["system-root", "upper-name", "blank", "missing"],
+)
+def test_taskkill_path_is_absolute_in_system_folder(env: dict[str, str], expected: str) -> None:
+    """taskkill은 이름만 주면 CreateProcess가 exe가 놓인 폴더와 현재 폴더를 시스템 폴더보다 먼저 찾는다.
+
+    내려받기 폴더의 exe 옆에 놓인 taskkill.exe를 띄우지 않게 절대 경로로 띄운다 (PR #128 리뷰 참고 5)."""
+    assert ask._taskkill_path(env) == expected
+
+
 # ---------- 모듈 경계 ----------
 
 SRC = ROOT / "src"

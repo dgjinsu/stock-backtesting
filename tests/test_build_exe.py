@@ -482,6 +482,7 @@ def test_check_ask_log_needs_one_info_line_from_src_ask_and_no_warning(
     else:
         assert len(problems) == 1
         assert "src.ask" in problems[0]
+        assert "SDK" not in problems[0]  # 두 방법에서 같이 쓴다 (PR #128 리뷰 참고 1)
 
 
 def test_check_ask_log_reads_src_ask_lines_in_server_log_format(build_exe: ModuleType) -> None:
@@ -593,6 +594,15 @@ def test_smoke_env_without_backend_raises_type_error(
     """backend는 키워드 전용이고 기본값이 없다 (설계 메모). 빠뜨리면 어느 방법을 보는지 모르게 된다."""
     with pytest.raises(TypeError):
         build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+
+
+@pytest.mark.parametrize("backend", ["", "API", "claude", "x"])
+def test_smoke_env_with_unknown_backend_raises_value_error(
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path, backend: str
+) -> None:
+    """모르는 방법 이름이면 조용히 ② 환경으로 돌지 않고 ValueError다 (PR #128 리뷰 참고 2)."""
+    with pytest.raises(ValueError, match="backend"):
+        build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path, backend=backend)
 
 
 def test_pyinstaller_args_excludes_both_pydantic_mypy_plugins(build_exe: ModuleType) -> None:
