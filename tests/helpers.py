@@ -284,7 +284,7 @@ class FakeAsker:
 
 
 def sdk_message(content: list[dict[str, Any]], stop_reason: str = "end_turn") -> dict[str, Any]:
-    """SDK가 (Beta)Message로 읽는 응답 본문. 실제 꼴의 칸(id·type·role·model·content·stop_reason·
+    """SDK가 Message로 읽는 응답 본문. 실제 꼴의 칸(id·type·role·model·content·stop_reason·
     stop_sequence·usage)을 다 둔다."""
     return {
         "id": "msg_test",
