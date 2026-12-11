@@ -37,7 +37,8 @@ _DATE_PATTERN: Final = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
 # 묻기 한 번의 시간 한도(초). 띄우기·첫 요청부터 출력을 받을 때까지이고 재시도를 합친 전체다 (F-25)
 ASK_TIMEOUT_S: Final = 30
 logger = logging.getLogger(__name__)
-# 방법을 가리지 않는 문구. 방법마다 다른 화면 문구(no_key·auth·busy·upstream)는 main이 고른다 (#119)
+# 방법을 가리지 않는 문구. 방법마다 다른 화면 문구(#119 응답 코드 no_key와 kind auth·busy·upstream)는
+# main이 고른다 (#119)
 _MESSAGES: Final[dict[AskErrorKind, str]] = {
     "not_understood": (
         "질문에서 조건을 찾지 못했습니다. 종목·기간·주기·금액을 넣어 다시 물어봐 주세요."
@@ -50,7 +51,7 @@ _MESSAGES: Final[dict[AskErrorKind, str]] = {
     ),
     "upstream": "Claude를 부르지 못했습니다. 잠시 뒤 다시 물어봐 주세요.",
 }
-_WARNING_KINDS: Final[frozenset[str]] = frozenset({"timeout", "auth", "busy", "upstream"})
+_WARNING_KINDS: Final[frozenset[AskErrorKind]] = frozenset({"timeout", "auth", "busy", "upstream"})
 
 
 # ---------- 모델 출력 모양 ----------
@@ -456,7 +457,7 @@ SYSTEM_PROMPT: Final = """너는 적립식 백테스트 앱에서 사용자의 �
   - 날짜, 연도, 달을 말하면 kind dates이고 start, end는 YYYY-MM-DD다. 작년, 올해처럼 오늘을 기준으로 한 말만 today로 날짜를 정한다. 끝을 말하지 않았으면 end는 null이다.
   - kind가 쓰지 않는 칸(years, start, end)은 null이다.
 - freq: daily(매일), weekly(매주), monthly(매월, 매달).
-- anchor: weekly면 0(월)부터 4(금), monthly면 1부터 31이고 말일은 31이다. anchor를 내면 freq도 낸다. 요일이나 날짜만 바꾸라는 질문이면 freq에 current.freq를 적는다.
+- anchor: weekly면 0(월)부터 4(금), monthly면 1부터 31이고 말일은 31이다. 요일을 말하면 freq는 weekly, 날짜나 말일을 말하면 monthly다. 주기를 말하지 않았어도 anchor를 내면 freq도 같이 낸다.
 - amount: 한 번에 사는 금액(숫자). 50만원은 500000이다. 금액에 원이나 달러가 붙어 있으면 currency도 낸다.
 - currency: KRW(원) 또는 USD(달러).
 - rule: none(기본 규칙, 매번 같은 금액), ma_dip(이평선 아래면 2배, 위면 절반), ma_hot(이평선보다 20퍼센트 넘게 위면 절반), switch(레버리지 전환, 기준 종목이 이평선 위일 때만 사고 아래면 현금으로 모아 두기). 질문이 매수 규칙을 말하지 않으면 null이고 none이 아니다.

@@ -1364,6 +1364,7 @@ def test_build_prompt_compare_question_contains_question_today_and_amount() -> N
     text = ask.build_prompt(Q_COMPARE, _panel(), TODAY)
     assert Q_COMPARE in text  # 한글을 이스케이프하지 않고 그대로 적는다
     assert "2026-12-10" in text
+    assert json.loads(text)["today"] == "2026-12-10"  # 패널 끝날짜도 같은 날이라 따로 본다
     assert "2000000" in text
 
 
