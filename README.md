@@ -59,7 +59,7 @@ Windows에서 저장소 루트에서 한다. 빌드 도구(PyInstaller)는 개�
 
 가장 쉬운 방법은 저장소 폴더의 `exe만들기.bat`을 탐색기에서 더블클릭하는 것이다. 아래 명령을 차례로 한다.
 
-- 처음 한 번은 `.venv-build`를 만들고 빌드 도구를 깐다. 이때는 더 걸리고, 그다음부터는 40초쯤 걸린다 (2026-12-11 이 저장소의 PC에서 잰 값).
+- 처음 한 번은 `.venv-build`를 만들고 빌드 도구를 깐다. 이때는 더 걸리고, 그다음부터는 1분쯤 걸린다 (빌드 뒤 확인에서 exe를 두 번 켠다. 2026-12-11 이 저장소의 PC에서 51초).
 - 다 되면 탐색기가 `dist` 폴더를 열어 `stock-backtesting.exe`를 골라 보여 준다. 검은 창은 아무 키나 누르면 닫힌다.
 - 실패하면 까닭을 창에 남기고 기다린다. 켜 둔 `stock-backtesting.exe`가 있으면 닫고 다시 한다 (켜져 있으면 덮어쓰지 못한다). 빌드 도구 설치가 계속 실패하면 `.venv-build` 폴더를 지우고 다시 한다.
 - 빌드하는 PC에는 Python 3.12 이상이 있어야 한다. 만든 exe는 파이썬 없이 돈다.
@@ -72,7 +72,7 @@ python -m venv .venv-build
 .\.venv-build\Scripts\python scripts\build_exe.py
 ```
 
-- `dist\stock-backtesting.exe`(약 20MB)와 `dist\THIRD-PARTY-NOTICES.txt`가 생긴다. 40초쯤 걸린다.
+- `dist\stock-backtesting.exe`(약 20MB)와 `dist\THIRD-PARTY-NOTICES.txt`가 생긴다. 1분쯤 걸린다.
 - 빌드 뒤에 exe에 묶인 라이브러리가 모두 고지 파일에 있는지 본다 (없으면 실패). 그다음 exe를 빈 포트·임시 캐시 폴더로 켜서 화면·API가 뜨는지 확인한다 (Yahoo는 부르지 않는다). 말로 묻기 방법마다 한 번씩, 두 번 켠다 (빌드하는 PC의 `claude`는 띄우지 않는다). `--skip-smoke`는 exe를 켜는 확인만 건너뛰고 고지 확인은 그대로 한다.
 - exe에는 빌드한 venv의 파이썬이 묶인다. `build\`와 `dist\`는 커밋하지 않는다.
 
