@@ -579,6 +579,49 @@ select.field,
   background: var(--btnfg);
 }
 
+/* 말로 묻기 (F-25): 조건 패널 맨 위 번호 없는 구역. 시안에 없어 B의 기존 부품과 토큰만 쓴다.
+   01 종목과는 선 하나로 나눈다 */
+.ask {
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.ask-row {
+  display: flex;
+  gap: 8px;
+}
+.ask-row .field {
+  flex: 1 1 auto;
+  font-family: var(--font-sans);
+}
+.ask-row .ghost {
+  flex: none;
+  justify-content: center;
+}
+.ask-msg p {
+  margin: 0;
+}
+.ask-msg:not(:empty) {
+  margin-top: 6px;
+}
+/* 결과 위 안내 상자의 서버 안내 목록 */
+.ask-notices {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+/* 잠긴 입력칸·보조 버튼·스위치 (말로 묻기). 계산하기(.primary:disabled)와 같고, 위에 올려도 바뀌지 않는다 */
+.field:disabled,
+.ghost:disabled,
+.sw:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.field:disabled:hover,
+.ghost:disabled:hover {
+  background: var(--field);
+  box-shadow: none;
+}
+
 /* 종목 줄과 검색 (B-3: 채운 줄) */
 .sym-list {
   list-style: none;

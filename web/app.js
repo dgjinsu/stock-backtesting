@@ -1,6 +1,6 @@
 // 적립식 백테스트 화면: 조건 패널, 검색, 입력 검사, 주소 공유, 결과(카드·비교 표·알림·안내),
 // 결과 탭과 조건 패널 접기(F-11), 매수 규칙(F-17), 양도세 어림 스위치(F-20), 조건 저장(F-21, saved.js),
-// 나란히 비교(F-21, compare.js), 데이터 점검 상자(F-22, checksdata.js).
+// 나란히 비교(F-21, compare.js), 데이터 점검 상자(F-22, checksdata.js), 말로 묻기(F-25, ask.js).
 // 계산은 서버(/api/backtest)가 하고 여기서는 입력을 받고 결과를 그린다 (아키텍처 1절).
 
 import {
@@ -11,6 +11,7 @@ import {
   MAX_SYMBOLS,
   RESULT_TABS,
   SYMBOL_PATTERN,
+  amountAfterCurrency,
   backtestBody,
   dailyBody,
   nextTab,
@@ -25,6 +26,7 @@ import {
   validate as validateCond,
 } from "./conditions.js";
 import { analysisPanel } from "./analysis.js";
+import { askBox, asking, initAsk, syncAsk } from "./ask.js";
 import { buysSection, csvButton } from "./buys.js";
 import { cardBuysText, headLines } from "./buysdata.js";
 import { sparkline } from "./chartdata.js";
@@ -146,7 +148,7 @@ function showErrors(clientErrors) {
     setStatus("");
     delete status.dataset.kind;
   }
-  $("run").disabled = state.loading || Object.keys(clientErrors).length > 0;
+  $("run").disabled = state.loading || asking() || Object.keys(clientErrors).length > 0;
 }
 
 /**
@@ -490,7 +492,7 @@ function setLoading(on) {
   state.loading = on;
   if (on) focusBeforeLoading = document.activeElement;
   renderSymbols(); // 줄마다 "받는 중"을 켜고 끈다
-  $("run").disabled = on || Object.keys(validate()).length > 0;
+  $("run").disabled = on || asking() || Object.keys(validate()).length > 0;
   if (!on) {
     // 잠긴 버튼에 있던 포커스는 브라우저가 body로 옮긴다. 다른 곳으로 옮겨 가지 않았으면 되돌린다
     const lost = !document.activeElement || document.activeElement === document.body;
@@ -504,6 +506,7 @@ function setLoading(on) {
   $("run-label").textContent = on ? "계산 중…" : "계산하기";
   setStatus(on ? `${state.symbols.length}개 종목 주가를 받고 계산하는 중입니다` : "");
   $("output").classList.toggle("dim", on);
+  syncAsk(); // 계산 중에는 [묻기]를 잠근다
   if ($("output").hidden) {
     const busy = [
       h("p", { class: "empty-title", text: "계산하는 중입니다…" }),
@@ -543,7 +546,13 @@ async function post(body) {
   return { response, json: await response.json().catch(() => null) };
 }
 
-async function run() {
+/**
+ * 계산한다. askNote는 말로 물어 채운 계산일 때만 받는 결과 위 안내 상자 글이다 (F-25, ask.js askBox).
+ * 계산하기·저장한 조건·다시 시도·주소로 열기는 askNote 없이 불러 상자가 없어진다.
+ */
+async function run({ askNote = null } = {}) {
+  // 말로 묻는 중에는 계산하지 않는다 (계산하기도 잠겨 있다. 답이 오면 그 조건으로 계산한다)
+  if (asking()) return;
   // 나란히 비교 중이면 먼저 닫는다 (서랍 줄 누르기도 여기로 온다). 검사에 걸리면 패널의 오류가 보이게
   // 검사보다 앞에 둔다. 비교 계산 중에는 서랍이 계산을 막으니 폼 계산과 겹치지 않는다
   closeCompare();
@@ -560,7 +569,11 @@ async function run() {
     reply = await post(backtestBody(sent)); // 매수 규칙은 rule·ma_days·switch_ref (F-17, 결정 d43)
   } catch {
     setLoading(false);
-    renderFailure("서버에 연결하지 못했습니다. 서버가 켜져 있는지 확인하고 다시 시도해 주세요.");
+    renderFailure(
+      "서버에 연결하지 못했습니다. 서버가 켜져 있는지 확인하고 다시 시도해 주세요.",
+      true,
+      askNote,
+    );
     return;
   }
   const { response, json } = reply;
@@ -577,6 +590,8 @@ async function run() {
   if (!response.ok || !json) {
     renderFailure(
       `서버가 계산하지 못했습니다 (HTTP ${response.status}). 잠시 뒤 다시 시도해 주세요.`,
+      true,
+      askNote,
     );
     return;
   }
@@ -597,10 +612,14 @@ async function run() {
   renderForm();
   showErrors(validate());
   try {
-    renderResult(json);
+    renderResult(json, askNote);
   } catch (error) {
     console.error(error);
-    renderFailure("결과를 화면에 그리지 못했습니다. 새로고침한 뒤 다시 시도해 주세요.", false);
+    renderFailure(
+      "결과를 화면에 그리지 못했습니다. 새로고침한 뒤 다시 시도해 주세요.",
+      false,
+      askNote,
+    );
     return;
   }
   const failed = json.errors.length ? `, ${json.errors.length}개 실패` : "";
@@ -626,7 +645,8 @@ function signClass(value) {
   return "";
 }
 
-function renderFailure(message, retry = true) {
+/** 실패 상자. askNote가 있으면(말로 물은 계산) 그 위에 안내 상자를 둔다. */
+function renderFailure(message, retry = true, askNote = null) {
   clearCharts();
   clearStrategy();
   resultView.shown = null; // 탭이 없으니 조건 패널을 편다 (보던 탭은 다음 결과에 쓴다)
@@ -636,12 +656,14 @@ function renderFailure(message, retry = true) {
   output.hidden = false;
   output.classList.remove("dim");
   output.replaceChildren(
+    ...(askNote ? [askBox(askNote)] : []),
     h(
       "div",
       { class: "alert bad alert-all", role: "alert" },
       h("strong", { text: "계산하지 못했습니다" }),
       h("div", { text: message }),
-      retry ? h("button", { type: "button", onclick: run, text: "다시 시도" }) : null,
+      // 클릭 이벤트가 run의 옵션으로 들어가지 않게 감싼다. 다시 시도는 직접 계산이라 안내 상자가 없다
+      retry ? h("button", { type: "button", onclick: () => run(), text: "다시 시도" }) : null,
     ),
   );
 }
@@ -1111,13 +1133,13 @@ function notice(data) {
   );
 }
 
-function renderResult(data) {
+function renderResult(data, askNote = null) {
   const status = $("data-status");
   status.classList.remove("ok", "warn");
   if (!data.results.length) {
     status.classList.add("warn");
     const reasons = data.errors.map((e) => `${e.symbol}: ${e.message}`).join(" ");
-    renderFailure(reasons || "계산할 수 있는 종목이 없습니다.");
+    renderFailure(reasons || "계산할 수 있는 종목이 없습니다.", true, askNote);
     return;
   }
   const latest = data.results
@@ -1134,6 +1156,7 @@ function renderResult(data) {
   const check = checkBox(data); // 데이터 점검 상자 (F-22). 없으면 null
   output.replaceChildren(
     header(data),
+    ...(askNote ? [askBox(askNote)] : []), // 말로 물은 결과면 다른 알림 앞에 (F-25)
     ...alerts(data),
     ...(check ? [check] : []), // replaceChildren은 null을 "null" 글자로 넣는다
     tabList(),
@@ -1332,6 +1355,8 @@ function renderCondBar(data) {
 function wireForm() {
   $("form").addEventListener("submit", (event) => {
     event.preventDefault();
+    // 질문 칸의 Enter는 ask.js가 keydown에서 막아 여기로 오지 않는다 ([묻기]다). 포커스로 거르지 않는다:
+    // 맥 사파리·파이어폭스는 버튼을 눌러도 포커스를 옮기지 않아, 물은 뒤 누른 계산하기가 막힌다
     run();
   });
   $("start").addEventListener("change", (e) => {
@@ -1381,9 +1406,7 @@ function wireForm() {
     button.addEventListener("click", () => {
       const before = state.currency;
       state.currency = button.dataset.cur;
-      if (before !== state.currency && state.amount === (before === "KRW" ? 2_000_000 : 1_500)) {
-        state.amount = state.currency === "KRW" ? 2_000_000 : 1_500;
-      }
+      state.amount = amountAfterCurrency(state.amount, before, state.currency);
       changed();
     });
   }
@@ -1451,20 +1474,22 @@ function wireTheme() {
 let EMPTY_IDLE = [];
 
 /**
- * 조건(readQuery 모양)을 폼에 넣는다. 주소에서 열 때와 저장한 조건 불러오기(F-21)가 같이 쓴다.
- * 끝날짜가 없으면 오늘, 시작일이 없으면 그 5년 전이고, 나머지 칸은 found에 있는 것만 바꾼다.
- * 종목은 비우고 다시 넣는다 (색 자리도 처음부터). 보던 탭(resultView.tab)은 건드리지 않는다.
+ * 조건(readQuery 모양)을 폼에 넣는다. 주소에서 열 때, 저장한 조건 불러오기(F-21), 말로 묻기(F-25)가
+ * 같이 쓴다. 끝날짜가 없으면 오늘, 시작일이 없으면 그 5년 전이고, 나머지 칸은 found에 있는 것만 바꾼다.
+ * 종목은 비우고 다시 넣는다 (색 자리도 처음부터). keepSymbols면 종목 줄(이름·색 자리·종목 상태)을
+ * 그대로 둔다 (말로 묻기에서 종목이 오지 않았을 때). 보던 탭(resultView.tab)은 건드리지 않는다.
  */
-function applyCond(found) {
+function applyCond(found, { keepSymbols = false } = {}) {
   state.end = found.end ?? todayKst();
   state.start = found.start ?? shiftYears(state.end, 5);
   for (const key of Object.keys(COND_DEFAULTS)) {
     if (key in found) state[key] = found[key];
   }
+  state.serverErrors = {};
+  if (keepSymbols) return;
   state.symbols = [];
   state.badSymbols = new Map();
   state.staleSymbols = new Map();
-  state.serverErrors = {};
   for (const code of found.codes) addSymbol(code);
 }
 
@@ -1473,6 +1498,19 @@ function openSaved(saved) {
   applyCond(saved);
   changed();
   run();
+}
+
+/**
+ * 말로 묻기(F-25)의 답을 패널에 넣는다 (ask.js가 부른다). cond는 askdata.js mergeAsk로 합친 조건이다.
+ * 패널 검사에 걸리면 계산하지 않고 false (칸 아래 오류는 그대로 보인다). 아니면 저장한 조건처럼
+ * 바로 계산하고 결과 위에 안내 상자(note)를 두고 true. 탭은 보던 탭 그대로다.
+ */
+function fillFromAsk(found, { replaceSymbols, note }) {
+  applyCond(found, { keepSymbols: !replaceSymbols });
+  changed();
+  if (Object.keys(validate()).length) return false;
+  run({ askNote: note });
+  return true;
 }
 
 function init() {
@@ -1496,8 +1534,20 @@ function init() {
     // 스크롤 자리를 옮긴다
     returnFocus: () => $("saved-open").focus({ preventScroll: true }),
   });
-  // 폼 계산이나 비교 계산 중에는 서랍 줄 누르기·[고른 2개 비교]를 막는다
-  initSaved({ load: openSaved, busy: () => state.loading || compareBusy(), compare: openCompare });
+  // 말로 묻기 (F-25). 패널에 넣고 계산하는 일은 fillFromAsk가 한다
+  initAsk({
+    cond,
+    fill: fillFromAsk,
+    setStatus,
+    busy: () => state.loading,
+    refresh: () => showErrors(validate()),
+  });
+  // 폼 계산·비교 계산·말로 묻는 중에는 서랍 줄 누르기·[고른 2개 비교]를 막는다
+  initSaved({
+    load: openSaved,
+    busy: () => state.loading || compareBusy() || asking(),
+    compare: openCompare,
+  });
   changed();
   if (fromUrl.codes.length) run();
 }

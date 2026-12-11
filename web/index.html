@@ -116,6 +116,44 @@
         <form id="form" novalidate>
           <h2 id="cond-h">조건</h2>
 
+          <!-- 말로 묻기 (F-25). 번호 없는 구역. 처음엔 잠긴 채 꺼짐 안내를 담는다 (ask.js가 스위치와
+               GET /api/ask로 다시 맞춘다). 질문 칸의 Enter는 [묻기]이고 계산하기로 가지 않는다 -->
+          <div class="group ask">
+            <button
+              type="button"
+              class="sw"
+              id="ask-switch"
+              role="switch"
+              aria-checked="false"
+              aria-labelledby="ask-switch-label"
+              aria-describedby="ask-hint"
+            >
+              <span class="sw-track" aria-hidden="true"><span class="sw-knob"></span></span
+              ><span class="sw-text"><span id="ask-switch-label">말로 묻기</span></span>
+            </button>
+            <div class="ask-row">
+              <label for="ask-q" class="sr">질문</label>
+              <input
+                id="ask-q"
+                type="text"
+                class="field"
+                maxlength="300"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="예: QQQ와 QLD를 최근 2년 비교해 줘"
+                aria-describedby="ask-hint ask-msg"
+                disabled
+              />
+              <button type="button" class="ghost" id="ask-go" disabled>묻기</button>
+            </div>
+            <div class="ask-notes">
+              <p class="hint" id="ask-hint">
+                말로 묻기가 꺼져 있습니다. 켜면 질문 글과 지금 조건이 Anthropic으로 전송됩니다.
+              </p>
+              <div class="field-error ask-msg" id="ask-msg" role="alert"></div>
+            </div>
+          </div>
+
           <div class="group">
             <!-- 구역 번호(01~06)는 꾸밈이라 aria-hidden. 컨트롤 이름에 들어가지 않는다 (리디자인 B) -->
             <div class="group-head">
