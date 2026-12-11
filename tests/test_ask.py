@@ -1495,6 +1495,11 @@ def test_system_prompt_mentions_prompt_input_keys() -> None:
     assert _missing_names(PROMPT_KEYS) == []
 
 
+def test_system_prompt_has_no_cmd_special_ascii() -> None:
+    """Windows .cmd를 거치는 실행에서 뜻이 바뀌는 ASCII 글자를 시스템 글에 쓰지 않는다 (#123 설계 메모)."""
+    assert [c for c in '"%&|<>^!' if c in ask.SYSTEM_PROMPT] == []
+
+
 # 완료 기준 다섯째 줄
 def test_ask_error_kinds_are_six_of_design() -> None:
     assert set(get_args(ask.AskErrorKind)) == set(ERROR_KINDS)
