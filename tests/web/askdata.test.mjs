@@ -25,6 +25,7 @@ import {
   ASK_TITLE,
   ASK_UNAVAILABLE,
   askBody,
+  askEnterAction,
   askGate,
   askSummary,
   mergeAsk,
@@ -895,6 +896,29 @@ test("askSummary: 종목·기간·주기·금액을 모두 채우면 '조건 패
   const cond = mergeAsk(PANEL, filled, TODAY);
   assert.doesNotMatch(summaryText(filled, cond), /조건 패널 값을 그대로/);
 });
+
+// ---------- 질문 칸 키: askEnterAction (이슈 #132, 리뷰 권장 2) ----------
+
+const KEY = { key: "Enter", shiftKey: false, altKey: false, ctrlKey: false, metaKey: false };
+const ENTER_CASES = [
+  ["Enter → 묻기", {}, "submit"],
+  ["Shift+Enter → 줄바꿈(브라우저에 맡김)", { shiftKey: true }, "pass"],
+  ["Ctrl+Enter → 막기만", { ctrlKey: true }, "block"],
+  ["Alt+Enter → 막기만", { altKey: true }, "block"],
+  ["Meta+Enter → 막기만", { metaKey: true }, "block"],
+  ["Ctrl+Shift+Enter → 막기만 (Shift가 있어도 줄바꿈 아님)", { ctrlKey: true, shiftKey: true }, "block"],
+  ["Alt+Shift+Enter → 막기만", { altKey: true, shiftKey: true }, "block"],
+  ["한글 조합 중 Enter → 조합이 끝난 뒤 묻기", { isComposing: true }, "wait"],
+  ["한글 조합 중 Shift+Enter → 줄바꿈", { isComposing: true, shiftKey: true }, "pass"],
+  ["조합이 먼저 끝나고 온 Enter(사파리, keyCode 229) → 바로 묻기", { isComposing: false, keyCode: 229 }, "submit"],
+  ["Enter가 아닌 키 → 그대로", { key: "a" }, "pass"],
+  ["Shift만 → 그대로", { key: "Shift", shiftKey: true }, "pass"],
+];
+for (const [id, over, want] of ENTER_CASES) {
+  test(`askEnterAction: ${id}`, () => {
+    assert.equal(askEnterAction({ ...KEY, ...over }), want);
+  });
+}
 
 // ---------- 글로 읽어 보는 것: index.html, ask.js·askdata.js, README ----------
 

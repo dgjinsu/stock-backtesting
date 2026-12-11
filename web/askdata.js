@@ -89,6 +89,20 @@ export function askGate(enabled, status) {
   return { locked: false, hint: ASK_READY[status.backend] };
 }
 
+/**
+ * 질문 칸(여러 줄 textarea, #132)의 keydown을 어떻게 다룰지.
+ * - "pass": 브라우저에 맡긴다. Enter가 아닌 키, Shift+Enter(줄바꿈)
+ * - "block": 막기만 한다. Ctrl·Alt·Meta를 같이 누른 Enter (Shift가 같이 눌려도)
+ * - "wait": 막고, 한글 조합이 끝난 뒤(compositionend) 한 번 묻는다
+ * - "submit": 막고 바로 묻는다. 조합이 먼저 끝나고 온 Enter(맥 사파리, isComposing false·keyCode 229)도
+ */
+export function askEnterAction(event) {
+  if (event.key !== "Enter") return "pass";
+  if (event.altKey || event.ctrlKey || event.metaKey) return "block";
+  if (event.shiftKey) return "pass";
+  return event.isComposing ? "wait" : "submit";
+}
+
 /** 유한한 수면 그대로, 아니면 null. */
 function finite(value) {
   return Number.isFinite(value) ? value : null;
