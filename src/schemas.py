@@ -8,7 +8,7 @@ import re
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, field_validator
 
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9.\-=^]{1,20}$")
 MAX_SYMBOLS = 8
@@ -33,6 +33,8 @@ FIELD_MESSAGES = {
     "rule": "매수 규칙은 none, ma_dip, ma_hot, switch 중 하나입니다",
     "include_daily": "날마다 평가금 포함 여부는 true 또는 false입니다",
     "include_fx": "환율 변동 포함 여부는 true 또는 false입니다",
+    "question": f"질문은 1~{MAX_QUESTION_CHARS}자로 넣어 주세요",
+    "conditions": "조건 패널 값을 읽지 못했습니다. 새로고침한 뒤 다시 물어봐 주세요",
 }
 
 
@@ -450,6 +452,134 @@ class AskStatusResponse(BaseModel):
     available: bool  # 고른 방법을 쓸 수 있나. 서버를 켤 때 한 번 판정한다. 뜻은 방법마다 다르다
     max_chars: int  # 질문 길이 한도(글자)
     backend: AskBackend  # ASK_BACKEND 그대로
+
+
+# ---------- POST /api/ask (F-25, 상세 설계 4절) ----------
+
+AskOutcome = Literal["filled", "none"]
+# 200 안내. not_understood·refused는 ask.AskErrorKind와 같은 글자다
+AskNoticeKind = Literal[
+    "off_topic", "not_understood", "refused", "not_found", "too_many", "advice", "ignored"
+]
+# 200·422가 아닌 실패. timeout·auth·busy·upstream은 ask.AskErrorKind와 같은 글자다
+AskFailureCode = Literal["no_key", "limit", "timeout", "auth", "busy", "upstream", "lookup"]
+
+
+def _blank_date(value: object) -> object:
+    """화면의 빈 날짜 칸("")을 None으로."""
+    return None if value == "" else value
+
+
+PanelDate = Annotated[date | None, BeforeValidator(_blank_date)]
+
+
+class AskPanel(BaseModel):
+    """POST /api/ask의 conditions: 조건 패널의 지금 값. 칸 이름은 /api/backtest 요청과 같고
+    ma_days·switch_ref·include_daily는 없다 (보내면 버린다).
+
+    형만 보고 값은 보지 않는다: 종목 0개, 빈 날짜, 금액 없음·0 이하, 범위 밖 기준일·수수료도 받는다.
+    넘기는 글이 커지지 않게 종목은 8개, 코드는 20자까지만 받는다."""
+
+    symbols: list[Annotated[str, Field(max_length=20)]] = Field(max_length=MAX_SYMBOLS)
+    start: PanelDate
+    end: PanelDate
+    freq: Literal["daily", "weekly", "monthly"]
+    anchor: int | None
+    amount: float | None  # 투자 통화. null·NaN도 받는다
+    currency: Literal["KRW", "USD"]
+    fractional: bool
+    fee_pct: float | None  # %
+    tax: bool
+    rule: BacktestRule
+    include_fx: bool
+
+
+class AskRequest(BaseModel):
+    """POST /api/ask 요청. question은 앞뒤 공백을 뺀 글로 바꿔 담는다."""
+
+    question: (
+        str  # 앞뒤 공백을 빼고 1~MAX_QUESTION_CHARS자(코드 포인트), UTF-8로 바꿀 수 있어야 한다
+    )
+    conditions: AskPanel
+
+    @field_validator("question")
+    @classmethod
+    def _check_question(cls, question: str) -> str:
+        # 오류 메시지에 질문 글을 넣지 않는다 (422 본문과 로그에 남지 않게)
+        text = question.strip()
+        if not 1 <= len(text) <= MAX_QUESTION_CHARS:
+            raise ValueError(FIELD_MESSAGES["question"])
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("질문에 쓸 수 없는 글자가 있습니다") from None
+        return text
+
+
+class AskYearsOut(BaseModel):
+    kind: Literal["years"]
+    years: int  # 1~100
+
+
+class AskAllOut(BaseModel):
+    kind: Literal["all"]
+
+
+class AskDatesOut(BaseModel):
+    kind: Literal["dates"]
+    start: date
+    end: date | None  # null이면 화면이 오늘로 둔다. 기본값을 두지 않아 늘 키가 있다
+
+
+AskPeriodOut = Annotated[AskYearsOut | AskAllOut | AskDatesOut, Field(discriminator="kind")]
+
+
+class AskConditionsOut(BaseModel):
+    """채울 칸만 키로 나간다 (질문에 없던 칸은 키가 없다. 라우트가 exclude_unset으로 보낸다).
+
+    값이 null로 나가는 칸은 없다 (period.dates의 end만 null일 수 있다). 날짜로 바꾸는 일은 화면이 한다."""
+
+    symbols: list[str] | None = None  # 확인된 코드 1~8개, 질문 순서
+    period: AskPeriodOut | None = None
+    freq: Literal["daily", "weekly", "monthly"] | None = None
+    anchor: int | None = None  # 매주 0~4, 매월 1~31 (31 = 말일). freq와 같이만 온다
+    amount: float | None = None  # 투자 통화
+    currency: Literal["KRW", "USD"] | None = None
+    rule: BacktestRule | None = None
+    fractional: bool | None = None
+    fee_pct: float | None = None  # %
+    tax: bool | None = None
+    include_fx: bool | None = None
+
+
+class AskNoticeOut(BaseModel):
+    kind: AskNoticeKind
+    message: str  # 화면에 그대로 보일 한국어
+
+
+class AskUsageOut(BaseModel):
+    used: int  # 이 요청까지 오늘(한국 날짜) 쓴 횟수
+    limit: int  # ASK_DAILY_LIMIT
+
+
+class AskResponse(BaseModel):
+    """POST /api/ask 200. none이면 conditions는 {}이고 notices는 비지 않는다."""
+
+    outcome: AskOutcome
+    conditions: AskConditionsOut
+    notices: list[AskNoticeOut]
+    usage: AskUsageOut
+
+
+class AskFailureOut(BaseModel):
+    code: AskFailureCode
+    message: str
+
+
+class AskErrorResponse(BaseModel):
+    """POST /api/ask의 200·422가 아닌 응답 (OpenAPI 문서용)."""
+
+    detail: AskFailureOut
 
 
 class SearchHitOut(BaseModel):
