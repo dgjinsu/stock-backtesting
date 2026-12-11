@@ -2362,20 +2362,25 @@ def test_claude_code_ask_third_waits_for_a_slot_within_the_same_time_limit(tmp_p
     """PR #127 리뷰 권장 2: 셋째는 자리를 기다리고, 그 시간도 한도에 든다 (상세 설계 7절).
 
     앞의 둘은 약 1.5초에 끝나고, 셋째는 그 뒤 1.5초를 더 자야 해 2.5초 한도를 넘는다. 기다린 시간이
-    한도 밖이면 셋째도 성공해 이 테스트가 깨진다. 한도로 끝난 뒤에도 자리는 풀려 다음 묻기가 된다."""
+    한도 밖이면 셋째도 성공해 이 테스트가 깨진다. 한도로 끝난 뒤에도 자리 둘이 모두 풀려, 같은 루프에서 둘을 같이 물으면 둘 다 된다."""
     asker, _ = _fake_asker(tmp_path, {"sleep": 1.5}, timeout_s=2.5)
 
-    async def ask_three() -> list[AskResult | BaseException]:
-        asks = (asker.ask(Q_COMPARE, _panel(), TODAY) for _ in range(3))
-        return list(await asyncio.gather(*asks, return_exceptions=True))
+    async def ask_together(count: int) -> list[str]:
+        asks = (asker.ask(Q_COMPARE, _panel(), TODAY) for _ in range(count))
+        results = await asyncio.gather(*asks, return_exceptions=True)
+        return sorted(r.kind if isinstance(r, AskError) else type(r).__name__ for r in results)
 
-    started = time.monotonic()
-    results = _run(ask_three())
-    elapsed = time.monotonic() - started
-    kinds = sorted(r.kind if isinstance(r, AskError) else "ok" for r in results)
-    assert kinds == ["ok", "ok", "timeout"], results
+    async def three_then_two() -> tuple[list[str], float, list[str]]:
+        started = time.monotonic()
+        first = await ask_together(3)
+        elapsed = time.monotonic() - started
+        # 같은 루프에서 둘을 같이 묻는다. 자리가 하나라도 샜으면 둘째가 기다리다 timeout이 된다
+        return first, elapsed, await ask_together(2)
+
+    first, elapsed, second = _run(three_then_two())
+    assert first == ["AskResult", "AskResult", "timeout"]
     assert elapsed < 5.0, f"{elapsed:.2f}초 걸림"
-    assert _candidates(_ask(asker)) == COMPARE_CANDIDATES
+    assert second == ["AskResult", "AskResult"]
 
 
 # ---------- Claude Code 실제 호출 (live, 사용자 터미널에서만) ----------
@@ -2573,13 +2578,25 @@ def test_ask_module_reads_no_environment_and_opens_no_files() -> None:
     `os`는 POSIX의 killpg 때문에 불러오므로 이름으로 막는다 (코드 컨벤션 ask 행, 아키텍처 ask 행)."""
     banned_os = {"environ", "environb", "getenv", "getenvb", "putenv", "unsetenv"}
     banned_names = {"open", "environ", "environb", "getenv", "getenvb", "putenv", "unsetenv"}
+    # 받는 쪽과 상관없이 막는 파일 메서드 (Path·os·파일 객체. 재리뷰 권장 1)
+    banned_attrs = {"open", "read_text", "write_text", "read_bytes", "write_bytes"}
+    banned_attrs |= {"touch", "mkdir", "unlink", "rmdir", "rename", "replace"}
+    banned_modules = {"tempfile", "shutil", "io"}
     found: list[str] = []
     for node in ast.walk(_ask_tree()):
-        if isinstance(node, ast.Attribute) and node.attr in banned_os:
+        if isinstance(node, ast.Attribute) and node.attr in banned_attrs:
+            found.append(f".{node.attr} ({node.lineno}줄)")
+        elif isinstance(node, ast.Attribute) and node.attr in banned_os:
             if isinstance(node.value, ast.Name) and node.value.id == "os":
                 found.append(f"os.{node.attr} ({node.lineno}줄)")
         elif isinstance(node, ast.Name) and node.id in banned_names:
             found.append(f"{node.id} ({node.lineno}줄)")
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            names = [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            names += [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
+            found += [
+                f"import {n} ({node.lineno}줄)" for n in names if n.split(".")[0] in banned_modules
+            ]
     assert found == []
 
 

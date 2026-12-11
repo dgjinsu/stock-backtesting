@@ -897,8 +897,10 @@ class ClaudeCodeAsker:
     async def _run(self, command: Sequence[str], stdin: bytes, call: _Call) -> tuple[int, bytes]:
         """claude 하나를 띄워 표준 입력을 넘기고 (종료 코드, 표준 출력)을 받는다. 자리를 쥔 채로 부른다.
 
-        출력을 다 받기 전에 끝나면(시간 한도, 취소) claude가 이미 끝났어도 트리를 끈다. 표준 출력을
-        물려받은 자손이 남아 있을 수 있어서다. 끄는 동안에도 자리를 쥐고 있어 동시에 2개를 넘지 않는다.
+        출력을 다 받기 전에 끝나면(시간 한도, 취소) 트리를 끈다. claude가 이미 끝났어도 표준 출력을
+        물려받은 자손이 남아 있을 수 있다 (POSIX는 그 자손도 끄고, Windows는 끄지 못한다. _kill_tree).
+        끄는 동안 자리를 쥐고 있어 동시에 2개를 넘지 않는다. 다만 끄는 동안 취소가 한 번 더 오면 끄기는
+        뒤에서 이어지고 자리는 먼저 풀린다 (끄기가 멈춰도 취소는 막히지 않게).
         """
         try:
             process = await asyncio.create_subprocess_exec(
