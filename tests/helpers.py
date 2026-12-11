@@ -1,5 +1,5 @@
 """테스트 공통 도우미: 기준값, fixture 읽기, 사례 id, 가짜 Yahoo, 말로 묻기의 모델 출력과 가짜 Asker,
-가짜 claude 실행 파일과 남은 가짜 끄기."""
+가짜 Claude API 응답과 가짜 전송 SDK 클라이언트, 가짜 claude 실행 파일과 남은 가짜 끄기."""
 
 import asyncio
 import contextlib
@@ -13,11 +13,14 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from src.engine import Series
+
+if TYPE_CHECKING:
+    import anthropic
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 YAHOO = FIXTURES / "yahoo"
@@ -273,6 +276,54 @@ class FakeAsker:
         if self.result is None:
             raise AssertionError("FakeAsker: result나 error를 정하지 않고 불렀다")
         return self.result
+
+
+# ---------- 가짜 Claude API (Claude API로 묻기, 이슈 #118 설계 메모 8번) ----------
+# SDK(anthropic·httpx2)는 fake_sdk_client 안에서만 늦게 불러온다. helpers는 수집 때 읽히고 다른 테스트 파일도
+# import하므로, SDK를 쓰지 않는 테스트를 모을 때 SDK를 올리지 않게 한다. src.ask도 import하지 않는다
+
+
+def sdk_message(content: list[dict[str, Any]], stop_reason: str = "end_turn") -> dict[str, Any]:
+    """SDK가 (Beta)Message로 읽는 응답 본문. 실제 꼴의 칸(id·type·role·model·content·stop_reason·
+    stop_sequence·usage)을 다 둔다."""
+    return {
+        "id": "msg_test",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-5",
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+
+def sdk_error(status: int, error_type: str, *, error_code: str | None = None) -> dict[str, Any]:
+    """Claude API 오류 응답 본문 {"type": "error", "error": {"type", "message"[, "details"]}}.
+
+    error_code가 있으면 error.details.error_code에 둔다 (사용 한도 429의 enforced_spend_limit_reached 같은 것)."""
+    error: dict[str, Any] = {"type": error_type, "message": f"가짜 오류 {status}"}
+    if error_code is not None:
+        error["details"] = {"error_code": error_code}
+    return {"type": "error", "error": error}
+
+
+def fake_sdk_client(
+    handler: Callable[..., Any], *, api_key: str | None = "test", max_retries: int = 0
+) -> "anthropic.AsyncAnthropic":
+    """가짜 전송(httpx2.MockTransport(handler))을 끼운 진짜 AsyncAnthropic. 바깥으로 나가지 않는다.
+
+    api_key가 None이면 SDK가 스스로 자격 증명을 찾는다 (conftest가 이 PC의 것을 가려서 보통은 못 찾는다).
+    max_retries는 SDK 재시도 수이고, 기본 0이라 백오프 없이 빨리 돈다."""
+    import anthropic
+    import httpx2
+
+    transport = httpx2.MockTransport(handler)
+    return anthropic.AsyncAnthropic(
+        api_key=api_key,
+        max_retries=max_retries,
+        http_client=anthropic.DefaultAsyncHttpxClient(transport=transport),
+    )
 
 
 # ---------- 가짜 claude (Claude Code로 묻기·판정, 이슈 #124·#125) ----------

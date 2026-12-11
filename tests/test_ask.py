@@ -1,11 +1,13 @@
 """말로 묻기(src/ask.py)를 확인한다: 모델 출력 → 조건, 출력 스키마, 하루 한도, Claude API 연결 준비,
 두 방법(Claude Code·Claude API)이 같이 쓰는 부분(시스템 글, 넘기는 글, 실패 종류, 시간 한도),
-Claude Code(`claude -p`)로 묻기, 켤 때 Claude Code 판정(connect_claude_code), 테스트의 claude 띄우기 막기.
+Claude Code(`claude -p`)로 묻기, 켤 때 Claude Code 판정(connect_claude_code), Claude API로 묻기,
+테스트의 claude 띄우기 막기.
 
-기댓값은 상세 설계 7절과 이슈 #116·#117·#123·#124·#125 설계 메모의 표에서 옮겼다. 모델 출력은 손으로 만든 dict이고,
-현재 시각을 쓰지 않는다. Claude API 연결(connect)은 진짜 SDK로 만들되 conftest가 이 PC의 자격 증명을
-가리고, outbound fixture로 바깥 요청이 없음을 본다. Claude Code는 tmp_path에 쓴 파이썬 가짜 실행 파일로
-흉내 낸다. 실제 Claude 호출과 진짜 `claude` 실행은 live 표시 테스트에서만 한다.
+기댓값은 상세 설계 7절과 이슈 #116·#117·#118·#123·#124·#125 설계 메모의 표에서 옮겼다. 모델 출력은 손으로
+만든 dict이고, 현재 시각을 쓰지 않는다. Claude API 연결(connect)은 진짜 SDK로 만들되 conftest가 이 PC의
+자격 증명을 가리고, outbound fixture로 바깥 요청이 없음을 본다. Claude API로 묻기는 httpx2.MockTransport를
+끼운 진짜 SDK 클라이언트(helpers.fake_sdk_client)로 흉내 낸다. Claude Code는 tmp_path에 쓴 파이썬 가짜
+실행 파일로 흉내 낸다. 실제 Claude 호출과 진짜 `claude` 실행은 live 표시 테스트에서만 한다.
 """
 
 import ast
@@ -25,7 +27,7 @@ from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import MISSING, FrozenInstanceError, fields
 from datetime import date
 from pathlib import Path
-from typing import Any, NoReturn, get_args
+from typing import TYPE_CHECKING, Any, NoReturn, get_args
 
 import pytest
 
@@ -57,9 +59,15 @@ from tests.helpers import (
     ask_symbols,
     claude_result,
     fake_claude_command,
+    fake_sdk_client,
     kill_leftover,
+    sdk_error,
+    sdk_message,
     windows_image,
 )
+
+if TYPE_CHECKING:
+    import httpx2
 
 ROOT = Path(__file__).resolve().parents[1]
 ASK_PY = ROOT / "src" / "ask.py"
@@ -1570,27 +1578,8 @@ def test_asker_ask_signature_is_question_current_today(owner: str) -> None:
     assert inspect.iscoroutinefunction(method)
 
 
-# 완료 기준 일곱째 줄
-@pytest.mark.parametrize("client", ["none", "fake-key"], ids=["no-client", "fake-key-client"])
-def test_claude_asker_ask_before_118_raises_upstream_without_outbound(
-    outbound: list[str], client: str
-) -> None:
-    """#118 전까지 ClaudeAsker.ask는 클라이언트를 건드리지 않고 AskError("upstream")를 낸다."""
-    import anthropic
-
-    sdk = anthropic.AsyncAnthropic(api_key="test", max_retries=0) if client == "fake-key" else None
-    asker = ask.ClaudeAsker(sdk, MODEL)
-    try:
-        current = _panel()
-        with pytest.raises(AskError) as caught:
-            asyncio.run(asker.ask(Q_COMPARE, current, TODAY))
-    finally:
-        _close(asker)
-    assert caught.value.kind == "upstream"
-    assert outbound == []
-
-
-def test_claude_asker_ask_before_118_logs_one_warning_without_question_text(
+# 완료 기준 일곱째 줄. available이 false일 때 SDK를 부르지 않는 것은 아래 "Claude API로 묻기" 절이 본다 (#118)
+def test_claude_asker_ask_logs_one_warning_without_question_text(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """로그 규칙(설계 메모 6번): 묻기 한 번에 src.ask 한 줄. 방법·글자 수·결과 종류만 있고 질문 글은 없다."""
@@ -2576,6 +2565,557 @@ def test_claude_code_live_connect_finds_this_pc_claude_and_reads_version(
         print(record.getMessage())
     assert asker.available is True
     assert list(workdir.iterdir()) == []
+
+
+# ---------- Claude API로 묻기: ClaudeAsker.ask (이슈 #118 설계 메모 "테스트를 둘 곳") ----------
+
+# 가짜 응답 본문(sdk_message)·오류 본문(sdk_error)과 가짜 전송 클라이언트(fake_sdk_client)는 tests/helpers.py에
+# 있다. 값은 설계 메모 1·3·4번과 "사용자에게 물을 것"의 답 1번(모델 폴백을 넣는다)의 글자다. src.ask의 비공개
+# 상수는 읽지 않는다
+API_MODEL = "claude-opus-5-5"  # 완료 기준 첫째 줄의 모델 이름. 넘긴 값 그대로 가야 한다
+API_OUTPUT_CONFIG: dict[str, Any] = {
+    "effort": "low",
+    "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA},
+}
+API_MAX_TOKENS = 4096
+# connect가 만드는 클라이언트의 SDK 재시도 수. Claude Code의 CLAUDE_CODE_MAX_RETRIES와 같다
+API_MAX_RETRIES = 2
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# 보내는 본문의 키 여섯. 강제 도구 선택·도구·생각 설정·temperature는 보내지 않는다
+API_BODY_KEYS = ["fallbacks", "max_tokens", "messages", "model", "output_config", "system"]
+UNSENT_BODY_KEYS = ["tool_choice", "tools", "thinking", "temperature"]
+TIMEOUT_PHASES = ("connect", "read", "write", "pool")  # httpx2의 요청별 시간 한도 네 단계
+SHORT_LIMIT_S = 0.3  # 응답 없는 가짜에 주는 짧은 시간 한도(초)
+QUICK_S = 3.0  # 짧은 한도로 끝나야 하는 묻기의 걸린 시간 상한(초)
+REPLY_MARK = "REPLY-MARK"  # 응답 글(모델 출력·오류 메시지)에 넣는 표식. 로그에 남으면 안 된다
+# 생각 블록. 기본 display에서는 글이 빈다
+THINKING_BLOCK: dict[str, Any] = {"type": "thinking", "thinking": "", "signature": "sig"}
+# 폴백이 일어난 응답에서 요청한 모델의 출력이 끝나는 자리 (SDK의 BetaFallbackBlock 꼴)
+FALLBACK_BLOCK: dict[str, Any] = {
+    "type": "fallback",
+    "from": {"model": API_MODEL},
+    "to": {"model": "claude-opus-5"},
+    "trigger": {"type": "refusal", "category": None},
+}
+COMPARE_TEXT = json.dumps(COMPARE_OUTPUT)  # 구조화 출력의 text 블록 글
+# 가짜가 할 일: (상태 코드, 본문)으로 답하거나, handler 안에서 이 이름의 예외를 던진다 (_FakeApi._error)
+ApiReply = tuple[int, dict[str, Any]] | str
+
+
+def _text(text: str) -> dict[str, Any]:
+    """응답 content의 text 블록."""
+    return {"type": "text", "text": text}
+
+
+def _marked_error(status: int, error_type: str) -> ApiReply:
+    """오류 메시지에 REPLY_MARK를 넣은 오류 응답."""
+    body = sdk_error(status, error_type)
+    body["error"]["message"] = f"가짜 오류 {REPLY_MARK}"
+    return (status, body)
+
+
+COMPARE_REPLY: ApiReply = (200, sdk_message([THINKING_BLOCK, _text(COMPARE_TEXT)]))
+
+
+class _FakeApi:
+    """가짜 Claude API: httpx2.MockTransport의 handler. 받은 요청을 모두 쌓고 reply대로 답한다.
+
+    sleep_s가 있으면 그만큼 잔 뒤에 답한다 (응답 없는 가짜). headers는 응답 머리글이다 (retry-after 등)."""
+
+    def __init__(
+        self,
+        reply: ApiReply = COMPARE_REPLY,
+        *,
+        sleep_s: float = 0.0,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        self.reply = reply
+        self.sleep_s = sleep_s
+        self.headers = dict(headers or {})
+        self.requests: list[httpx2.Request] = []
+
+    async def __call__(self, request: "httpx2.Request") -> "httpx2.Response":
+        import httpx2
+
+        self.requests.append(request)
+        if self.sleep_s:
+            await asyncio.sleep(self.sleep_s)
+        if isinstance(self.reply, str):
+            raise self._error(self.reply, request)
+        status, body = self.reply
+        return httpx2.Response(status, json=body, headers=self.headers)
+
+    @staticmethod
+    def _error(name: str, request: "httpx2.Request") -> Exception:
+        """handler가 던지는 예외. 연결 실패·읽기 시간 초과는 SDK가 감싸고, CredentialsError는 그대로 올린다."""
+        import anthropic
+        import httpx2
+
+        errors: dict[str, Exception] = {
+            "ConnectError": httpx2.ConnectError("가짜 연결 실패", request=request),
+            "ReadTimeout": httpx2.ReadTimeout("가짜 읽기 시간 초과", request=request),
+            "CredentialsError": anthropic.CredentialsError("가짜"),
+        }
+        return errors[name]
+
+    def sent(self) -> tuple["httpx2.Request", dict[str, Any]]:
+        """받은 요청 하나와 그 JSON 본문. 받은 것이 하나가 아니면 실패다."""
+        assert len(self.requests) == 1, f"보낸 수 {len(self.requests)}"
+        request = self.requests[0]
+        body: dict[str, Any] = json.loads(request.content)
+        return request, body
+
+
+def _api_asker(
+    api: _FakeApi,
+    *,
+    api_key: str | None = "test",
+    max_retries: int = 0,
+    timeout_s: float | None = None,
+) -> "ask.ClaudeAsker":
+    """api를 가짜 전송으로 쓰는 ClaudeAsker (모델 API_MODEL). timeout_s가 None이면 넘기지 않는다 (기본값)."""
+    client = fake_sdk_client(api, api_key=api_key, max_retries=max_retries)
+    if timeout_s is None:
+        return ask.ClaudeAsker(client, API_MODEL)
+    return ask.ClaudeAsker(client, API_MODEL, timeout_s=timeout_s)
+
+
+def _api_ask(asker: "ask.ClaudeAsker", question: str = Q_COMPARE) -> AskResult:
+    """asker.ask(question, _panel(), TODAY)를 기다리고 같은 이벤트 루프에서 asker를 닫는다 (실패해도)."""
+
+    async def ask_then_close() -> AskResult:
+        try:
+            return await asker.ask(question, _panel(), TODAY)
+        finally:
+            await asker.aclose()
+
+    result: AskResult = _run(ask_then_close())
+    return result
+
+
+def _api_failure(asker: "ask.ClaudeAsker", question: str = Q_COMPARE) -> AskError:
+    """_api_ask가 던진 AskError. 다른 예외나 성공이면 실패다."""
+    with pytest.raises(AskError) as caught:
+        _api_ask(asker, question)
+    return caught.value
+
+
+def _api_log(question: str, outcome: str, *tail: str) -> str:
+    """묻기 로그 한 줄의 꼴 (상세 설계 7절 "로그"): `ask api: N자, 결과, 0.00s[, 예외 형]`."""
+    return ", ".join([f"ask api: {len(question)}자", outcome, r"\d+\.\d{2}s", *tail])
+
+
+async def _first_request(api: _FakeApi, task: "asyncio.Task[Any]") -> None:
+    """가짜가 요청을 받을 때까지 기다린다 (5초까지). 그 전에 ask가 끝나면 그 결과나 예외를 보인다."""
+    deadline = time.monotonic() + 5.0
+    while not api.requests:
+        if task.done():
+            outcome = task.exception() or task.result()
+            pytest.fail(f"가짜가 요청을 받기 전에 ask가 끝났다: {outcome!r}")
+        if time.monotonic() >= deadline:
+            pytest.fail("가짜가 5초 안에 요청을 받지 못했다")
+        await asyncio.sleep(0.01)
+
+
+# 완료 기준 첫째 줄
+def test_claude_api_ask_compare_question_sends_question_today_amount_model_and_system_prompt(
+    outbound: list[str],
+) -> None:
+    """사용자 글은 build_prompt 그대로다. 질문 글·오늘·지금 조건의 금액이 그 JSON 안에 있다."""
+    api = _FakeApi()
+    _api_ask(_api_asker(api))
+    request, body = api.sent()
+    assert (request.method, request.url.path) == ("POST", "/v1/messages")
+    assert body["model"] == API_MODEL
+    assert body["system"] == ask.SYSTEM_PROMPT
+    assert [message["role"] for message in body["messages"]] == ["user"]
+    content = body["messages"][0]["content"]
+    assert content == ask.build_prompt(Q_COMPARE, _panel(), TODAY)
+    prompt = json.loads(content)
+    assert prompt["question"] == Q_COMPARE
+    assert prompt["today"] == "2026-12-10"
+    assert prompt["current"]["amount"] == 2000000
+    assert outbound == []
+
+
+def test_claude_api_ask_sends_low_effort_json_schema_output_and_4096_max_tokens(
+    outbound: list[str],
+) -> None:
+    """설계 메모 1·3번: 구조화 출력은 output_config의 json_schema(OUTPUT_SCHEMA 그대로)이고 생각 깊이는 low다."""
+    api = _FakeApi()
+    _api_ask(_api_asker(api))
+    _, body = api.sent()
+    assert body["output_config"] == API_OUTPUT_CONFIG
+    assert body["max_tokens"] == API_MAX_TOKENS
+    assert outbound == []
+
+
+@pytest.mark.parametrize(
+    ("timeout_s", "expected"),
+    [(None, float(ask.ASK_TIMEOUT_S)), (7.5, 7.5)],
+    ids=["default-ask-timeout", "given"],
+)
+def test_claude_api_ask_per_request_timeout_is_ask_limit_not_sdk_default(
+    outbound: list[str], timeout_s: float | None, expected: float
+) -> None:
+    """설계 메모 4번: 요청별 timeout(httpx2 네 단계)도 묻기 한도다. SDK 기본 600초가 어디에도 남지 않는다."""
+    api = _FakeApi()
+    _api_ask(_api_asker(api, timeout_s=timeout_s))
+    request, _ = api.sent()
+    assert request.extensions["timeout"] == dict.fromkeys(TIMEOUT_PHASES, expected)
+    assert outbound == []
+
+
+# 완료 기준 둘째 줄
+def test_claude_api_ask_sends_no_forced_tool_choice_and_opts_into_server_fallback(
+    outbound: list[str],
+) -> None:
+    """강제 tool_choice는 Opus 5.5에서 400이다. 도구·생각 설정·temperature도 보내지 않는다.
+
+    모델 폴백은 넣는다 ("사용자에게 물을 것"의 답 1번): beta 머리글 하나와 본문 fallbacks "default"."""
+    api = _FakeApi()
+    _api_ask(_api_asker(api))
+    request, body = api.sent()
+    assert [key for key in UNSENT_BODY_KEYS if key in body] == []
+    assert sorted(body) == API_BODY_KEYS
+    assert body["fallbacks"] == "default"
+    assert request.headers.get("anthropic-beta") == FALLBACK_BETA
+    assert outbound == []
+
+
+# 완료 기준 셋째 줄
+@pytest.mark.parametrize(
+    "content",
+    [
+        [THINKING_BLOCK, _text(COMPARE_TEXT)],
+        [FALLBACK_BLOCK, THINKING_BLOCK, _text(COMPARE_TEXT)],
+    ],
+    ids=["thinking-then-text", "after-fallback"],
+)
+def test_claude_api_ask_compare_output_maps_to_qqq_qld_two_years_without_freq_and_amount(
+    outbound: list[str], content: list[dict[str, Any]]
+) -> None:
+    """text 블록은 위치가 아니라 형으로 찾는다. 앞에 생각 블록(글이 빔)이나 폴백 경계 블록이 와도 같다."""
+    result = _api_ask(_api_asker(_FakeApi((200, sdk_message(content)))))
+    assert _candidates(result) == COMPARE_CANDIDATES
+    assert result.conditions.period == AskPeriod(kind="years", years=2)
+    assert result.conditions.freq is None
+    assert result.conditions.amount is None
+    assert result == AskResult(
+        AskConditions(
+            symbols=(AskSymbol(code="QQQ", asked="QQQ"), AskSymbol(code="QLD", asked="QLD")),
+            period=AskPeriod(kind="years", years=2),
+        )
+    )
+    assert outbound == []
+
+
+# 완료 기준 넷째 줄
+def test_claude_api_ask_unresponsive_api_with_short_limit_times_out(outbound: list[str]) -> None:
+    """설계 메모 4번: asyncio.timeout(timeout_s)이 보증이다. MockTransport는 요청별 timeout을 지키지 않는다."""
+    asker = _api_asker(_FakeApi(sleep_s=SLEEP_S), timeout_s=SHORT_LIMIT_S)
+    started = time.monotonic()
+    error = _api_failure(asker)
+    elapsed = time.monotonic() - started
+    assert error.kind == "timeout"
+    assert elapsed < QUICK_S, f"{elapsed:.2f}초 걸림"
+    assert outbound == []
+
+
+def test_claude_asker_constructor_shape_and_default_timeout() -> None:
+    """설계 메모 "공개 함수와 타입": ClaudeAsker(client, model, *, timeout_s=ASK_TIMEOUT_S). 한도는 키워드로만 받는다."""
+    param = inspect.Parameter
+    parameters = inspect.signature(ask.ClaudeAsker).parameters
+    assert [(p.name, p.kind) for p in parameters.values()] == [
+        ("client", param.POSITIONAL_OR_KEYWORD),
+        ("model", param.POSITIONAL_OR_KEYWORD),
+        ("timeout_s", param.KEYWORD_ONLY),
+    ]
+    assert [name for name, p in parameters.items() if p.default is not param.empty] == ["timeout_s"]
+    assert parameters["timeout_s"].default == ask.ASK_TIMEOUT_S
+    with pytest.raises(TypeError):
+        ask.ClaudeAsker(None, MODEL, 5.0)  # type: ignore[call-arg]
+
+
+def test_claude_api_ask_long_retry_after_with_retries_times_out_within_limit(
+    outbound: list[str],
+) -> None:
+    """재시도와 그 사이 기다림도 한도 안이다. 529에 retry-after 60초가 오면 SDK가 기다리는 동안 끊는다.
+
+    설계 메모 4번이 받아들인 위험: 이때는 busy가 아니라 timeout이다. 보낸 것은 첫 요청 하나다."""
+    api = _FakeApi((529, sdk_error(529, "overloaded_error")), headers={"retry-after": "60"})
+    asker = _api_asker(api, max_retries=API_MAX_RETRIES, timeout_s=0.5)
+    started = time.monotonic()
+    error = _api_failure(asker)
+    elapsed = time.monotonic() - started
+    assert error.kind == "timeout"
+    assert elapsed < QUICK_S, f"{elapsed:.2f}초 걸림"
+    assert len(api.requests) == 1
+    assert outbound == []
+
+
+# 완료 기준 다섯째 줄. 가짜 응답 → kind (설계 메모 5번 표, 8번 "경우마다 가짜를 만드는 법"): id → (가짜가 할 일,
+# kind). 재시도 0회 가짜라 보낸 것은 늘 하나다. 504는 서버가 몇 초 만에 줄 수 있어 timeout이 아니라 upstream이다
+API_KIND_CASES: dict[str, tuple[ApiReply, str]] = {
+    "refused": ((200, sdk_message([], "refusal")), "refused"),
+    "refused-with-partial-output": (
+        (200, sdk_message([_text(COMPARE_TEXT)], "refusal")),
+        "refused",
+    ),
+    "refused-after-fallback": ((200, sdk_message([FALLBACK_BLOCK], "refusal")), "refused"),
+    "http-401": ((401, sdk_error(401, "authentication_error")), "auth"),
+    "http-403": ((403, sdk_error(403, "permission_error")), "auth"),
+    "credentials-error": ("CredentialsError", "auth"),
+    "http-429": ((429, sdk_error(429, "rate_limit_error")), "busy"),
+    "spend-limit-429": (
+        (429, sdk_error(429, "rate_limit_error", error_code="enforced_spend_limit_reached")),
+        "busy",
+    ),
+    "http-529": ((529, sdk_error(529, "overloaded_error")), "busy"),
+    "http-500": ((500, sdk_error(500, "api_error")), "upstream"),
+    "http-503": ((503, sdk_error(503, "api_error")), "upstream"),
+    "http-504": ((504, sdk_error(504, "timeout_error")), "upstream"),
+    "http-400": ((400, sdk_error(400, "invalid_request_error")), "upstream"),
+    "http-402": ((402, sdk_error(402, "billing_error")), "upstream"),
+    "connect-error": ("ConnectError", "upstream"),
+    "read-timeout": ("ReadTimeout", "timeout"),
+    "empty-content": ((200, sdk_message([])), "not_understood"),
+    "thinking-only": ((200, sdk_message([THINKING_BLOCK])), "not_understood"),
+    "empty-text": ((200, sdk_message([THINKING_BLOCK, _text("")])), "not_understood"),
+    "not-json": ((200, sdk_message([_text("QQQ와 QLD를 최근 2년 비교합니다.")])), "not_understood"),
+    "json-not-object": ((200, sdk_message([_text("[]")])), "not_understood"),
+    "all-null": ((200, sdk_message([_text(json.dumps(ask_output()))])), "not_understood"),
+    "cut-off-max-tokens": (
+        (200, sdk_message([_text(COMPARE_TEXT[:40])], "max_tokens")),
+        "not_understood",
+    ),
+    # 잘린 출력은 JSON이 맞아도 읽지 않는다
+    "cut-off-context-window": (
+        (200, sdk_message([_text(COMPARE_TEXT)], "model_context_window_exceeded")),
+        "not_understood",
+    ),
+}
+# SDK 예외에서 온 AskError (예외 사슬을 보는 사례)
+SDK_ERROR_CASES = ["http-401", "http-529", "http-400", "connect-error", "credentials-error"]
+
+
+@pytest.mark.parametrize("case", list(API_KIND_CASES), ids=list(API_KIND_CASES))
+def test_claude_api_ask_reply_kind_follows_design_table(outbound: list[str], case: str) -> None:
+    """가짜에 실제로 한 번 보낸 뒤 그 결과로 kind를 가른다 (SDK를 부르지 않고 upstream을 내는 것이 아니다)."""
+    reply, kind = API_KIND_CASES[case]
+    api = _FakeApi(reply)
+    error = _api_failure(_api_asker(api))
+    assert error.kind == kind
+    assert len(api.requests) == 1, "가짜 API를 한 번 불러야 한다"
+    assert outbound == []
+
+
+def test_claude_api_ask_login_profile_without_credentials_file_raises_auth_without_sending(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outbound: list[str]
+) -> None:
+    """CredentialsError 실제 길: SDK가 로그인 프로필을 찾아 available이지만 credentials 파일이 없다.
+
+    SDK가 보내기 전에 CredentialsError를 내서 가짜는 한 번도 불리지 않는다 (설계 메모 8번 표)."""
+    _set_claude_env(monkeypatch, tmp_path, {}, LOGIN_PROFILE)
+    api = _FakeApi()
+    asker = _api_asker(api, api_key=None)
+    assert asker.available is True
+    error = _api_failure(asker)
+    assert error.kind == "auth"
+    assert api.requests == []
+    assert outbound == []
+
+
+@pytest.mark.parametrize("case", SDK_ERROR_CASES, ids=SDK_ERROR_CASES)
+def test_claude_api_ask_sdk_error_is_raised_as_ask_error_without_chain(
+    outbound: list[str], case: str
+) -> None:
+    """설계 메모 5번: AskError는 from None으로 던진다. SDK 오류 메시지(응답 본문을 담는다)가 예외 사슬로 새지 않는다."""
+    reply, kind = API_KIND_CASES[case]
+    api = _FakeApi(reply)
+    error = _api_failure(_api_asker(api))
+    assert len(api.requests) == 1
+    assert error.kind == kind
+    assert error.__cause__ is None
+    assert error.__context__ is None or error.__suppress_context__ is True
+    assert outbound == []
+
+
+# 설계 메모 5번 표 1행. #118 전의 자리 채움 테스트(fake-key 클라이언트도 upstream)를 바꾼 것이다
+@pytest.mark.parametrize(
+    "client", ["none", "no-credentials"], ids=["no-client", "no-credentials-client"]
+)
+def test_claude_asker_ask_when_unavailable_raises_upstream_without_sending(
+    outbound: list[str], client: str
+) -> None:
+    """available이 false면 SDK를 부르지 않고 upstream이다: 클라이언트가 없거나, SDK가 자격 증명을 찾지 못했다
+    (conftest가 이 PC의 자격 증명을 가린 채 api_key 없이 만든 클라이언트)."""
+    api = _FakeApi()
+    sdk = fake_sdk_client(api, api_key=None) if client == "no-credentials" else None
+    asker = ask.ClaudeAsker(sdk, API_MODEL)
+    assert asker.available is False
+    assert _api_failure(asker).kind == "upstream"
+    assert api.requests == []
+    assert outbound == []
+
+
+def test_claude_api_ask_cancelled_reraises_without_log(
+    outbound: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """설계 메모 7번: 취소되면 CancelledError를 그대로 올리고 로그를 남기지 않는다 (끝난 것이 아니라 버려진 것)."""
+    api = _FakeApi(sleep_s=SLEEP_S)
+    asker = _api_asker(api)
+    caplog.set_level(logging.DEBUG, logger="src.ask")
+
+    async def ask_then_cancel() -> None:
+        task = asyncio.create_task(asker.ask(Q_COMPARE, _panel(), TODAY))
+        try:
+            await _first_request(api, task)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            await asker.aclose()
+
+    started = time.monotonic()
+    _run(ask_then_cancel())
+    assert time.monotonic() - started < QUICK_S
+    assert len(api.requests) == 1
+    assert _ask_records(caplog) == []
+    assert outbound == []
+
+
+# 완료 기준 여섯째 줄. 로그 사례 (설계 메모 6번): 질문 글(Q_LOG)과 가짜 키(FAKE_KEY)는 SECRET_MARK를, 응답 글은
+# REPLY_MARK를 품는다. id → (가짜가 할 일, SDK 재시도 수, 결과, 로그 수준, 로그 끝의 예외 형).
+# busy-after-retry는 SDK가 한 번 다시 보내며 "Retrying request" INFO를 남기고, timeout은 응답 없는 가짜에 짧은 한도를 준다
+API_LOG_CASES: dict[str, tuple[ApiReply, int, str, int, str | None]] = {
+    "ok": (
+        (200, sdk_message([{**THINKING_BLOCK, "thinking": REPLY_MARK}, _text(COMPARE_TEXT)])),
+        0,
+        "ok",
+        logging.INFO,
+        None,
+    ),
+    "not-understood": (
+        (200, sdk_message([_text(f"조건을 찾지 못했다 {REPLY_MARK}")])),
+        0,
+        "not_understood",
+        logging.INFO,
+        None,
+    ),
+    "refused": (
+        (200, sdk_message([_text(REPLY_MARK)], "refusal")),
+        0,
+        "refused",
+        logging.INFO,
+        None,
+    ),
+    "auth": (
+        _marked_error(401, "authentication_error"),
+        0,
+        "auth",
+        logging.WARNING,
+        "AuthenticationError",
+    ),
+    "auth-credentials": ("CredentialsError", 0, "auth", logging.WARNING, "CredentialsError"),
+    "busy": (_marked_error(429, "rate_limit_error"), 0, "busy", logging.WARNING, "RateLimitError"),
+    "busy-after-retry": (
+        _marked_error(529, "overloaded_error"),
+        1,
+        "busy",
+        logging.WARNING,
+        "OverloadedError",
+    ),
+    "upstream": (
+        _marked_error(500, "api_error"),
+        0,
+        "upstream",
+        logging.WARNING,
+        "InternalServerError",
+    ),
+    "upstream-connect": ("ConnectError", 0, "upstream", logging.WARNING, "APIConnectionError"),
+    "timeout-sdk": ("ReadTimeout", 0, "timeout", logging.WARNING, "APITimeoutError"),
+    "timeout": (COMPARE_REPLY, 0, "timeout", logging.WARNING, "TimeoutError"),
+}
+
+
+@pytest.mark.parametrize("case", list(API_LOG_CASES), ids=list(API_LOG_CASES))
+def test_claude_api_ask_logs_one_line_without_question_key_or_reply_text(
+    outbound: list[str], caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """한 줄: `ask api: N자, 결과, 0.00s[, 예외 형]`. ok·not_understood·refused는 INFO, 그 밖은 WARNING이다.
+
+    줄바꿈과 exc_info가 없다. 앱이 도는 수준(INFO)으로 루트·anthropic·httpx2를 잡아, SDK·httpx2가 남기는 줄까지
+    어느 로그에도 질문 글, 가짜 키, 응답 글이 없다 (개발 PC의 ANTHROPIC_LOG=debug가 남아 있어도 DEBUG는 잡지 않는다)."""
+    reply, max_retries, outcome, level, cause = API_LOG_CASES[case]
+    slow = case == "timeout"
+    api = _FakeApi(reply, sleep_s=SLEEP_S if slow else 0.0)
+    asker = _api_asker(
+        api,
+        api_key=FAKE_KEY,
+        max_retries=max_retries,
+        timeout_s=SHORT_LIMIT_S if slow else None,
+    )
+    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.INFO, logger="anthropic")
+    caplog.set_level(logging.INFO, logger="httpx2")
+    if outcome == "ok":
+        assert _candidates(_api_ask(asker, Q_LOG)) == COMPARE_CANDIDATES
+    else:
+        assert _api_failure(asker, Q_LOG).kind == outcome
+    assert len(api.requests) == 1 + max_retries
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [level]
+    _assert_log(logged[0], _api_log(Q_LOG, outcome, *([cause] if cause else [])))
+    assert [mark for mark in (SECRET_MARK, REPLY_MARK) if mark in caplog.text] == []
+    assert outbound == []
+
+
+def test_connect_builds_sdk_client_with_two_retries_and_open_telemetry_off(
+    monkeypatch: pytest.MonkeyPatch, outbound: list[str]
+) -> None:
+    """설계 메모 4·6번: 재시도 수는 connect가 정하고(ask는 덮지 않는다) OpenTelemetry는 끈다.
+
+    자격 증명 인자는 주지 않는다. SDK가 환경변수·로그인 프로필에서 직접 찾는다 (#117)."""
+    import anthropic
+
+    real = anthropic.AsyncAnthropic
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def record(*args: object, **kwargs: object) -> anthropic.AsyncAnthropic:
+        calls.append((args, kwargs))
+        return real(api_key="test", max_retries=0)
+
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", record)
+    _close(ask.connect(API_MODEL))
+    assert calls == [((), {"max_retries": API_MAX_RETRIES, "open_telemetry": False})]
+    assert outbound == []
+
+
+@pytest.mark.live
+def test_claude_api_live_compare_question_fills_qqq_qld_two_years() -> None:
+    """사용자 터미널에서 `pytest -m live -s -k claude_api_live`로 돌린다. 요금이 1회 나온다.
+
+    Claude Console 자격 증명(로그인 프로필이나 키)이 있어야 한다 (결정 d103 ①). 이름이 ANTHROPIC_BASE_URL인
+    환경변수(대소문자 무시)가 있거나 자격 증명을 찾지 못하면 건너뛴다. 모델은 서버와 같은 ASK_MODEL이다.
+    걸린 시간은 이슈 #118에 적는다 (결정 d107 ④)."""
+    from src import main
+
+    if any(name.upper() == "ANTHROPIC_BASE_URL" for name in os.environ):
+        pytest.skip("ANTHROPIC_BASE_URL이 있다 (게이트웨이를 거치는 호출은 이 확인에서 뺀다)")
+    asker = ask.connect(main.Settings.from_env(os.environ).ask_model)
+    if not asker.available:
+        _close(asker)
+        pytest.skip("Claude API 자격 증명을 찾지 못했다 (ant auth login 또는 ANTHROPIC_API_KEY)")
+    started = time.monotonic()
+    result = _api_ask(asker)
+    print(f"\nClaude API 걸린 시간(비교 질문): {time.monotonic() - started:.2f}s")
+    conditions = result.conditions
+    assert conditions.symbols is not None
+    assert [symbol.code for symbol in conditions.symbols] == ["QQQ", "QLD"]
+    assert conditions.period == AskPeriod(kind="years", years=2)
+    assert conditions.freq is None
+    assert conditions.amount is None
 
 
 # ---------- 테스트 격리 (tests/conftest.py, 이슈 #117 설계 메모 5절) ----------
