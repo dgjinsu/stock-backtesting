@@ -2790,8 +2790,21 @@ def test_claude_api_ask_sends_no_forced_tool_choice_and_opts_into_server_fallbac
         [THINKING_BLOCK, _text(COMPARE_TEXT)],
         [FALLBACK_BLOCK, THINKING_BLOCK, _text(COMPARE_TEXT)],
         [_text(COMPARE_TEXT[:40]), FALLBACK_BLOCK, THINKING_BLOCK, _text(COMPARE_TEXT)],
+        [
+            _text(COMPARE_TEXT[:40]),
+            FALLBACK_BLOCK,
+            _text(COMPARE_TEXT[:20]),
+            FALLBACK_BLOCK,
+            THINKING_BLOCK,
+            _text(COMPARE_TEXT),
+        ],
     ],
-    ids=["thinking-then-text", "after-fallback", "declined-partial-then-fallback"],
+    ids=[
+        "thinking-then-text",
+        "after-fallback",
+        "declined-partial-then-fallback",
+        "two-fallbacks-reads-after-last",
+    ],
 )
 def test_claude_api_ask_compare_output_maps_to_qqq_qld_two_years_without_freq_and_amount(
     outbound: list[str], content: list[dict[str, Any]]
@@ -2869,6 +2882,11 @@ API_KIND_CASES: dict[str, tuple[ApiReply, str]] = {
     # 폴백 모델이 text를 내지 않았으면 거절한 모델의 text(경계 앞)는 맞는 JSON이어도 읽지 않는다
     "text-only-before-fallback": (
         (200, sdk_message([_text(COMPARE_TEXT), FALLBACK_BLOCK, THINKING_BLOCK])),
+        "not_understood",
+    ),
+    # 폴백이 두 번이면 마지막 경계 뒤만 읽는다. 둘째 모델의 text도 경계 앞이다 (PR #130 재리뷰 권장 1)
+    "text-only-between-fallbacks": (
+        (200, sdk_message([FALLBACK_BLOCK, _text(COMPARE_TEXT), FALLBACK_BLOCK, THINKING_BLOCK])),
         "not_understood",
     ),
     "http-401": ((401, sdk_error(401, "authentication_error")), "auth"),
