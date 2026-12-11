@@ -1,8 +1,8 @@
 """말로 묻기(src/ask.py)를 확인한다: 모델 출력 → 조건, 출력 스키마, 하루 한도, Claude API 연결 준비,
 두 방법(Claude Code·Claude API)이 같이 쓰는 부분(시스템 글, 넘기는 글, 실패 종류, 시간 한도),
-Claude Code(`claude -p`)로 묻기.
+Claude Code(`claude -p`)로 묻기, 켤 때 Claude Code 판정(connect_claude_code), 테스트의 claude 띄우기 막기.
 
-기댓값은 상세 설계 7절과 이슈 #116·#117·#123·#124 설계 메모의 표에서 옮겼다. 모델 출력은 손으로 만든 dict이고,
+기댓값은 상세 설계 7절과 이슈 #116·#117·#123·#124·#125 설계 메모의 표에서 옮겼다. 모델 출력은 손으로 만든 dict이고,
 현재 시각을 쓰지 않는다. Claude API 연결(connect)은 진짜 SDK로 만들되 conftest가 이 PC의 자격 증명을
 가리고, outbound fixture로 바깥 요청이 없음을 본다. Claude Code는 tmp_path에 쓴 파이썬 가짜 실행 파일로
 흉내 낸다. 실제 Claude 호출과 진짜 `claude` 실행은 live 표시 테스트에서만 한다.
@@ -11,15 +11,12 @@ Claude Code(`claude -p`)로 묻기.
 import ast
 import asyncio
 import contextlib
-import csv
 import inspect
 import json
 import logging
 import os
 import re
 import secrets
-import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -49,7 +46,20 @@ from src.ask import (
     Rule,
     parse_output,
 )
-from tests.helpers import PROFILE_HOME_ENV, ask_output, ask_symbols
+from tests.conftest import CLAUDE_REFUSED, is_claude
+from tests.helpers import (
+    CLAUDE_VERSION_STDOUT,
+    COMPARE_OUTPUT,
+    NPM_CLAUDE_EXE_PARTS,
+    PROFILE_HOME_ENV,
+    SUCCESS_FIELDS,
+    ask_output,
+    ask_symbols,
+    claude_result,
+    fake_claude_command,
+    kill_leftover,
+    windows_image,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 ASK_PY = ROOT / "src" / "ask.py"
@@ -1603,78 +1613,8 @@ def test_claude_asker_ask_before_118_logs_one_warning_without_question_text(
 
 # ---------- Claude Code로 묻기: ClaudeCodeAsker (이슈 #124 설계 메모 "테스트를 둘 곳") ----------
 
-# 가짜 claude. 테스트마다 tmp_path/fake/fake_claude.py로 쓰고 (sys.executable, "-I", 스크립트, 계획 파일)로
-# 부른다. 받은 것을 작업 폴더 밖(계획 파일 옆 records/<pid>.json)에 먼저 적고, 계획대로 손자를 띄우고 잔 뒤
-# 표준 출력·오류를 쓰고 끝난다. 여럿이 동시에 돌 수 있어 기록 이름에 pid를 넣는다. running이 참이면 자는
-# 동안 running/<pid>를 두고, 그때 돌고 있던 가짜 수를 counts/<pid>.txt에 적는다
-FAKE_CLAUDE = '''\
-"""가짜 claude (tests/test_ask.py). 인자: 계획 파일, 그 뒤는 ask가 넘긴 옵션."""
-
-import json
-import os
-import subprocess
-import sys
-import time
-from pathlib import Path
-
-plan_path = Path(sys.argv[1])
-plan = json.loads(plan_path.read_text(encoding="utf-8"))
-home = plan_path.parent
-raw = sys.stdin.buffer.read()
-try:
-    stdin, stdin_is_utf8 = raw.decode("utf-8"), True
-except UnicodeDecodeError:
-    stdin, stdin_is_utf8 = raw.decode("utf-8", "backslashreplace"), False
-grandchild = None
-if plan["grandchild"]:
-    grandchild = subprocess.Popen(
-        [sys.executable, "-I", "-c", "import time; time.sleep(60)"],
-        stdin=subprocess.DEVNULL,
-        stdout=None if plan["grandchild_stdout"] else subprocess.DEVNULL,  # None: 표준 출력을 물려받는다
-        stderr=subprocess.DEVNULL,
-    ).pid
-shown = set(plan["env_values"])  # 값을 적는 이름. 개발 PC의 환경 값이 임시 폴더에 남지 않게 고른다
-record = {
-    "argv": sys.argv[2:],
-    "stdin": stdin,
-    "stdin_is_utf8": stdin_is_utf8,
-    "cwd": os.getcwd(),
-    "env_names": sorted(os.environ),
-    "env": {name: value for name, value in os.environ.items() if name.upper() in shown},
-    "pid": os.getpid(),
-    "grandchild": grandchild,
-}
-records = home / "records"
-records.mkdir(exist_ok=True)
-temp = records / f"{os.getpid()}.tmp"
-temp.write_text(json.dumps(record), encoding="utf-8")
-os.replace(temp, records / f"{os.getpid()}.json")
-running = home / "running" / str(os.getpid())
-if plan["running"]:
-    running.parent.mkdir(exist_ok=True)
-    running.touch()
-    seen = len(os.listdir(running.parent))
-    (home / "counts").mkdir(exist_ok=True)
-    (home / "counts" / f"{os.getpid()}.txt").write_text(str(seen), encoding="utf-8")
-time.sleep(plan["sleep"])
-if plan["running"]:
-    running.unlink()
-sys.stdout.buffer.write(plan["stdout"].encode("utf-8"))
-sys.stdout.buffer.flush()
-sys.stderr.buffer.write(plan["stderr"].encode("utf-8"))
-sys.stderr.buffer.flush()
-sys.exit(plan["exit"])
-'''
-ZERO_ID = "00000000-0000-0000-0000-000000000000"  # 가짜 출력의 session_id·uuid
-# result 한 줄의 칸 (설계 메모 4번). 성공 꼴과, API 오류 꼴(확인한 로그인 안 됨과 같이 subtype은 success)
-SUCCESS_FIELDS: dict[str, Any] = {
-    "subtype": "success",
-    "is_error": False,
-    "api_error_status": None,
-    "stop_reason": "end_turn",
-    "num_turns": 1,
-    "result": "",
-}
+# 가짜 claude(FAKE_CLAUDE)와 그 계획(FAKE_PLAN), result 한 줄(claude_result)은 tests/helpers.py에 있다
+# (test_api도 쓴다). API 오류 꼴은 확인한 로그인 안 됨과 같이 subtype이 success다
 API_ERROR_FIELDS: dict[str, Any] = {
     **SUCCESS_FIELDS,
     "is_error": True,
@@ -1683,36 +1623,18 @@ API_ERROR_FIELDS: dict[str, Any] = {
 }
 
 
-def _result_json(**fields: Any) -> str:
-    """`--output-format json`이 끝날 때 쓰는 result 한 줄 (줄바꿈으로 끝난다)."""
-    line = {"type": "result", **fields, "session_id": ZERO_ID, "uuid": ZERO_ID}
-    return json.dumps(line, ensure_ascii=False) + "\n"
-
-
 def _success(**over: Any) -> str:
     """성공 꼴의 result 한 줄. structured_output은 주지 않으면 없다."""
-    return _result_json(**{**SUCCESS_FIELDS, **over})
+    return claude_result(**{**SUCCESS_FIELDS, **over})
 
 
 def _api_error(status: int | None, **over: Any) -> str:
     """API 오류 꼴의 result 한 줄 (is_error true, api_error_status)."""
-    return _result_json(**{**API_ERROR_FIELDS, "api_error_status": status, **over})
+    return claude_result(**{**API_ERROR_FIELDS, "api_error_status": status, **over})
 
 
-# 완료 기준의 구조화 출력: QQQ·QLD, 최근 2년, 나머지 null
-COMPARE_OUTPUT = ask_output(symbols=ask_symbols("QQQ", "QLD"), period=_years(2))
+# COMPARE_OUTPUT(완료 기준의 구조화 출력: QQQ·QLD, 최근 2년)을 조건으로 바꾼 후보
 COMPARE_CANDIDATES = [("QQQ", "QQQ"), ("QLD", "QLD")]
-# 계획 파일의 기본값: 바로 COMPARE_OUTPUT 성공 한 줄을 내고 종료 코드 0
-FAKE_PLAN: dict[str, Any] = {
-    "stdout": _success(structured_output=COMPARE_OUTPUT),
-    "stderr": "",
-    "exit": 0,
-    "sleep": 0,
-    "grandchild": False,
-    "grandchild_stdout": False,  # 손자가 가짜의 표준 출력을 물려받는다
-    "running": False,
-    "env_values": [],  # 기록에 값을 적는 환경 이름 (대문자)
-}
 SLEEP_S = (
     10  # 자는 가짜의 잠(초). 시간 한도보다 훨씬 길고, 끄지 못하는 구현에서도 이만큼만 기다린다
 )
@@ -1810,7 +1732,7 @@ KIND_CASES: dict[str, tuple[str, str, int, str]] = {
         "refused",
     ),
     "other-error": (
-        _result_json(
+        claude_result(
             subtype="error_during_execution", is_error=True, num_turns=1, errors=["test error"]
         ),
         "",
@@ -1827,7 +1749,7 @@ KIND_CASES: dict[str, tuple[str, str, int, str]] = {
         "not_understood",
     ),
     "structured-retries": (
-        _result_json(subtype="error_max_structured_output_retries", is_error=True, num_turns=3),
+        claude_result(subtype="error_max_structured_output_retries", is_error=True, num_turns=3),
         "",
         1,
         "not_understood",
@@ -1878,16 +1800,11 @@ def _fake_asker(
     plan은 FAKE_PLAN을 덮어쓴다. env를 주지 않으면 os.environ이다 (main이 넘기는 것과 같다).
     작업 폴더는 빈 tmp_path/work다. 돌려주는 것은 (asker, 기록 폴더)이다."""
     fake = tmp_path / "fake"
-    fake.mkdir()
-    script = fake / "fake_claude.py"
-    script.write_text(FAKE_CLAUDE, encoding="utf-8")
-    plan_path = fake / "plan.json"
-    plan_text = json.dumps({**FAKE_PLAN, **(plan or {})}, ensure_ascii=False)
-    plan_path.write_text(plan_text, encoding="utf-8")
+    command = fake_claude_command(fake, plan)
     workdir = tmp_path / "work"
     workdir.mkdir()
     asker = ask.ClaudeCodeAsker(
-        (sys.executable, "-I", str(script), str(plan_path)),
+        command,
         model,
         workdir,
         env=os.environ if env is None else env,
@@ -1934,22 +1851,9 @@ def _assert_log(record: logging.LogRecord, pattern: str) -> None:
     assert record.exc_info is None
 
 
-def _windows_image(pid: int) -> str | None:
-    """Windows tasklist에서 pid의 실행 파일 이름. 돌고 있지 않으면 None."""
-    done = subprocess.run(
-        ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-        capture_output=True,
-        check=False,
-    )
-    for row in csv.reader(done.stdout.decode("ascii", "replace").splitlines()):
-        if len(row) > 1 and row[1] == str(pid):
-            return row[0]
-    return None
-
-
 def _running(pid: int) -> bool:
     if sys.platform == "win32":
-        return _windows_image(pid) is not None
+        return windows_image(pid) is not None
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -1971,34 +1875,6 @@ def _pid_alive(pid: int, wait_s: float = 3.0) -> bool:
             return True
         time.sleep(0.1)
     return False
-
-
-def _kill_leftover(pid: int) -> None:
-    """남은 가짜·손자 하나를 끈다. Windows는 pid가 다른 프로그램에 다시 쓰였을 수 있어 python만 끈다."""
-    if sys.platform == "win32":
-        image = _windows_image(pid)
-        if image is not None and image.lower().startswith("python"):
-            command = ["taskkill", "/PID", str(pid), "/T", "/F"]
-            subprocess.run(command, capture_output=True, check=False)
-        return
-    with contextlib.suppress(OSError):
-        os.kill(pid, signal.SIGKILL)
-
-
-@pytest.fixture
-def reap_fakes(tmp_path: Path) -> Iterator[None]:
-    """테스트가 끝나면(실패해도) 가짜가 기록한 자식·손자 가운데 남은 것을 끈다.
-
-    트리를 끄지 못하는 구현에서도 잠자는 가짜가 다음 테스트까지 남지 않게 한다."""
-    yield
-    for path in tmp_path.glob("fake/records/*.json"):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        for pid in (record.get("grandchild"), record.get("pid")):
-            if isinstance(pid, int):
-                _kill_leftover(pid)
 
 
 @pytest.fixture
@@ -2137,7 +2013,7 @@ def test_claude_code_ask_runs_in_workdir_and_leaves_it_empty(tmp_path: Path) -> 
 def test_claude_code_ask_structured_compare_output_maps_to_candidates_and_years(
     tmp_path: Path,
 ) -> None:
-    stdout = _result_json(subtype="success", is_error=False, structured_output=COMPARE_OUTPUT)
+    stdout = claude_result(subtype="success", is_error=False, structured_output=COMPARE_OUTPUT)
     asker, _ = _fake_asker(tmp_path, {"stdout": stdout, "exit": 0})
     result = _ask(asker)
     assert _candidates(result) == COMPARE_CANDIDATES
@@ -2194,7 +2070,7 @@ def test_claude_code_ask_descendant_holding_stdout_after_child_exits_times_out(
         record = _record(records)
         if sys.platform == "win32" and isinstance(record["grandchild"], int):
             # 남은 손자를 끄고 표준 출력 통로가 닫히기를 기다린다. 루프가 닫힌 뒤 통로가 치워지면 경고가 난다
-            _kill_leftover(record["grandchild"])
+            kill_leftover(record["grandchild"])
             await asyncio.sleep(0.5)
         return caught.value, elapsed, record
 
@@ -2383,22 +2259,234 @@ def test_claude_code_ask_third_waits_for_a_slot_within_the_same_time_limit(tmp_p
     assert second == ["AskResult", "AskResult"]
 
 
+# ---------- Claude Code 판정: connect_claude_code (이슈 #125 설계 메모 "테스트를 둘 곳") ----------
+
+# 판정 로그 (설계 메모 "공개 함수와 타입"의 세 줄). 판 번호는 _VERSION이 잡은 숫자·점뿐이고 경로는 없다
+PROBE_FOUND = (
+    re.escape("말로 묻기: Claude Code(판 2.1.333)를 찾았습니다 (모델 ")
+    + "{model}"
+    + r", \d+\.\d{{2}}s\)"
+)
+PROBE_NOT_FOUND = re.escape("말로 묻기를 끕니다: Claude Code를 찾지 못했습니다")
+PROBE_FAILED = re.escape("말로 묻기를 끕니다: Claude Code를 확인하지 못했습니다") + r" \({}\)"
+ACCOUNT_MARK = "ACCOUNT-MARK"  # 판정 출력에 넣는 계정 표식. 판 번호 말고는 로그에 남으면 안 된다
+FAKE_ACCOUNT = "user@example.invalid"  # 가짜 계정 (진짜 계정 정보는 쓰지 않는다)
+# 판정 실패 (설계 메모 테스트 4): id → (가짜 계획, 없는 실행 파일로 부르나, WARNING 괄호 안 글)
+PROBE_FAILURES: dict[str, tuple[dict[str, Any], bool, str]] = {
+    "exit-1": ({"stdout": CLAUDE_VERSION_STDOUT, "exit": 1}, False, "종료 코드 1"),
+    "no-version": ({"stdout": "hello\n", "exit": 0}, False, "판을 읽지 못함"),
+    "empty": ({"stdout": "", "exit": 0}, False, "판을 읽지 못함"),
+    "version-not-at-start": (
+        {"stdout": "Claude Code 2.1.333\n", "exit": 0},
+        False,
+        "판을 읽지 못함",
+    ),
+    "missing-exe": ({}, True, "FileNotFoundError"),
+}
+
+
+def _probe_setup(
+    tmp_path: Path, plan: Mapping[str, Any] | None = None
+) -> tuple[tuple[str, ...], Path, Path]:
+    """판정용 가짜 claude 명령, 빈 작업 폴더(tmp_path/work), 기록 폴더.
+
+    가짜는 기본으로 `claude --version`처럼 판 번호 한 줄(CLAUDE_VERSION_STDOUT)을 내고 0으로 끝난다.
+    plan은 그것을 덮어쓴다."""
+    fake = tmp_path / "fake"
+    command = fake_claude_command(fake, {"stdout": CLAUDE_VERSION_STDOUT, **(plan or {})})
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    return command, workdir, fake / "records"
+
+
+def _connect(
+    command: tuple[str, ...] | None,
+    workdir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None,
+    **options: Any,
+) -> "ask.ClaudeCodeAsker":
+    """ask.connect_claude_code(command, MODEL, workdir, env=…, **options)를 새 루프에서 끝까지 돌린다.
+
+    env를 주지 않으면 os.environ이다 (main이 넘기는 것과 같다)."""
+    probe = ask.connect_claude_code(
+        command, MODEL, workdir, env=os.environ if env is None else env, **options
+    )
+    asker: ask.ClaudeCodeAsker = _run(probe, loop_factory=loop_factory)
+    return asker
+
+
+def test_connect_claude_code_runs_only_version_without_p_in_workdir_with_child_env(
+    tmp_path: Path,
+) -> None:
+    """완료 기준: `--version`만 넘기고 `-p`를 넘기지 않는다. 하나만 띄우고, 거른 환경과 빈 작업 폴더에서 띄운다.
+
+    표준 입력은 주지 않는다 (가짜가 읽은 표준 입력이 빈 글). 모델은 부르지 않는다."""
+    env = {**os.environ, **DROPPED_ENV}
+    command, workdir, records = _probe_setup(tmp_path, {"env_values": list(ADDED_CLAUDE_ENV)})
+    asker = _connect(command, workdir, env=env)
+    record = _record(records)  # 기록이 하나뿐인지도 본다 (띄운 수 1)
+    assert record["argv"] == ["--version"]
+    assert "-p" not in record["argv"]
+    assert record["stdin"] == ""
+    assert os.path.samefile(record["cwd"], workdir)
+    assert list(workdir.iterdir()) == []
+    names = [name.upper() for name in record["env_names"]]
+    received = {name.upper(): value for name, value in record["env"].items()}
+    assert [name for name in names if name.startswith("ANTHROPIC_")] == []
+    assert [name for name in HOST_SESSION_ENV if name in names] == []
+    assert {name: received.get(name) for name in ADDED_CLAUDE_ENV} == ADDED_CLAUDE_ENV
+    assert isinstance(asker, ask.ClaudeCodeAsker)
+    assert asker.available is True
+
+
+def test_connect_claude_code_logs_only_version_number_not_output(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """완료 기준: 판정 출력에 넣은 표식이 로그에 없다. INFO 한 줄에 판 번호·모델·걸린 시간만 남긴다.
+
+    표준 출력의 계정 표식·가짜 메일 주소, 표준 오류의 표식, 작업 폴더·가짜 경로는 어느 로그에도 없다."""
+    stdout = f"2.1.333 (Claude Code) {ACCOUNT_MARK} {FAKE_ACCOUNT}\n"
+    plan = {"stdout": stdout, "stderr": f"{STDERR_MARK} {FAKE_ACCOUNT}\n"}
+    command, workdir, _ = _probe_setup(tmp_path, plan)
+    caplog.set_level(logging.DEBUG)
+    asker = _connect(command, workdir)
+    assert asker.available is True
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [logging.INFO]
+    _assert_log(logged[0], PROBE_FOUND.format(model=re.escape(MODEL)))
+    marks = (ACCOUNT_MARK, STDERR_MARK, "@", str(workdir), str(tmp_path))
+    assert [mark for mark in marks if mark in caplog.text] == []
+
+
+def test_connect_claude_code_without_command_is_off_with_info_and_spawns_nothing(
+    tmp_path: Path, spawns: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """찾지 못함(None)은 아무것도 띄우지 않고 꺼진 asker와 INFO 한 줄이다. 서버는 그대로 켜진다."""
+    caplog.set_level(logging.DEBUG)
+    asker = _connect(None, tmp_path)
+    assert asker.available is False
+    assert spawns == []
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [logging.INFO]
+    _assert_log(logged[0], PROBE_NOT_FOUND)
+
+
+@pytest.mark.parametrize("case", list(PROBE_FAILURES), ids=list(PROBE_FAILURES))
+def test_connect_claude_code_failed_probe_is_off_with_one_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """판정 실패는 예외 없이 꺼진 asker와 WARNING 한 줄(트레이스백 없음)이다. 괄호 안이 까닭이다."""
+    plan, missing, reason = PROBE_FAILURES[case]
+    command, workdir, _ = _probe_setup(tmp_path, plan)
+    if missing:
+        command = (str(tmp_path / "nope.exe"),)
+    caplog.set_level(logging.DEBUG)
+    asker = _connect(command, workdir)
+    assert asker.available is False
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [logging.WARNING]
+    _assert_log(logged[0], PROBE_FAILED.format(re.escape(reason)))
+
+
+@pytest.mark.usefixtures("reap_fakes")
+def test_connect_claude_code_slow_probe_times_out_and_kills_child(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """시간 한도를 넘으면 가짜를 끄고 꺼진 asker와 WARNING 한 줄(`N초 넘음`)이다. 자는 만큼 기다리지 않는다."""
+    command, workdir, records = _probe_setup(tmp_path, {"sleep": SLEEP_S})
+    caplog.set_level(logging.DEBUG)
+    started = time.monotonic()
+    asker = _connect(command, workdir, timeout_s=0.5)
+    elapsed = time.monotonic() - started
+    assert asker.available is False
+    assert elapsed < 5.0, f"{elapsed:.2f}초 걸림"
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [logging.WARNING]
+    _assert_log(logged[0], PROBE_FAILED.format(r"[\d.]+초 넘음"))
+    record = _record(records, SLOW_START)
+    assert _pid_alive(record["pid"]) is False, "가짜가 아직 돈다"
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Selector 루프에서 하위 프로세스가 안 되는 것은 Windows다"
+)
+def test_connect_claude_code_on_selector_loop_is_off_with_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`uvicorn --reload` 같은 Selector 루프의 NotImplementedError는 서버를 멈추지 않고 말로 묻기만 끈다."""
+    command, workdir, records = _probe_setup(tmp_path)
+    caplog.set_level(logging.DEBUG)
+    asker = _connect(command, workdir, loop_factory=asyncio.SelectorEventLoop)
+    assert asker.available is False
+    assert list(records.glob("*.json")) == []
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [logging.WARNING]
+    _assert_log(logged[0], PROBE_FAILED.format("NotImplementedError"))
+
+
+@pytest.mark.parametrize("name", ["claude.cmd", "CLAUDE.BAT"], ids=["cmd", "bat-upper"])
+def test_connect_claude_code_batch_file_command_raises_value_error_before_spawning(
+    tmp_path: Path, spawns: list[str], name: str
+) -> None:
+    """`.cmd`·`.bat`는 띄우기 전에 ValueError다 (코드 버그. `.cmd`를 exe로 바꾸는 것은 main의 찾기가 한다)."""
+    wrapper = tmp_path / name
+    wrapper.write_text("@echo off\n", encoding="utf-8")
+    with pytest.raises(ValueError):  # noqa: PT011 - 메시지는 설계에 없다
+        _connect((str(wrapper),), tmp_path)
+    assert spawns == []
+
+
+def test_connect_claude_code_empty_command_raises_value_error(
+    tmp_path: Path, spawns: list[str]
+) -> None:
+    """설계 메모 connect_claude_code docstring: 빈 명령도 코드 버그라 ValueError다."""
+    with pytest.raises(ValueError):  # noqa: PT011 - 메시지는 설계에 없다
+        _connect((), tmp_path)
+    assert spawns == []
+
+
+def test_connect_claude_code_signature() -> None:
+    """설계 메모: connect_claude_code(command, model, workdir, *, env, timeout_s=PROBE_TIMEOUT_S), PROBE_TIMEOUT_S 10.
+
+    env는 기본값이 없어 main이 빠뜨리면 TypeError다. async def라 서버 루프 안에서 asker를 만든다."""
+    param = inspect.Parameter
+    parameters = inspect.signature(ask.connect_claude_code).parameters
+    assert [(p.name, p.kind) for p in parameters.values()] == [
+        ("command", param.POSITIONAL_OR_KEYWORD),
+        ("model", param.POSITIONAL_OR_KEYWORD),
+        ("workdir", param.POSITIONAL_OR_KEYWORD),
+        ("env", param.KEYWORD_ONLY),
+        ("timeout_s", param.KEYWORD_ONLY),
+    ]
+    assert [name for name, p in parameters.items() if p.default is not param.empty] == ["timeout_s"]
+    assert parameters["timeout_s"].default == ask.PROBE_TIMEOUT_S
+    assert ask.PROBE_TIMEOUT_S == 10
+    assert inspect.iscoroutinefunction(ask.connect_claude_code)
+
+
+def test_npm_claude_exe_is_bin_claude_exe_of_npm_package() -> None:
+    """main.find_claude가 `.cmd` 옆에서 찾는 진짜 실행 파일 자리 (#124에서 확인한 npm 설치 모양)."""
+    assert tuple(ask.NPM_CLAUDE_EXE) == NPM_CLAUDE_EXE_PARTS
+
+
+def test_backend_literal_matches_schemas_ask_backend() -> None:
+    """schemas는 ask를 import하지 않아 같은 Literal을 따로 둔다 (#123 댓글). 두 값이 같아야 한다."""
+    assert get_args(ask.Backend) == get_args(schemas.AskBackend)
+
+
 # ---------- Claude Code 실제 호출 (live, 사용자 터미널에서만) ----------
 
 
-def _installed_claude() -> str | None:
-    """이 PC의 claude 실행 파일. 찾기(#125) 전이라 테스트가 찾는다 (설계 메모 테스트 17).
+def _installed_claude() -> str:
+    """이 PC의 claude 실행 파일. 서버와 같은 찾기(main.find_claude, #125)로 찾고, 없으면 건너뛴다."""
+    from src import main
 
-    which가 .cmd·.bat를 주면 그 옆 node_modules의 bin/claude.exe를 쓴다 (`.cmd`는 받지 않는다). 없으면 None."""
-    found = shutil.which("claude")
+    found = main.find_claude(os.environ)
     if found is None:
-        return None
-    if Path(found).suffix.lower() not in {".cmd", ".bat"}:
-        return found
-    exe = (
-        Path(found).parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
-    )
-    return str(exe) if exe.is_file() else None
+        pytest.skip("claude를 찾지 못했다 (PATH의 claude, npm 설치면 그 옆 bin/claude.exe)")
+    return str(found)
 
 
 def _live_asker(tmp_path: Path) -> tuple["ask.ClaudeCodeAsker", Path]:
@@ -2406,8 +2494,6 @@ def _live_asker(tmp_path: Path) -> tuple["ask.ClaudeCodeAsker", Path]:
     from src import main
 
     claude = _installed_claude()
-    if claude is None:
-        pytest.skip("claude를 찾지 못했다 (PATH의 claude, npm 설치면 그 옆 bin/claude.exe)")
     workdir = tmp_path / "work"
     workdir.mkdir()
     model = main.Settings.from_env(os.environ).ask_model
@@ -2469,6 +2555,29 @@ def test_claude_code_live_friday_question_sets_weekly_anchor_four(tmp_path: Path
     assert list(workdir.iterdir()) == []
 
 
+@pytest.mark.live
+def test_claude_code_live_connect_finds_this_pc_claude_and_reads_version(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#125: 서버와 같은 찾기(main.find_claude)와 판정으로 이 PC의 claude를 켤 수 있다. 사용량을 쓰지 않는다.
+
+    `pytest -m live -s -k live_connect`로 돌린다. 걸린 시간과 판정 로그(판 번호)는 PR에 적는다."""
+    from src import main
+
+    claude = _installed_claude()
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    model = main.Settings.from_env(os.environ).ask_model
+    caplog.set_level(logging.INFO, logger="src.ask")
+    started = time.monotonic()
+    asker = _run(ask.connect_claude_code((claude,), model, workdir, env=os.environ))
+    print(f"\nclaude --version 판정 걸린 시간: {time.monotonic() - started:.2f}s")
+    for record in _ask_records(caplog):
+        print(record.getMessage())
+    assert asker.available is True
+    assert list(workdir.iterdir()) == []
+
+
 # ---------- 테스트 격리 (tests/conftest.py, 이슈 #117 설계 메모 5절) ----------
 
 
@@ -2520,6 +2629,106 @@ def test_outbound_guard_with_dns_lookup_records_and_blocks_it(outbound: list[str
     with pytest.raises(OSError, match="바깥으로 나가지 않는다"):
         socket.getaddrinfo("api.anthropic.com", 443)
     assert outbound == ["getaddrinfo api.anthropic.com"]
+
+
+# ---------- claude 띄우기 막기 (tests/conftest.py claude_runs, 이슈 #125 설계 메모) ----------
+
+
+async def _spawn_version_async(program: str) -> None:
+    """asyncio 하위 프로세스로 `program --version`을 띄우고 끝나기를 기다린다 (ask가 띄우는 길)."""
+    process = await asyncio.create_subprocess_exec(
+        program,
+        "--version",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await process.wait()
+
+
+def _spawn_version(way: str, program: str) -> None:
+    """`program --version`을 way("asyncio" 또는 "run")의 길로 띄운다."""
+    if way == "asyncio":
+        asyncio.run(_spawn_version_async(program))
+    else:
+        subprocess.run([program, "--version"], capture_output=True, check=False)
+
+
+@pytest.mark.parametrize("way", ["asyncio", "run"], ids=["asyncio-subprocess", "subprocess-run"])
+@pytest.mark.parametrize(
+    "program",
+    ["claude", "claude.exe", "CLAUDE.CMD", None],
+    ids=["bare", "exe", "cmd-upper", "full-path"],
+)
+def test_claude_guard_blocks_spawning_program_named_claude(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    claude_runs: list[str],
+    program: str | None,
+    way: str,
+) -> None:
+    """양성 대조: 진짜 claude가 PATH에 있는 PC에서 check.py를 돌려도 claude가 실행되지 않는다 (완료 기준).
+
+    가드가 헛돌아도 진짜 claude에 닿지 않게 PATH와 현재 폴더를 빈 폴더로 둔다. None은 tmp_path/bin/claude.exe다.
+    CPython이 asyncio의 띄우는 길을 바꾸면 여기서 깨진다."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.chdir(empty)
+    target = str(tmp_path / "bin" / "claude.exe") if program is None else program
+    with pytest.raises(PermissionError, match=CLAUDE_REFUSED):
+        _spawn_version(way, target)
+    assert claude_runs == [f"{target} --version"]
+
+
+def test_claude_guard_blocks_executable_named_claude(
+    tmp_path: Path, claude_runs: list[str]
+) -> None:
+    """args의 첫 칸이 다른 이름이어도 executable=이 claude면 막는다."""
+    claude = str(tmp_path / "claude.exe")
+    with pytest.raises(PermissionError, match=CLAUDE_REFUSED):
+        subprocess.run(["not-claude", "--version"], executable=claude, check=False)
+    assert claude_runs == ["not-claude --version"]
+
+
+def test_claude_guard_lets_other_programs_run(claude_runs: list[str]) -> None:
+    """음성 대조: claude가 아닌 프로그램(이 파이썬)은 그대로 띄우고 적지 않는다."""
+    done = subprocess.run([sys.executable, "-I", "-c", "pass"], check=False)
+    assert done.returncode == 0
+    assert claude_runs == []
+
+
+@pytest.mark.parametrize(
+    ("program", "expected"),
+    [
+        ("claude", True),
+        ("claude.exe", True),
+        ("CLAUDE.CMD", True),
+        ("Claude.bat", True),
+        (r"C:\Users\someone\AppData\Roaming\npm\claude.CMD", True),
+        ("/usr/local/bin/claude", True),
+        ("claude-code", False),
+        ("claudex.exe", False),
+        ("python.exe", False),
+        ("taskkill", False),
+        ("", False),
+    ],
+    ids=[
+        "bare",
+        "exe",
+        "cmd-upper",
+        "bat-mixed-case",
+        "windows-path",
+        "posix-path",
+        "claude-code",
+        "claudex",
+        "python",
+        "taskkill",
+        "empty",
+    ],
+)
+def test_is_claude_by_program_name_ignores_folder_and_case(program: str, expected: bool) -> None:
+    assert is_claude(program) is expected
 
 
 # ---------- 모듈 경계 ----------
