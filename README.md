@@ -25,7 +25,7 @@
 환경변수로 바꿀 수 있는 것: `HOST`(기본 127.0.0.1), `PORT`(기본 8010), `DATA_DIR`(캐시 폴더. 주가는 그 아래 `prices/`에 저장), `ASK_MODEL`(말로 묻기의 Claude 모델, 기본 claude-opus-5-5), `ASK_DAILY_LIMIT`(말로 묻기 하루 한도, 기본 50), `ASK_BACKEND`(말로 묻기 방법. 기본 `claude-code`는 이 PC의 Claude Code, `api`는 Claude API).
 
 - 말로 묻기(만드는 중) 준비
-  - 기본(Claude Code): 이 PC에 Claude Code를 깔고, 터미널에서 `claude`를 한 번 켜 로그인한다. 그다음 서버를 켠다. 서버는 켤 때 `PATH`에서 `claude`를 찾아 실행되는지 한 번 본다 (로그인은 처음 물을 때 알린다). 깐 뒤에는 새 터미널 창에서 켠다. 탐색기로 켜는 exe는 로그아웃·로그인 뒤에야 새 `PATH`를 본다. 사용량은 그 로그인 계정에서 나간다. 요금제가 `ASK_MODEL` 모델을 쓸 수 없으면 `ASK_MODEL`을 바꾼다.
+  - 기본(Claude Code): 이 PC에 Claude Code를 깔고, 터미널에서 `claude`를 한 번 켜 로그인한다. 그다음 서버를 켠다. npm으로 깔았으면 그 옆에 `node_modules\@anthropic-ai\claude-code\bin\claude.exe`가 있는 판이어야 한다. 서버 창에 "claude.cmd는 찾았지만 그 옆에 claude.exe가 없어 쓰지 않습니다"가 나오면 Claude Code를 네이티브 설치로 다시 깐다. 서버는 켤 때 `PATH`에서 `claude`를 찾아 실행되는지 한 번 본다 (로그인은 처음 물을 때 알린다). 깐 뒤에는 새 터미널 창에서 켠다. 탐색기로 켜는 exe는 로그아웃·로그인 뒤에야 새 `PATH`를 본다. 사용량은 그 로그인 계정에서 나간다. 요금제가 `ASK_MODEL` 모델을 쓸 수 없으면 `ASK_MODEL`을 바꾼다.
   - `ASK_BACKEND=api`(Claude API): 자격 증명은 이 목록에 없다. Claude 공식 SDK가 `ANTHROPIC_`로 시작하는 환경변수나 로그인에서 직접 찾는다. 서버를 켤 때 한 번 찾으므로, 넣은 뒤에는 다시 켠다. 질문을 보내는 부분은 아직 만드는 중이다.
 
 - 캐시 폴더 기본값: 소스로 켜면 저장소의 `data`, exe로 켜면 `%LOCALAPPDATA%\stock-backtesting`이다. `DATA_DIR`이 상대 경로면 소스 실행은 저장소 폴더, exe는 exe가 있는 폴더 기준이다.
