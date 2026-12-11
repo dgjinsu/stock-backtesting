@@ -1,4 +1,5 @@
-// 말로 묻기 (F-25): 스위치 저장, 쓸 수 있나 판정, 요청 본문, 응답 읽기, 패널 조건에 합치기, 안내 글.
+// 말로 묻기 (F-25): 스위치 저장, 쓸 수 있나 판정, 질문 칸 키 판단, 요청 본문, 응답 읽기,
+// 패널 조건에 합치기, 안내 글.
 // DOM·window·현재 시각을 쓰지 않는다. 저장소·오늘·응답을 인자로 받아 node --test로 시험한다.
 // 화면은 ask.js가 그린다 (상세 설계 5절 "말로 묻기"). 질문 글은 여기서 저장하거나 주소에 싣지 않는다.
 
@@ -87,6 +88,20 @@ export function askGate(enabled, status) {
   if (!status || status === "failed") return { locked: true, hint: ASK_STATUS_FAILED };
   if (!status.available) return { locked: true, hint: ASK_UNAVAILABLE[status.backend] };
   return { locked: false, hint: ASK_READY[status.backend] };
+}
+
+/**
+ * 질문 칸(여러 줄 textarea, #132)의 keydown을 어떻게 다룰지.
+ * - "pass": 브라우저에 맡긴다. Enter가 아닌 키, Shift+Enter(줄바꿈)
+ * - "block": 막기만 한다. Ctrl·Alt·Meta를 같이 누른 Enter (Shift가 같이 눌려도)
+ * - "wait": 막고, 한글 조합이 끝난 뒤(compositionend) 한 번 묻는다
+ * - "submit": 막고 바로 묻는다. 조합이 먼저 끝나고 온 Enter(맥 사파리, isComposing false·keyCode 229)도
+ */
+export function askEnterAction(event) {
+  if (event.key !== "Enter") return "pass";
+  if (event.altKey || event.ctrlKey || event.metaKey) return "block";
+  if (event.shiftKey) return "pass";
+  return event.isComposing ? "wait" : "submit";
 }
 
 /** 유한한 수면 그대로, 아니면 null. */

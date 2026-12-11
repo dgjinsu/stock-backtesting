@@ -11,6 +11,7 @@ import {
   ASK_INVALID,
   ASK_LABEL,
   askBody,
+  askEnterAction,
   askGate,
   askSummary,
   mergeAsk,
@@ -152,21 +153,13 @@ function toggle() {
   render();
 }
 
-/**
- * 질문 칸의 Enter는 [묻기]다. 꾸밈키를 같이 눌러도 폼 제출(계산하기)로 새지 않게 늘 막고,
- * 묻기는 꾸밈키가 없을 때만 한다.
- */
+/** 질문 칸 keydown. 무엇을 할지는 askdata.js askEnterAction이 정한다 (Enter 묻기, Shift+Enter 줄바꿈). */
 function onKey(event) {
-  if (event.key !== "Enter") return;
+  const action = askEnterAction(event);
+  if (action === "pass") return;
   event.preventDefault();
-  if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
-  // 한글 조합 중 Enter는 조합을 끝낸 뒤(compositionend) 한 번 묻는다. 맥 사파리처럼
-  // compositionend가 먼저 오면 이 keydown은 isComposing false·keyCode 229이니 바로 묻는다
-  if (event.isComposing) {
-    ask.composing = true;
-    return;
-  }
-  submit();
+  if (action === "wait") ask.composing = true; // 한글 조합 중 Enter: compositionend에서 한 번 묻는다
+  if (action === "submit") submit();
 }
 
 /** 잠긴 칸에서 body로 빠진 포커스를 되돌린다 (계산하기의 setLoading과 같은 생각). */

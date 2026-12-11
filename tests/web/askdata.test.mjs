@@ -25,6 +25,7 @@ import {
   ASK_TITLE,
   ASK_UNAVAILABLE,
   askBody,
+  askEnterAction,
   askGate,
   askSummary,
   mergeAsk,
@@ -896,6 +897,29 @@ test("askSummary: 종목·기간·주기·금액을 모두 채우면 '조건 패
   assert.doesNotMatch(summaryText(filled, cond), /조건 패널 값을 그대로/);
 });
 
+// ---------- 질문 칸 키: askEnterAction (이슈 #132, 리뷰 권장 2) ----------
+
+const KEY = { key: "Enter", shiftKey: false, altKey: false, ctrlKey: false, metaKey: false };
+const ENTER_CASES = [
+  ["Enter → 묻기", {}, "submit"],
+  ["Shift+Enter → 줄바꿈(브라우저에 맡김)", { shiftKey: true }, "pass"],
+  ["Ctrl+Enter → 막기만", { ctrlKey: true }, "block"],
+  ["Alt+Enter → 막기만", { altKey: true }, "block"],
+  ["Meta+Enter → 막기만", { metaKey: true }, "block"],
+  ["Ctrl+Shift+Enter → 막기만 (Shift가 있어도 줄바꿈 아님)", { ctrlKey: true, shiftKey: true }, "block"],
+  ["Alt+Shift+Enter → 막기만", { altKey: true, shiftKey: true }, "block"],
+  ["한글 조합 중 Enter → 조합이 끝난 뒤 묻기", { isComposing: true }, "wait"],
+  ["한글 조합 중 Shift+Enter → 줄바꿈", { isComposing: true, shiftKey: true }, "pass"],
+  ["조합이 먼저 끝나고 온 Enter(사파리, keyCode 229) → 바로 묻기", { isComposing: false, keyCode: 229 }, "submit"],
+  ["Enter가 아닌 키 → 그대로", { key: "a" }, "pass"],
+  ["Shift만 → 그대로", { key: "Shift", shiftKey: true }, "pass"],
+];
+for (const [id, over, want] of ENTER_CASES) {
+  test(`askEnterAction: ${id}`, () => {
+    assert.equal(askEnterAction({ ...KEY, ...over }), want);
+  });
+}
+
 // ---------- 글로 읽어 보는 것: index.html, ask.js·askdata.js, README ----------
 
 const readText = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -914,13 +938,21 @@ function attr(tag, name) {
   return tag.match(new RegExp(`\\s${name}\\s*=\\s*"([^"]*)"`, "i"))?.[1] ?? null;
 }
 
-test('index.html 질문 칸(#ask-q): input, maxlength="300"(= ASK_MAX_CHARS), autocomplete="off"', () => {
+test('index.html 질문 칸(#ask-q): textarea rows="3", maxlength="300", autocomplete="off"', () => {
   const input = openTag("ask-q");
-  assert.match(input, /^<input\b/i);
+  // 패널 폭 여러 줄 칸 (이슈 #132): 한 줄 칸은 짧은 질문도 앞이 잘렸다
+  assert.match(input, /^<textarea\b/i);
+  assert.equal(attr(input, "rows"), "3");
   assert.equal(attr(input, "maxlength"), String(ASK_MAX_CHARS));
   assert.equal(attr(input, "maxlength"), "300");
   // 브라우저 입력 기록에 질문 글이 남지 않게 (질문 글은 어디에도 남기지 않는다)
   assert.equal(attr(input, "autocomplete"), "off");
+});
+
+test("index.html [묻기]는 질문 칸 아래(뒤)에 온다 (질문 칸이 패널 폭을 다 쓴다, 이슈 #132)", () => {
+  assert.ok(HTML.indexOf('id="ask-q"') < HTML.indexOf('id="ask-go"'));
+  // 질문 칸과 [묻기]를 한 줄로 나눠 쓰던 .ask-row가 없다
+  assert.doesNotMatch(HTML, /class="ask-row"/);
 });
 
 test('index.html [묻기](#ask-go): type="button" (submit이면 누를 때마다 계산하기도 돈다)', () => {
