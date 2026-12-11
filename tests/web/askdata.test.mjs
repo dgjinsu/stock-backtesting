@@ -914,7 +914,7 @@ function attr(tag, name) {
   return tag.match(new RegExp(`\\s${name}\\s*=\\s*"([^"]*)"`, "i"))?.[1] ?? null;
 }
 
-test('index.html 질문 칸(#ask-q): textarea rows="3", maxlength="300"(= ASK_MAX_CHARS), autocomplete="off"', () => {
+test('index.html 질문 칸(#ask-q): textarea rows="3", maxlength="300", autocomplete="off"', () => {
   const input = openTag("ask-q");
   // 패널 폭 여러 줄 칸 (이슈 #132): 한 줄 칸은 짧은 질문도 앞이 잘렸다
   assert.match(input, /^<textarea\b/i);

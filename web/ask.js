@@ -153,13 +153,13 @@ function toggle() {
 }
 
 /**
- * 질문 칸의 Enter는 [묻기]다. 꾸밈키를 같이 눌러도 폼 제출(계산하기)로 새지 않게 늘 막고,
- * 묻기는 꾸밈키가 없을 때만 한다.
+ * 질문 칸(여러 줄 textarea, #132)의 Enter는 [묻기]이고 줄을 바꾸지 않는다. Shift+Enter는 줄바꿈이라
+ * 그대로 두고, Ctrl·Alt·Meta+Enter는 아무것도 하지 않는다.
  */
 function onKey(event) {
-  if (event.key !== "Enter") return;
+  if (event.key !== "Enter" || event.shiftKey) return;
   event.preventDefault();
-  if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
   // 한글 조합 중 Enter는 조합을 끝낸 뒤(compositionend) 한 번 묻는다. 맥 사파리처럼
   // compositionend가 먼저 오면 이 keydown은 isComposing false·keyCode 229이니 바로 묻는다
   if (event.isComposing) {

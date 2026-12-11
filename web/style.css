@@ -585,16 +585,23 @@ select.field,
   padding-bottom: 18px;
   border-bottom: 1px solid var(--line);
 }
-.ask-row {
-  display: flex;
-  gap: 8px;
-}
-.ask-row .field {
-  flex: 1 1 auto;
+/* 질문 칸: 패널 폭 3줄 칸 (#132). .field의 바탕·밑줄을 쓰고 높이만 줄 수에 맡긴다. 늘이기는 세로만 */
+.ask-q {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: calc(4.5em + 16px); /* 3줄(줄 높이 1.5) + 위아래 여백 */
+  max-height: 240px;
+  padding: 8px 10px;
   font-family: var(--font-sans);
+  line-height: 1.5;
+  resize: vertical;
 }
-.ask-row .ghost {
-  flex: none;
+.ask-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+.ask-actions .ghost {
   justify-content: center;
 }
 .ask-msg p {
