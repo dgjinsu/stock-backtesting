@@ -605,9 +605,6 @@ class _Call:
 _API_EFFORT: Final = "low"  # 조건 바꾸기는 짧은 일이다. Opus 5.5의 기본은 medium이라 적어 둔다
 _API_MAX_TOKENS: Final = 4096  # 생각과 출력을 합친 한도. 출력 JSON은 수백 토큰이다
 _API_MAX_RETRIES: Final = 2  # SDK 재시도 수 (기본과 같다). 재시도까지 묻기 한도 안에서 한다
-# 요청한 모델이 거절하면 서버가 다른 모델로 한 번 더 해 보는 폴백 (결정 d109 ①)
-_API_BETAS: Final = ("server-side-fallback-2026-07-01",)
-_API_FALLBACKS: Final = "default"
 # 출력이 잘린 stop_reason. JSON이 맞아도 읽지 않는다
 _CUT_OFF: Final = frozenset({"max_tokens", "model_context_window_exceeded"})
 
@@ -684,7 +681,7 @@ class ClaudeAsker:
         prompt = build_prompt(question, current, today)
         try:
             async with asyncio.timeout(self._timeout_s):
-                message = await client.beta.messages.create(
+                message = await client.messages.create(
                     model=self._model,
                     max_tokens=_API_MAX_TOKENS,
                     system=SYSTEM_PROMPT,
@@ -693,8 +690,6 @@ class ClaudeAsker:
                         "effort": _API_EFFORT,
                         "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA},
                     },
-                    betas=list(_API_BETAS),
-                    fallbacks=_API_FALLBACKS,
                     timeout=self._timeout_s,
                 )
         except (TimeoutError, anthropic.AnthropicError) as error:
@@ -730,20 +725,17 @@ def _api_kind(error: BaseException) -> AskErrorKind:
     return "upstream"
 
 
-def _read_message(message: "anthropic.types.beta.BetaMessage", *, question: str) -> AskResult:
+def _read_message(message: "anthropic.types.Message", *, question: str) -> AskResult:
     """응답을 조건이나 AskError로 바꾼다. 거절, 잘림, text 블록 순서로 본다.
 
-    읽는 것은 마지막 fallback 블록 뒤(폴백이 없으면 처음부터)의 첫 text 블록이다. fallback 블록 앞은
-    거절한 모델이 내다 만 출력이라 읽지 않는다. text 블록은 위치가 아니라 형으로 찾는다 (앞에 생각
-    블록이 올 수 있다). 모델 출력은 kind를 가르는 데만 쓰고 로그·예외 메시지에 넣지 않는다.
+    text 블록은 위치가 아니라 형으로 찾는다 (앞에 생각 블록이 올 수 있다). 모델 출력은 kind를 가르는
+    데만 쓰고 로그·예외 메시지에 넣지 않는다.
     """
     if message.stop_reason == "refusal":
         raise AskError("refused")
     if message.stop_reason in _CUT_OFF:
         raise AskError("not_understood")
-    blocks = message.content
-    last = max((i + 1 for i, block in enumerate(blocks) if block.type == "fallback"), default=0)
-    text = next((block.text for block in blocks[last:] if block.type == "text"), "")
+    text = next((block.text for block in message.content if block.type == "text"), "")
     try:
         raw = json.loads(text)
     except ValueError:

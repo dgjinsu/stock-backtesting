@@ -31,9 +31,8 @@
     2. API 키: Console(https://platform.claude.com/keys/api-keys)에서 만든 키를 환경변수 `ANTHROPIC_API_KEY`에 넣는다.
     - 둘 다 있으면 환경변수의 키가 로그인보다 앞선다.
     - 서버를 켤 때 한 번 찾으므로, 넣은 뒤에는 다시 켠다. 찾았다는 뜻이지 맞는 자격 증명이라는 뜻은 아니다. 틀렸거나 로그인이 끝났으면 처음 물을 때 알린다.
-    - 요금 어림(실제 호출로 재기 전): 기본 모델로 질문 하나에 약 $0.02~0.04다. Claude가 질문을 잘못 거절하면 같은 호출 안에서 다른 Claude 모델이 다시 답하고, 그 몫은 그 모델 값이다.
+    - 요금 어림(실제 호출로 재기 전): 기본 모델로 질문 하나에 약 $0.02~0.04다.
     - `ASK_MODEL`은 구조화 출력과 생각 깊이(effort)를 받는 모델이어야 한다. 아니면 질문마다 실패하고 서버 창에 `BadRequestError`가 남는다.
-    - Claude가 잘못 거절했을 때 다른 모델이 다시 답하는 기능(서버 쪽 폴백)을 켜 두었다. `ANTHROPIC_BASE_URL`로 이 기능을 받지 않는 중계 서버를 거치면 질문마다 실패하고 서버 창에 `BadRequestError`가 남는다.
     - 환경변수 `ANTHROPIC_LOG=debug`는 쓰지 않는다. Claude SDK가 질문 글과 계정 정보(조직 ID)를 서버 창에 남긴다.
     - Claude Code를 같이 쓰면: `ant auth login`을 한 뒤에는, Claude Code가 자기 로그인(`/login`)이 곧 끝나거나 끝났다고 알릴 때 먼저 `/login`을 다시 한다. 그러지 않으면 Claude Code가 묻지 않고 이 Console 로그인으로 넘어가, 그 대화와 기본 방법(Claude Code)으로 묻는 질문이 Console 조직으로 가고 요금이 나갈 수 있다.
 

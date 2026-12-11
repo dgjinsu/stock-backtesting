@@ -2570,8 +2570,8 @@ def test_claude_code_live_connect_finds_this_pc_claude_and_reads_version(
 # ---------- Claude API로 묻기: ClaudeAsker.ask (이슈 #118 설계 메모 "테스트를 둘 곳") ----------
 
 # 가짜 응답 본문(sdk_message)·오류 본문(sdk_error)과 가짜 전송 클라이언트(fake_sdk_client)는 tests/helpers.py에
-# 있다. 값은 설계 메모 1·3·4번과 "사용자에게 물을 것"의 답 1번(모델 폴백을 넣는다)의 글자다. src.ask의 비공개
-# 상수는 읽지 않는다
+# 있다. 값은 설계 메모 1·3·4번의 글자다. 모델 폴백은 넣지 않는다 (2026-12-11 사용자 답, 결정 d109 ①).
+# src.ask의 비공개 상수는 읽지 않는다
 API_MODEL = "claude-opus-5-5"  # 완료 기준 첫째 줄의 모델 이름. 넘긴 값 그대로 가야 한다
 API_OUTPUT_CONFIG: dict[str, Any] = {
     "effort": "low",
@@ -2580,23 +2580,15 @@ API_OUTPUT_CONFIG: dict[str, Any] = {
 API_MAX_TOKENS = 4096
 # connect가 만드는 클라이언트의 SDK 재시도 수. Claude Code의 CLAUDE_CODE_MAX_RETRIES와 같다
 API_MAX_RETRIES = 2
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
-# 보내는 본문의 키 여섯. 강제 도구 선택·도구·생각 설정·temperature는 보내지 않는다
-API_BODY_KEYS = ["fallbacks", "max_tokens", "messages", "model", "output_config", "system"]
-UNSENT_BODY_KEYS = ["tool_choice", "tools", "thinking", "temperature"]
+# 보내는 본문의 키 다섯. 강제 도구 선택·도구·생각 설정·temperature·모델 폴백은 보내지 않는다
+API_BODY_KEYS = ["max_tokens", "messages", "model", "output_config", "system"]
+UNSENT_BODY_KEYS = ["tool_choice", "tools", "thinking", "temperature", "fallbacks"]
 TIMEOUT_PHASES = ("connect", "read", "write", "pool")  # httpx2의 요청별 시간 한도 네 단계
 SHORT_LIMIT_S = 0.3  # 응답 없는 가짜에 주는 짧은 시간 한도(초)
 QUICK_S = 3.0  # 짧은 한도로 끝나야 하는 묻기의 걸린 시간 상한(초)
 REPLY_MARK = "REPLY-MARK"  # 응답 글(모델 출력·오류 메시지)에 넣는 표식. 로그에 남으면 안 된다
 # 생각 블록. 기본 display에서는 글이 빈다
 THINKING_BLOCK: dict[str, Any] = {"type": "thinking", "thinking": "", "signature": "sig"}
-# 폴백이 일어난 응답에서 요청한 모델의 출력이 끝나는 자리 (SDK의 BetaFallbackBlock 꼴)
-FALLBACK_BLOCK: dict[str, Any] = {
-    "type": "fallback",
-    "from": {"model": API_MODEL},
-    "to": {"model": "claude-opus-5"},
-    "trigger": {"type": "refusal", "category": None},
-}
 COMPARE_TEXT = json.dumps(COMPARE_OUTPUT)  # 구조화 출력의 text 블록 글
 # 가짜가 할 일: (상태 코드, 본문)으로 답하거나, handler 안에서 이 이름의 예외를 던진다 (_FakeApi._error)
 ApiReply = tuple[int, dict[str, Any]] | str
@@ -2767,19 +2759,18 @@ def test_claude_api_ask_per_request_timeout_is_ask_limit_not_sdk_default(
 
 
 # 완료 기준 둘째 줄
-def test_claude_api_ask_sends_no_forced_tool_choice_and_opts_into_server_fallback(
+def test_claude_api_ask_sends_no_forced_tool_choice_and_no_beta_or_fallback(
     outbound: list[str],
 ) -> None:
     """강제 tool_choice는 Opus 5.5에서 400이다. 도구·생각 설정·temperature도 보내지 않는다.
 
-    모델 폴백은 넣는다 ("사용자에게 물을 것"의 답 1번): beta 머리글 하나와 본문 fallbacks "default"."""
+    모델 폴백은 넣지 않는다 (2026-12-11 사용자 답, 결정 d109 ①): beta 머리글도 본문 fallbacks도 없다."""
     api = _FakeApi()
     _api_ask(_api_asker(api))
     request, body = api.sent()
     assert [key for key in UNSENT_BODY_KEYS if key in body] == []
     assert sorted(body) == API_BODY_KEYS
-    assert body["fallbacks"] == "default"
-    assert request.headers.get("anthropic-beta") == FALLBACK_BETA
+    assert "anthropic-beta" not in request.headers
     assert outbound == []
 
 
@@ -2788,30 +2779,14 @@ def test_claude_api_ask_sends_no_forced_tool_choice_and_opts_into_server_fallbac
     "content",
     [
         [THINKING_BLOCK, _text(COMPARE_TEXT)],
-        [FALLBACK_BLOCK, THINKING_BLOCK, _text(COMPARE_TEXT)],
-        [_text(COMPARE_TEXT[:40]), FALLBACK_BLOCK, THINKING_BLOCK, _text(COMPARE_TEXT)],
-        [
-            _text(COMPARE_TEXT[:40]),
-            FALLBACK_BLOCK,
-            _text(COMPARE_TEXT[:20]),
-            FALLBACK_BLOCK,
-            THINKING_BLOCK,
-            _text(COMPARE_TEXT),
-        ],
+        [_text(COMPARE_TEXT)],
     ],
-    ids=[
-        "thinking-then-text",
-        "after-fallback",
-        "declined-partial-then-fallback",
-        "two-fallbacks-reads-after-last",
-    ],
+    ids=["thinking-then-text", "text-only"],
 )
 def test_claude_api_ask_compare_output_maps_to_qqq_qld_two_years_without_freq_and_amount(
     outbound: list[str], content: list[dict[str, Any]]
 ) -> None:
-    """text 블록은 위치가 아니라 형으로 찾는다. 앞에 생각 블록(글이 빔)이나 폴백 경계 블록이 와도 같다.
-
-    폴백 경계 앞은 거절한 모델이 내다 만 출력이다 (PR #130 Actions 리뷰 필수 1). 그 text는 읽지 않는다."""
+    """text 블록은 위치가 아니라 형으로 찾는다. 앞에 생각 블록(글이 빔)이 와도 같다."""
     result = _api_ask(_api_asker(_FakeApi((200, sdk_message(content)))))
     assert _candidates(result) == COMPARE_CANDIDATES
     assert result.conditions.period == AskPeriod(kind="years", years=2)
@@ -2877,17 +2852,6 @@ API_KIND_CASES: dict[str, tuple[ApiReply, str]] = {
     "refused-with-partial-output": (
         (200, sdk_message([_text(COMPARE_TEXT)], "refusal")),
         "refused",
-    ),
-    "refused-after-fallback": ((200, sdk_message([FALLBACK_BLOCK], "refusal")), "refused"),
-    # 폴백 모델이 text를 내지 않았으면 거절한 모델의 text(경계 앞)는 맞는 JSON이어도 읽지 않는다
-    "text-only-before-fallback": (
-        (200, sdk_message([_text(COMPARE_TEXT), FALLBACK_BLOCK, THINKING_BLOCK])),
-        "not_understood",
-    ),
-    # 폴백이 두 번이면 마지막 경계 뒤만 읽는다. 둘째 모델의 text도 경계 앞이다 (PR #130 재리뷰 권장 1)
-    "text-only-between-fallbacks": (
-        (200, sdk_message([FALLBACK_BLOCK, _text(COMPARE_TEXT), FALLBACK_BLOCK, THINKING_BLOCK])),
-        "not_understood",
     ),
     "http-401": ((401, sdk_error(401, "authentication_error")), "auth"),
     "http-403": ((403, sdk_error(403, "permission_error")), "auth"),
