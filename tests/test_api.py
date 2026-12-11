@@ -45,6 +45,7 @@ from tests.helpers import (
     payload_from,
     payload_until,
     payload_with_closes,
+    sdk_message,
     yahoo_payload,
 )
 
@@ -3759,6 +3760,57 @@ def test_ask_compare_question_fills_symbols_and_period_only_with_usage_one(
     assert ask_api.asker.calls == [(COMPARE_QUESTION, ASK_PANEL_CONDITIONS, ASK_TODAY)]
     assert ask_api.yahoo.calls == ["/v1/finance/search"] * 2
     assert COMPARE_QUESTION not in response.text
+
+
+def test_ask_api_backend_with_fake_sdk_transport_fills_compare_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outbound: list[str], claude_runs: list[str]
+) -> None:
+    """이슈 #118: ASK_BACKEND=api이고 asker를 넣지 않은 서버다. 켤 때 ask.connect가 진짜 SDK 클라이언트를 만들고
+    (가짜 키), 첫 질문이 그 클라이언트로 가짜 Claude API에 한 번 가서 완료 기준 1과 같은 200 filled가 된다.
+
+    SDK의 전송만 httpx2.MockTransport로 바꿔 끼워 바깥 요청은 없다 (이슈 #118 설계 메모 "테스트를 둘 곳")."""
+    import anthropic
+    import httpx2
+
+    sent: list[httpx2.Request] = []
+
+    async def claude_api(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        text_block = {"type": "text", "text": json.dumps(COMPARE_OUTPUT)}
+        return httpx2.Response(200, json=sdk_message([text_block]))
+
+    real = anthropic.AsyncAnthropic
+
+    def with_fake_transport(**kwargs: Any) -> anthropic.AsyncAnthropic:
+        transport = httpx2.MockTransport(claude_api)
+        return real(**kwargs, http_client=anthropic.DefaultAsyncHttpxClient(transport=transport))
+
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", with_fake_transport)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    data_dir = tmp_path / "data"
+    settings = Settings(data_dir=data_dir, ask_backend="api", ask_daily_limit=50)
+    with _fake_market(data_dir) as (market, yahoo, _):
+        yahoo.search_payload = _quotes("QQQ", "QLD")
+        server = create_app(settings, market=market, today=Today())
+        with TestClient(server) as client:
+            status = client.get("/api/ask")
+            response = _ask(client, COMPARE_QUESTION)
+    assert status.json() == {"available": True, "max_chars": 300, "backend": "api"}
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcome": "filled",
+        "conditions": {"symbols": ["QQQ", "QLD"], "period": {"kind": "years", "years": 2}},
+        "notices": [],
+        "usage": {"used": 1, "limit": 50},
+    }
+    assert [(request.method, request.url.path) for request in sent] == [("POST", "/v1/messages")]
+    body = json.loads(sent[0].content)
+    assert body["model"] == settings.ask_model
+    prompt = json.loads(body["messages"][0]["content"])
+    assert (prompt["question"], prompt["today"]) == (COMPARE_QUESTION, "2026-12-10")
+    assert yahoo.calls == ["/v1/finance/search"] * 2
+    assert outbound == []
+    assert claude_runs == []
 
 
 def test_ask_unknown_symbol_is_left_out_with_not_found_notice(ask_api: AskApi) -> None:

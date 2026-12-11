@@ -3331,7 +3331,7 @@ def _ask_tree() -> ast.Module:
 
 
 def test_ask_module_level_imports_only_standard_library() -> None:
-    """불러올 때 도는 import는 표준 라이브러리뿐이다. SDK는 connect 안과 TYPE_CHECKING 블록에서만 부른다.
+    """불러올 때 도는 import는 표준 라이브러리뿐이다. SDK는 함수 안과 TYPE_CHECKING 블록에서만 부른다.
 
     import가 약 1.6초라 `import src.ask`·`import src.main`이 SDK를 올리지 않게 한다 (설계 메모 3절)."""
     modules = _imports(_ask_tree().body, at_import_time=True)
