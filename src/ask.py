@@ -4,8 +4,8 @@ AI는 질문을 조건으로 바꾸기만 하고 숫자는 엔진이 계산한�
 Claude API)이고, 이 모듈에는 두 방법이 같이 쓰는 것(부르는 모양, 시스템 글, 넘기는 글, 출력 스키마,
 모델 출력 → 조건 변환, 실패 종류, 시간 한도, 로그)과 하루 한도, Claude API SDK 클라이언트(connect)가
 있고, Claude Code를 `claude -p`로 부르는 ClaudeCodeAsker와 켤 때 판정(connect_claude_code)이 있다.
-claude 실행 파일 찾기는 main이 한다. 다른 src 모듈을 import하지 않고, 맨
-위에서는 표준 라이브러리만 불러온다. SDK(anthropic)는 connect 안에서만 불러온다. 파일·환경변수와 오늘
+claude 실행 파일 찾기는 main이 한다. 다른 src 모듈을 import하지 않고, 맨 위에서는 표준 라이브러리만
+불러온다. SDK(anthropic)는 함수 안(connect, ClaudeAsker의 묻기)에서만 불러온다. 파일·환경변수와 오늘
 날짜·현재 시각도 읽지 않는다 (자격 증명은 SDK와 claude가 읽고, 자식 환경은 부르는 쪽이 넘긴 것을
 거르고, 오늘 날짜는 부르는 쪽이 넘긴다. 시간 한도와 걸린 시간에는 단조 시계만 쓴다).
 """
@@ -591,17 +591,42 @@ class Asker(Protocol):
         ...
 
 
+class _Call:
+    """묻기 한 번에서 로그에 남길 것 (claude의 종료 코드, 띄우지 못하거나 부르지 못한 예외 형)."""
+
+    __slots__ = ("cause", "exit_code")
+
+    def __init__(self) -> None:
+        self.exit_code: int | None = None
+        self.cause: type[BaseException] | None = None
+
+
+# Claude API로 묻기의 요청 값. 상세 설계 7절 "Claude API로 묻기"
+_API_EFFORT: Final = "low"  # 조건 바꾸기는 짧은 일이다. Opus 5.5의 기본은 medium이라 적어 둔다
+_API_MAX_TOKENS: Final = 4096  # 생각과 출력을 합친 한도. 출력 JSON은 수백 토큰이다
+_API_MAX_RETRIES: Final = 2  # SDK 재시도 수 (기본과 같다). 재시도까지 묻기 한도 안에서 한다
+# 출력이 잘린 stop_reason. JSON이 맞아도 읽지 않는다
+_CUT_OFF: Final = frozenset({"max_tokens", "model_context_window_exceeded"})
+
+
 class ClaudeAsker:
     """Claude API로 묻는 Asker. SDK 클라이언트를 만들지 않고 받는다 (만드는 것은 connect).
 
-    client가 None이면 클라이언트를 만들지 못해 꺼진 상태다.
+    client가 None이면 클라이언트를 만들지 못해 꺼진 상태다. 상세 설계 7절 "Claude API로 묻기".
     """
 
-    __slots__ = ("_client", "_model")
+    __slots__ = ("_client", "_model", "_timeout_s")
 
-    def __init__(self, client: "anthropic.AsyncAnthropic | None", model: str) -> None:
+    def __init__(
+        self,
+        client: "anthropic.AsyncAnthropic | None",
+        model: str,
+        *,
+        timeout_s: float = ASK_TIMEOUT_S,
+    ) -> None:
         self._client = client
         self._model = model
+        self._timeout_s = timeout_s
 
     @property
     def available(self) -> bool:
@@ -619,17 +644,103 @@ class ClaudeAsker:
         )
 
     async def ask(self, question: str, current: PanelConditions, today: date) -> AskResult:
-        """Claude API로 묻는다. #118 전까지는 SDK를 부르지 않고 로그 한 줄을 남긴 뒤 upstream을 낸다."""
+        """Claude API에 한 번 묻고 구조화 출력을 조건으로 바꾼다.
+
+        실패는 AskError 하나다. 재시도를 합쳐 timeout_s 안에 끝내지 못하면 timeout이다. 취소는
+        CancelledError를 그대로 올리고 로그를 남기지 않는다 (끝난 것이 아니라 버려진 것이다).
+        """
         started = time.monotonic()
+        call = _Call()
+        try:
+            result = await self._ask(question, current, today, call)
+        except AskError as error:
+            self._log(question, started, error.kind, call)
+            raise
+        self._log(question, started, "ok", call)
+        return result
+
+    def _log(
+        self, question: str, started: float, outcome: Literal["ok"] | AskErrorKind, call: _Call
+    ) -> None:
         _log_call(
-            "api", chars=len(question), elapsed_s=time.monotonic() - started, outcome="upstream"
+            "api",
+            chars=len(question),
+            elapsed_s=time.monotonic() - started,
+            outcome=outcome,
+            cause=call.cause,
         )
-        raise AskError("upstream")
+
+    async def _ask(
+        self, question: str, current: PanelConditions, today: date, call: _Call
+    ) -> AskResult:
+        client = self._client
+        if client is None or not self.available:
+            raise AskError("upstream")  # 자격 증명이 없으면 SDK를 부르지 않는다
+        import anthropic  # 이미 connect가 불러 두었다
+
+        prompt = build_prompt(question, current, today)
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                message = await client.messages.create(
+                    model=self._model,
+                    max_tokens=_API_MAX_TOKENS,
+                    system=SYSTEM_PROMPT,
+                    messages=[{"role": "user", "content": prompt}],
+                    output_config={
+                        "effort": _API_EFFORT,
+                        "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA},
+                    },
+                    timeout=self._timeout_s,
+                )
+        except (TimeoutError, anthropic.AnthropicError) as error:
+            # SDK 오류 메시지는 응답 본문을 담는다. 예외 사슬로도 남기지 않는다
+            call.cause = type(error)
+            raise AskError(_api_kind(error)) from None
+        return _read_message(message, question=question)
 
     async def aclose(self) -> None:
         """SDK 클라이언트를 닫는다. 클라이언트가 없으면 아무것도 하지 않는다."""
         if self._client is not None:
             await self._client.close()
+
+
+def _api_kind(error: BaseException) -> AskErrorKind:
+    """SDK 예외(와 묻기 한도의 TimeoutError)를 kind로 바꾼다. 상세 설계 7절 "Claude API로 묻기"의 kind 표.
+
+    APITimeoutError는 APIConnectionError 아래, OverloadedError(529)는 InternalServerError 아래라 먼저 본다.
+    """
+    import anthropic
+
+    if isinstance(error, TimeoutError | anthropic.APITimeoutError):
+        return "timeout"
+    if isinstance(
+        error,
+        anthropic.AuthenticationError
+        | anthropic.PermissionDeniedError
+        | anthropic.CredentialsError,
+    ):
+        return "auth"
+    if isinstance(error, anthropic.RateLimitError | anthropic.OverloadedError):
+        return "busy"
+    return "upstream"
+
+
+def _read_message(message: "anthropic.types.Message", *, question: str) -> AskResult:
+    """응답을 조건이나 AskError로 바꾼다. 거절, 잘림, text 블록 순서로 본다.
+
+    text 블록은 위치가 아니라 형으로 찾는다 (앞에 생각 블록이 올 수 있다). 모델 출력은 kind를 가르는
+    데만 쓰고 로그·예외 메시지에 넣지 않는다.
+    """
+    if message.stop_reason == "refusal":
+        raise AskError("refused")
+    if message.stop_reason in _CUT_OFF:
+        raise AskError("not_understood")
+    text = next((block.text for block in message.content if block.type == "text"), "")
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        raise AskError("not_understood") from None
+    return parse_output(raw, question=question)
 
 
 def connect(model: str) -> ClaudeAsker:
@@ -642,7 +753,8 @@ def connect(model: str) -> ClaudeAsker:
     import anthropic  # 여기서만 불러온다. 1초 넘게 걸려서 import src.ask 때는 부르지 않는다
 
     try:
-        client = anthropic.AsyncAnthropic()
+        # 자격 증명은 SDK가 찾는다. OpenTelemetry는 끈다 (span에 질문 글이 담길 수 있다)
+        client = anthropic.AsyncAnthropic(max_retries=_API_MAX_RETRIES, open_telemetry=False)
     except ImportError:
         raise  # exe에 SDK 일부가 빠진 것. 빌드 뒤 확인이 서버가 켜지지 않는 것으로 잡게 한다
     except Exception as error:  # 형을 다 셀 수 없다. 어떤 설정 오류든 말로 묻기만 끈다
@@ -854,16 +966,6 @@ async def _kill_tree(process: asyncio.subprocess.Process, *, taskkill: str) -> N
         with contextlib.suppress(ProcessLookupError):
             process.kill()
     await process.wait()
-
-
-class _Call:
-    """묻기 한 번에서 로그에 남길 것 (종료 코드, 띄우지 못한 예외 형)."""
-
-    __slots__ = ("cause", "exit_code")
-
-    def __init__(self) -> None:
-        self.exit_code: int | None = None
-        self.cause: type[BaseException] | None = None
 
 
 class ClaudeCodeAsker:

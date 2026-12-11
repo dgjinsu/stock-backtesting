@@ -26,7 +26,15 @@
 
 - 말로 묻기(만드는 중) 준비
   - 기본(Claude Code): 이 PC에 Claude Code를 깔고, 터미널에서 `claude`를 한 번 켜 로그인한다. 그다음 서버를 켠다. npm으로 깔았으면 그 옆에 `node_modules\@anthropic-ai\claude-code\bin\claude.exe`가 있는 판이어야 한다. 서버 창에 "claude.cmd는 찾았지만 그 옆에 claude.exe가 없어 쓰지 않습니다"가 나오면 Claude Code를 네이티브 설치로 다시 깐다. 서버는 켤 때 `PATH`에서 `claude`를 찾아 실행되는지 한 번 본다 (로그인은 처음 물을 때 알린다). 깐 뒤에는 새 터미널 창에서 켠다. 탐색기로 켜는 exe는 로그아웃·로그인 뒤에야 새 `PATH`를 본다. 사용량은 그 로그인 계정에서 나간다. 요금제가 `ASK_MODEL` 모델을 쓸 수 없으면 `ASK_MODEL`을 바꾼다.
-  - `ASK_BACKEND=api`(Claude API): 자격 증명은 이 목록에 없다. Claude 공식 SDK가 `ANTHROPIC_`로 시작하는 환경변수나 로그인에서 직접 찾는다. 서버를 켤 때 한 번 찾으므로, 넣은 뒤에는 다시 켠다. 질문을 보내는 부분은 아직 만드는 중이다.
+  - `ASK_BACKEND=api`(Claude API): Claude Console 계정(claude.ai 구독과 따로다)이 있어야 하고, 질문마다 그 Console 조직에 요금이 나간다. 자격 증명은 이 목록에 없다. Claude 공식 SDK가 직접 찾고, 이 앱의 코드는 그 값을 읽거나 남기지 않는다. 키나 로그인 코드는 채팅이나 파일에 적지 않는다.
+    1. 로그인(먼저 권함): 터미널에서 `ant auth login`을 하고 브라우저에서 Console에 로그인한다. 키를 만들지 않아도 된다. `ant`는 Anthropic CLI다. Windows에서는 `go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`나 https://github.com/anthropics/anthropic-cli/releases 의 zip으로 깔고, PowerShell이나 명령 프롬프트에서 로그인한다. WSL 안에서 로그인하면 Windows에서 켠 서버(소스 실행과 exe)는 그 로그인을 찾지 못한다. 로그인은 몇 주 뒤 끝나니 그때 다시 한다.
+    2. API 키: Console(https://platform.claude.com/keys/api-keys)에서 만든 키를 환경변수 `ANTHROPIC_API_KEY`에 넣는다.
+    - 둘 다 있으면 환경변수의 키가 로그인보다 앞선다.
+    - 서버를 켤 때 한 번 찾으므로, 넣은 뒤에는 다시 켠다. 찾았다는 뜻이지 맞는 자격 증명이라는 뜻은 아니다. 틀렸거나 로그인이 끝났으면 처음 물을 때 알린다.
+    - 요금 어림(실제 호출로 재기 전): 기본 모델로 질문 하나에 약 $0.02~0.04다.
+    - `ASK_MODEL`은 구조화 출력과 생각 깊이(effort)를 받는 모델이어야 한다. 아니면 질문마다 실패하고 서버 창에 `BadRequestError`가 남는다.
+    - 환경변수 `ANTHROPIC_LOG=debug`는 쓰지 않는다. Claude SDK가 질문 글과 계정 정보(조직 ID)를 서버 창에 남긴다.
+    - Claude Code를 같이 쓰면: `ant auth login`을 한 뒤에는, Claude Code가 자기 로그인(`/login`)이 곧 끝나거나 끝났다고 알릴 때 먼저 `/login`을 다시 한다. 그러지 않으면 Claude Code가 묻지 않고 이 Console 로그인으로 넘어가, 그 대화와 기본 방법(Claude Code)으로 묻는 질문이 Console 조직으로 가고 요금이 나갈 수 있다.
 
 - 캐시 폴더 기본값: 소스로 켜면 저장소의 `data`, exe로 켜면 `%LOCALAPPDATA%\stock-backtesting`이다. `DATA_DIR`이 상대 경로면 소스 실행은 저장소 폴더, exe는 exe가 있는 폴더 기준이다.
 - 8010 포트를 이미 쓰고 있을 때 (`실행.bat`, `--open`, exe처럼 브라우저를 여는 실행):
