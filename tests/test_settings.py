@@ -1,11 +1,13 @@
 """서버 설정과 exe 실행 준비를 확인한다 (아키텍처 5절, 이슈 #81).
 
-환경변수 읽기, 캐시·web 폴더 자리, 포트를 쓰고 있을 때 고르기, 브라우저 열기를 본다.
+환경변수 읽기, 캐시·web 폴더 자리, 포트를 쓰고 있을 때 고르기, 브라우저 열기, claude 실행 파일 찾기를 본다.
 네트워크와 실제 소켓은 쓰지 않는다. HTTP(_http_get)·포트(_bind)·서버 켜기·브라우저는 가짜로 바꾼다.
 """
 
+import errno
 import json
 import logging
+import os
 import runpy
 import socket
 import sys
@@ -20,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from src import main as main_module
 from src.main import Settings
+from tests.helpers import NPM_CLAUDE_EXE_PARTS
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -71,10 +74,13 @@ def test_settings_with_port_env_marks_port_explicit(port: str) -> None:
 
 
 def test_settings_without_ask_env_uses_ask_defaults() -> None:
-    """이슈 #117 완료 기준: 모델은 claude-opus-5-5, 하루 질문 수는 50회 (결정 d102)."""
+    """이슈 #117 완료 기준: 모델은 claude-opus-5-5, 하루 질문 수는 50회 (결정 d102).
+
+    #125: 묻는 방법은 Claude Code가 기본이다 (결정 d107)."""
     for settings in (Settings.from_env({}), Settings()):
         assert settings.ask_model == "claude-opus-5-5"
         assert settings.ask_daily_limit == 50
+        assert settings.ask_backend == "claude-code"
 
 
 def test_settings_reads_ask_model_and_daily_limit_from_env() -> None:
@@ -118,6 +124,36 @@ def test_settings_with_spaces_around_ask_model_strips_them(model: str) -> None:
 @pytest.mark.parametrize("model", ["", "   "], ids=["empty", "spaces-only"])
 def test_settings_with_empty_or_blank_ask_model_uses_default(model: str) -> None:
     assert Settings.from_env({"ASK_MODEL": model}).ask_model == "claude-opus-5-5"
+
+
+# ASK_BACKEND (이슈 #125 완료 기준): 앞뒤 공백을 빼고 빈 글이면 기본값, 대소문자를 가리고, 자동 고르기는 없다
+@pytest.mark.parametrize(
+    "env",
+    [{}, {"ASK_BACKEND": ""}, {"ASK_BACKEND": "  "}, {"ASK_BACKEND": "claude-code"}],
+    ids=["unset", "empty", "spaces-only", "claude-code"],
+)
+def test_settings_without_or_blank_ask_backend_is_claude_code(env: dict[str, str]) -> None:
+    assert Settings.from_env(env).ask_backend == "claude-code"
+
+
+@pytest.mark.parametrize(
+    "backend", ["api", " api ", "\tapi\n"], ids=["api", "spaces-around", "tab-and-newline"]
+)
+def test_settings_with_ask_backend_api_reads_api(backend: str) -> None:
+    assert Settings.from_env({"ASK_BACKEND": backend}).ask_backend == "api"
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["x", "API", "claude", "claude_code", "auto"],
+    ids=["unknown", "upper-case", "claude", "underscore", "auto"],
+)
+def test_settings_with_bad_ask_backend_raises_value_error_with_given_value(backend: str) -> None:
+    """ASK_DAILY_LIMIT처럼 맞지 않으면 서버가 켜지지 않는다. 어느 계정에서 사용량이 나가는지가 조용히
+    바뀌지 않게 대소문자도 가리고 자동 고르기(auto)는 받지 않는다 (결정 d107). 오류 글에 받은 값이 있다."""
+    with pytest.raises(ValueError, match="ASK_BACKEND") as caught:
+        Settings.from_env({"ASK_BACKEND": backend})
+    assert backend in str(caught.value)
 
 
 def test_settings_with_empty_data_dir_env_is_same_as_unset() -> None:
@@ -759,7 +795,8 @@ def test_serve_on_bound_socket_answers_and_returns_0_when_stopped(
     sock = main_module._bind("127.0.0.1", 0)
     assert sock is not None
     port = sock.getsockname()[1]
-    app = main_module.create_app(Settings(data_dir=tmp_path))
+    # 기본 방법(Claude Code)이 이 PC의 PATH를 보지 않게 찾기를 바꾼다 (PC마다 길이 달라지지 않게, #125)
+    app = main_module.create_app(Settings(data_dir=tmp_path), claude_command=lambda: None)
     codes: list[int] = []
     thread = threading.Thread(
         target=lambda: codes.append(main_module._serve(app, sock, "127.0.0.1", port))
@@ -779,3 +816,157 @@ def test_serve_on_bound_socket_answers_and_returns_0_when_stopped(
         servers[0].should_exit = True
         thread.join(timeout=10)
     assert codes == [0]
+
+
+# ---------- claude 실행 파일 찾기: find_claude (이슈 #125 설계 메모 "테스트를 둘 곳") ----------
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows의 찾기 규칙이다")
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX의 찾기 규칙이다")
+# 이 OS에서 찾기가 고르는 실행 파일 이름 (Windows는 claude.exe, 그 밖은 실행 권한 있는 claude)
+CLAUDE_FILE = "claude.exe" if sys.platform == "win32" else "claude"
+# .cmd 옆 exe가 없을 때 main이 남기는 INFO (설계 메모. 경로는 남기지 않는다)
+NO_EXE_BESIDE_CMD = (
+    "claude.cmd는 찾았지만 그 옆에 claude.exe가 없어 쓰지 않습니다 (README의 말로 묻기 준비)"
+)
+
+
+def _place(folder: Path, name: str, *, executable: bool = True) -> Path:
+    """folder에 name 파일(빈 글)을 만든다. POSIX는 executable이면 실행 권한을 준다."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    path.write_text("", encoding="utf-8")
+    if sys.platform != "win32":
+        path.chmod(0o755 if executable else 0o644)
+    return path
+
+
+def _path_env(*entries: object) -> dict[str, str]:
+    """PATH만 있는 환경. 칸은 os.pathsep으로 잇는다."""
+    return {"PATH": os.pathsep.join(str(entry) for entry in entries)}
+
+
+def _main_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == "src.main"]
+
+
+@windows_only
+def test_find_claude_on_windows_skips_empty_folder_and_takes_later_claude_exe(
+    tmp_path: Path,
+) -> None:
+    first, later = tmp_path / "first", tmp_path / "later"
+    first.mkdir()
+    exe = _place(later, "claude.exe")
+    assert main_module.find_claude(_path_env(first, later)) == exe
+
+
+@windows_only
+def test_find_claude_on_windows_npm_cmd_becomes_bin_claude_exe_beside_it(
+    tmp_path: Path, claude_runs: list[str]
+) -> None:
+    """npm 설치 꼴: claude.cmd 옆 node_modules/@anthropic-ai/claude-code/bin/claude.exe. 아무것도 띄우지 않는다."""
+    npm = tmp_path / "npm"
+    _place(npm, "claude.cmd")
+    exe = npm.joinpath(*NPM_CLAUDE_EXE_PARTS)
+    _place(exe.parent, exe.name)
+    assert main_module.find_claude(_path_env(npm)) == exe
+    assert claude_runs == []
+
+
+@windows_only
+@pytest.mark.parametrize("name", ["claude.cmd", "claude.bat"], ids=["cmd", "bat"])
+def test_find_claude_on_windows_batch_without_exe_beside_is_none_with_info_without_path(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str
+) -> None:
+    """처음 찾은 것이 .cmd·.bat인데 옆에 exe가 없으면 뒤 폴더에 claude.exe가 있어도 None이다 (#124 결정).
+
+    INFO 한 줄을 남기고, 거기에 경로는 없다."""
+    npm, later = tmp_path / "npm", tmp_path / "later"
+    _place(npm, name)
+    _place(later, "claude.exe")
+    caplog.set_level(logging.DEBUG)
+    assert main_module.find_claude(_path_env(npm, later)) is None
+    logged = _main_records(caplog)
+    assert [record.levelno for record in logged] == [logging.INFO]
+    assert "claude.exe가 없어 쓰지 않습니다" in logged[0].getMessage()
+    assert str(tmp_path) not in caplog.text
+
+
+@windows_only
+def test_find_claude_on_windows_cmd_without_exe_logs_designed_info_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _place(tmp_path / "npm", "claude.cmd")
+    caplog.set_level(logging.DEBUG)
+    assert main_module.find_claude(_path_env(tmp_path / "npm")) is None
+    assert [record.getMessage() for record in _main_records(caplog)] == [NO_EXE_BESIDE_CMD]
+
+
+@windows_only
+def test_find_claude_on_windows_exe_and_cmd_in_one_folder_takes_exe(tmp_path: Path) -> None:
+    folder = tmp_path / "both"
+    _place(folder, "claude.cmd")
+    exe = _place(folder, "claude.exe")
+    assert main_module.find_claude(_path_env(folder)) == exe
+
+
+@windows_only
+def test_find_claude_on_windows_folder_named_claude_exe_is_skipped(tmp_path: Path) -> None:
+    first, later = tmp_path / "first", tmp_path / "later"
+    (first / "claude.exe").mkdir(parents=True)
+    exe = _place(later, "claude.exe")
+    assert main_module.find_claude(_path_env(first, later)) == exe
+
+
+@posix_only
+def test_find_claude_on_posix_takes_executable_claude(tmp_path: Path) -> None:
+    claude = _place(tmp_path / "bin", "claude")
+    assert main_module.find_claude(_path_env(tmp_path / "bin")) == claude
+
+
+@posix_only
+def test_find_claude_on_posix_skips_claude_without_execute_permission(tmp_path: Path) -> None:
+    first, later = tmp_path / "first", tmp_path / "later"
+    _place(first, "claude", executable=False)
+    claude = _place(later, "claude")
+    assert main_module.find_claude(_path_env(first, later)) == claude
+    assert main_module.find_claude(_path_env(first)) is None
+
+
+def test_find_claude_does_not_look_in_current_or_relative_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """현재 폴더(exe가 있는 내려받기 폴더 등)와 PATH의 상대 경로 칸은 보지 않는다 (설계 메모 위험 7)."""
+    _place(tmp_path, CLAUDE_FILE)
+    _place(tmp_path / "bin", CLAUDE_FILE)
+    monkeypatch.chdir(tmp_path)
+    assert main_module.find_claude(_path_env(".", "", "bin")) is None
+
+
+def test_find_claude_entry_in_double_quotes_is_found(tmp_path: Path) -> None:
+    claude = _place(tmp_path / "bin", CLAUDE_FILE)
+    assert main_module.find_claude({"PATH": f'"{tmp_path / "bin"}"'}) == claude
+
+
+def test_find_claude_without_path_is_none() -> None:
+    assert main_module.find_claude({}) is None
+
+
+def test_find_claude_skips_folder_whose_files_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """닿지 않는 네트워크 폴더·권한 없는 폴더처럼 파일을 볼 때 OSError가 나는 칸은 건너뛰고 뒤 칸에서 찾는다.
+
+    찾기에서 예외가 나면 서버가 켜지지 않는다. Python 3.12의 Path.is_file은 이런 OSError를 올린다
+    (PR #128 리뷰 권장 1). 그래서 CI 3.12에서 잡힌다."""
+    broken, later = tmp_path / "broken", tmp_path / "later"
+    broken.mkdir()
+    claude = _place(later, CLAUDE_FILE)
+    real_stat = os.stat
+
+    def stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if str(broken) in str(path):
+            raise OSError(errno.EINVAL, "닿지 않는 폴더")
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "stat", stat)
+    assert main_module.find_claude(_path_env(broken, later)) == claude

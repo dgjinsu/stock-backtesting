@@ -5,10 +5,13 @@ import json
 import logging
 import math
 import mimetypes
+import os
 import re
+import subprocess
+import sys
 import time
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -18,16 +21,20 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from src import engine, schemas
+from src import ask, engine, schemas
+from src import main as main_module
 from src.main import Settings, _to_series, app, create_app
 from src.market import Market, PriceHistory
 from tests.helpers import (
     CASE_IDS,
+    CLAUDE_VERSION_STDOUT,
     LATE_FX_FIRST_DAY,
     LATE_FX_NULL_ANCHORS,
     MONTH_END_CASES,
+    NPM_CLAUDE_EXE_PARTS,
     FakeAsker,
     FakeYahoo,
+    fake_claude_command,
     inverted_fx_payload,
     load_expected,
     load_series,
@@ -37,6 +44,7 @@ from tests.helpers import (
     yahoo_payload,
 )
 
+ROOT = Path(__file__).resolve().parents[1]
 TODAY = date(2026, 11, 24)
 EXAMPLE: dict[str, Any] = {
     "symbols": ["QQQ", "QLD"],
@@ -169,16 +177,17 @@ def test_openapi_docs_page_is_served() -> None:
         assert client.get("/docs").status_code == 200
 
 
-# ---------- GET /api/ask: 말로 묻기를 쓸 수 있나 (F-25, 이슈 #117) ----------
+# ---------- GET /api/ask: 말로 묻기를 쓸 수 있나 (F-25, 이슈 #117·#125) ----------
 
 
 @contextmanager
 def _serve_finding_credentials(data_dir: Path) -> Iterator[TestClient]:
-    """asker를 주지 않은 서버: 켤 때 앱이 환경에서 Claude API 자격 증명을 찾는다.
+    """API 방법(ASK_BACKEND=api)이고 asker를 주지 않은 서버: 켤 때 앱이 환경에서 Claude API 자격 증명을 찾는다.
 
     이 PC의 자격 증명은 conftest가 가린다. Yahoo는 가짜라 Claude 쪽만 진짜 길을 탄다."""
     with _fake_market(data_dir) as (market, _, _):
-        server = create_app(Settings(data_dir=data_dir), market=market, today=lambda: TODAY)
+        settings = Settings(data_dir=data_dir, ask_backend="api")
+        server = create_app(settings, market=market, today=lambda: TODAY)
         with TestClient(server) as client:
             yield client
 
@@ -186,13 +195,13 @@ def _serve_finding_credentials(data_dir: Path) -> Iterator[TestClient]:
 def test_ask_status_without_credentials_is_unavailable_and_other_routes_work(
     tmp_path: Path, outbound: list[str]
 ) -> None:
-    """완료 기준: 자격 증명이 없어도 서버가 켜지고 말로 묻기만 꺼진다."""
+    """완료 기준(#117): 자격 증명이 없어도 서버가 켜지고 말로 묻기만 꺼진다."""
     with _serve_finding_credentials(tmp_path) as client:
         status = client.get("/api/ask")
         health = client.get("/healthz")
         invalid = client.post("/api/backtest", json={})
     assert status.status_code == 200
-    assert status.json() == {"available": False, "max_chars": 300}
+    assert status.json() == {"available": False, "max_chars": 300, "backend": "api"}
     assert health.status_code == 200
     assert health.json() == {"status": "ok"}
     assert invalid.status_code == 422
@@ -210,7 +219,7 @@ def test_ask_status_with_bad_base_url_is_unavailable_and_other_routes_work(
         health = client.get("/healthz")
         invalid = client.post("/api/backtest", json={})
     assert status.status_code == 200
-    assert status.json() == {"available": False, "max_chars": 300}
+    assert status.json() == {"available": False, "max_chars": 300, "backend": "api"}
     assert health.status_code == 200
     assert invalid.status_code == 422
     assert outbound == []
@@ -219,12 +228,12 @@ def test_ask_status_with_bad_base_url_is_unavailable_and_other_routes_work(
 def test_ask_status_with_only_fake_api_key_is_available_without_outbound_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outbound: list[str]
 ) -> None:
-    """완료 기준: 가짜 키 하나만 있어도 "찾았다"이고, 맞는 키인지 묻는 요청은 보내지 않는다."""
+    """완료 기준(#117): 가짜 키 하나만 있어도 "찾았다"이고, 맞는 키인지 묻는 요청은 보내지 않는다."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     with _serve_finding_credentials(tmp_path) as client:
         status = client.get("/api/ask")
     assert status.status_code == 200
-    assert status.json() == {"available": True, "max_chars": 300}
+    assert status.json() == {"available": True, "max_chars": 300, "backend": "api"}
     assert outbound == []
 
 
@@ -235,7 +244,7 @@ def test_ask_status_with_fake_asker_returns_its_availability(
     with _serve(tmp_path, asker=FakeAsker(available=available)) as server:
         status = server.client.get("/api/ask")
     assert status.status_code == 200
-    assert status.json() == {"available": available, "max_chars": 300}
+    assert status.json() == {"available": available, "max_chars": 300, "backend": "claude-code"}
 
 
 def test_ask_status_reads_fake_asker_on_every_request(api: Api) -> None:
@@ -247,9 +256,9 @@ def test_ask_status_reads_fake_asker_on_every_request(api: Api) -> None:
     assert seen == [True, False, True]
 
 
-def test_ask_status_response_has_only_available_and_max_chars_from_schemas(api: Api) -> None:
+def test_ask_status_response_has_available_max_chars_and_backend_from_schemas(api: Api) -> None:
     body = api.client.get("/api/ask").json()
-    assert sorted(body) == ["available", "max_chars"]
+    assert sorted(body) == ["available", "backend", "max_chars"]
     assert body["max_chars"] == schemas.MAX_QUESTION_CHARS == 300
     assert api.yahoo.calls == []
 
@@ -260,10 +269,353 @@ def test_openapi_ask_status_returns_ask_status_response_model(api: Api) -> None:
     schema = response["content"]["application/json"]["schema"]
     assert schema == {"$ref": "#/components/schemas/AskStatusResponse"}
     fields = openapi["components"]["schemas"]["AskStatusResponse"]["properties"]
-    assert {name: field["type"] for name, field in fields.items()} == {
-        "available": "boolean",
-        "max_chars": "integer",
+    assert sorted(fields) == ["available", "backend", "max_chars"]
+    assert fields["available"]["type"] == "boolean"
+    assert fields["max_chars"]["type"] == "integer"
+    backend = fields["backend"]
+    assert {"type": backend.get("type"), "enum": backend.get("enum")} == {
+        "type": "string",
+        "enum": ["claude-code", "api"],
     }
+
+
+# ---------- GET /api/ask: Claude Code 방법의 찾기와 판정 (이슈 #125 설계 메모 "테스트를 둘 곳") ----------
+
+# 판정 실패 (설계 메모 test_api 3): id → 가짜 계획. missing-exe는 없는 실행 파일을 넘긴다
+PROBE_FAILURE_PLANS: dict[str, dict[str, Any]] = {
+    "exit-1": {"stdout": CLAUDE_VERSION_STDOUT, "exit": 1},
+    "missing-exe": {},
+    "timeout": {"stdout": CLAUDE_VERSION_STDOUT, "sleep": 10},
+}
+
+
+@contextmanager
+def _serve_with_claude(
+    data_dir: Path, claude_command: Callable[[], Sequence[str] | None]
+) -> Iterator[TestClient]:
+    """기본 방법(Claude Code)이고 asker를 주지 않은 서버. 찾기만 claude_command로 바꾸고 판정은 진짜 길을 탄다.
+
+    Yahoo는 가짜다. 켤 때 main이 작업 폴더를 만들고 connect_claude_code로 판정한다."""
+    with _fake_market(data_dir) as (market, _, _):
+        server = create_app(
+            Settings(data_dir=data_dir),
+            market=market,
+            today=lambda: TODAY,
+            claude_command=claude_command,
+        )
+        with TestClient(server) as client:
+            yield client
+
+
+def _fake_claude(tmp_path: Path, plan: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """tmp_path/fake에 판 번호를 내는 가짜 claude를 쓰고 그 명령을 돌려준다. plan은 계획을 덮어쓴다."""
+    return fake_claude_command(tmp_path / "fake", {"stdout": CLAUDE_VERSION_STDOUT, **(plan or {})})
+
+
+def _fake_records(tmp_path: Path) -> list[dict[str, Any]]:
+    """가짜 claude가 남긴 기록 (띄운 차례와 상관없이 파일 이름 순)."""
+    return [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((tmp_path / "fake" / "records").glob("*.json"))
+    ]
+
+
+def test_ask_status_claude_code_not_found_is_unavailable_and_other_routes_work(
+    tmp_path: Path, claude_runs: list[str]
+) -> None:
+    """완료 기준: Claude Code 방법에서 찾지 못하면 말로 묻기만 꺼지고, 같은 앱의 다른 주소는 그대로다."""
+    with _serve_with_claude(tmp_path, lambda: None) as client:
+        status = client.get("/api/ask")
+        health = client.get("/healthz")
+        invalid = client.post("/api/backtest", json={})
+    assert status.status_code == 200
+    assert status.json() == {"available": False, "max_chars": 300, "backend": "claude-code"}
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+    assert invalid.status_code == 422
+    assert claude_runs == []
+
+
+def test_ask_status_claude_code_found_and_version_ok_is_available(tmp_path: Path) -> None:
+    """완료 기준: 찾았고 `claude --version`이 0으로 끝나 판 번호를 내면 true다 (로그인은 보지 않는다, d108)."""
+    command = _fake_claude(tmp_path)
+    with _serve_with_claude(tmp_path, lambda: command) as client:
+        status = client.get("/api/ask")
+    assert status.status_code == 200
+    assert status.json() == {"available": True, "max_chars": 300, "backend": "claude-code"}
+    assert [record["argv"] for record in _fake_records(tmp_path)] == [["--version"]]
+
+
+@pytest.mark.usefixtures("reap_fakes")
+@pytest.mark.parametrize("case", list(PROBE_FAILURE_PLANS), ids=list(PROBE_FAILURE_PLANS))
+def test_ask_status_claude_code_probe_failure_is_unavailable_and_server_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """완료 기준: 판정이 실패하거나 시간 한도를 넘기면 false이고 서버는 켜져 있다.
+
+    timeout은 시간 한도를 0.5초로 줄이고(main은 켤 때 ask.PROBE_TIMEOUT_S를 읽는다) 가짜가 10초 잔다."""
+    if case == "timeout":
+        monkeypatch.setattr(ask, "PROBE_TIMEOUT_S", 0.5)
+    command = _fake_claude(tmp_path, PROBE_FAILURE_PLANS[case])
+    if case == "missing-exe":
+        command = (str(tmp_path / "nope.exe"),)
+    started = time.monotonic()
+    with _serve_with_claude(tmp_path, lambda: command) as client:
+        status = client.get("/api/ask")
+        health = client.get("/healthz")
+    assert time.monotonic() - started < 5.0
+    assert status.json() == {"available": False, "max_chars": 300, "backend": "claude-code"}
+    assert health.status_code == 200
+
+
+def test_claude_code_backend_workdir_exists_while_running_and_is_removed_on_stop(
+    tmp_path: Path,
+) -> None:
+    """lifespan이 빈 작업 폴더를 만들어 판정을 그 안에서 하고, 서버를 끌 때 지운다 (설계 메모 데이터 흐름 4·11)."""
+    command = _fake_claude(tmp_path)
+    with _serve_with_claude(tmp_path, lambda: command) as client:
+        assert client.get("/api/ask").json()["available"] is True
+        records = _fake_records(tmp_path)
+        assert len(records) == 1
+        workdir = Path(records[0]["cwd"])
+        assert workdir.is_dir()
+        assert list(workdir.iterdir()) == []
+        assert tmp_path not in workdir.parents  # 앱이 만든 임시 폴더다 (테스트 폴더가 아니다)
+    assert not workdir.exists()
+
+
+# ---------- 창 X로 닫을 때 작업 폴더 지우기 (#125 손 확인에서 찾음) ----------
+# exe는 창을 X로 닫아 끈다. 그때 Windows는 CTRL_CLOSE_EVENT를 주고 몇 초 뒤 프로세스를 끝내서 lifespan
+# 끄기가 돌지 않는다. 그래서 lifespan이 걸어 둔 콘솔 처리기가 빈 작업 폴더를 그 자리에서 지운다.
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows 콘솔 처리기다")
+
+
+def test_console_close_event_removes_empty_workdir_and_passes_on(tmp_path: Path) -> None:
+    """창 닫기 이벤트면 빈 폴더를 지우고, 다음 처리기로 넘긴다(False). 원래 끄는 동작은 그대로다."""
+    folder = tmp_path / "work"
+    folder.mkdir()
+    assert main_module._on_console_event(folder, main_module.CTRL_CLOSE_EVENT) is False
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("event", [0, 1, 5, 6], ids=["ctrl-c", "ctrl-break", "logoff", "shutdown"])
+def test_console_other_events_keep_workdir(tmp_path: Path, event: int) -> None:
+    """Ctrl+C·Ctrl+Break는 lifespan 끄기가 돌아 거기서 지운다. 로그오프·시스템 종료 이벤트는 건드리지 않는다."""
+    folder = tmp_path / "work"
+    folder.mkdir()
+    assert main_module._on_console_event(folder, event) is False
+    assert folder.is_dir()
+
+
+def test_console_close_keeps_non_empty_folder_and_ignores_missing_one(tmp_path: Path) -> None:
+    """비어 있지 않은 폴더는 지우지 않고(rmdir만), 없는 폴더도 예외 없이 넘어간다 (처리기에서 예외를 내지 않는다)."""
+    folder = tmp_path / "work"
+    folder.mkdir()
+    (folder / "keep.txt").write_text("x", encoding="utf-8")
+    assert main_module._on_console_event(folder, main_module.CTRL_CLOSE_EVENT) is False
+    assert (folder / "keep.txt").is_file()
+    assert (
+        main_module._on_console_event(tmp_path / "missing", main_module.CTRL_CLOSE_EVENT) is False
+    )
+
+
+class _FakeKernel32:
+    """SetConsoleCtrlHandler 호출을 적는 가짜. result는 돌려줄 값이다."""
+
+    def __init__(self, result: int = 1) -> None:
+        self.calls: list[tuple[Any, bool]] = []
+        self.result = result
+
+    def SetConsoleCtrlHandler(self, handler: Any, add: bool) -> int:  # noqa: N802 (Windows API 이름)
+        self.calls.append((handler, add))
+        return self.result
+
+
+@windows_only
+def test_remove_on_console_close_registers_then_unregisters_same_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """들어갈 때 처리기를 걸고 나올 때 같은 처리기를 뗀다. 건 처리기를 창 닫기로 부르면 폴더가 지워진다."""
+    fake = _FakeKernel32()
+    monkeypatch.setattr(main_module, "_kernel32", lambda: fake)
+    folder = tmp_path / "work"
+    folder.mkdir()
+    with main_module._remove_on_console_close(folder):
+        assert [add for _, add in fake.calls] == [True]
+        handler = fake.calls[0][0]
+        assert not handler(0)  # Ctrl+C는 넘긴다
+        assert folder.is_dir()
+    assert [add for _, add in fake.calls] == [True, False]
+    assert fake.calls[1][0] is handler
+    assert not handler(main_module.CTRL_CLOSE_EVENT)
+    assert not folder.exists()
+
+
+@windows_only
+def test_remove_on_console_close_without_console_does_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """처리기를 걸지 못하면(콘솔 없음 등) 그대로 지나가고 떼지도 않는다."""
+    fake = _FakeKernel32(result=0)
+    monkeypatch.setattr(main_module, "_kernel32", lambda: fake)
+    with main_module._remove_on_console_close(tmp_path):
+        pass
+    assert [add for _, add in fake.calls] == [True]
+
+
+def test_claude_code_backend_watches_console_close_for_its_workdir_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude Code 방법은 켜 있는 동안 작업 폴더를 창 닫기 처리기에 맡긴다. API 방법은 맡기지 않는다."""
+    watched: list[tuple[str, Path]] = []
+
+    @contextmanager
+    def record(folder: Path) -> Iterator[None]:
+        watched.append(("enter", folder))
+        yield
+        watched.append(("exit", folder))
+
+    monkeypatch.setattr(main_module, "_remove_on_console_close", record)
+    command = _fake_claude(tmp_path)
+    with _serve_with_claude(tmp_path, lambda: command):
+        workdir = Path(_fake_records(tmp_path)[0]["cwd"])
+        assert watched == [("enter", workdir)]
+    assert watched == [("enter", workdir), ("exit", workdir)]
+
+    watched.clear()
+    with _fake_market(tmp_path / "api") as (market, _, _):
+        server = create_app(
+            Settings(data_dir=tmp_path / "api", ask_backend="api"),
+            market=market,
+            today=lambda: TODAY,
+        )
+        with TestClient(server):
+            pass
+    assert watched == []
+
+
+def test_ask_status_api_backend_with_fake_key_is_available_without_outbound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outbound: list[str], claude_runs: list[str]
+) -> None:
+    """완료 기준: ASK_BACKEND=api, ANTHROPIC_API_KEY=test면 켜지고 바깥 요청이 없다. claude는 찾지도 띄우지도 않는다."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    looked: list[str] = []
+
+    def find() -> None:
+        looked.append("find")
+
+    with _fake_market(tmp_path) as (market, _, _):
+        server = create_app(
+            Settings(data_dir=tmp_path, ask_backend="api"),
+            market=market,
+            today=lambda: TODAY,
+            claude_command=find,
+        )
+        with TestClient(server) as client:
+            status = client.get("/api/ask")
+    assert status.status_code == 200
+    assert status.json() == {"available": True, "max_chars": 300, "backend": "api"}
+    assert outbound == []
+    assert looked == []
+    assert claude_runs == []
+
+
+def test_claude_code_backend_app_in_new_process_does_not_load_sdk(tmp_path: Path) -> None:
+    """완료 기준: Claude Code 방법으로 켠 앱(새 프로세스)의 sys.modules에 anthropic이 없다.
+
+    다른 테스트가 이미 SDK를 올렸을 수 있어 새 프로세스에서 본다. httpx2는 TestClient가 올려서 보지 않는다. 새 프로세스에는 conftest의 가드가 없어서
+    claude_command로 찾기를 꼭 바꾼다 (진짜 claude를 띄우지 않게)."""
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from fastapi.testclient import TestClient\n"
+        "from src.main import Settings, create_app\n"
+        "app = create_app(Settings(data_dir=Path(sys.argv[1])), claude_command=lambda: None)\n"
+        "with TestClient(app) as client:\n"
+        "    body = client.get('/api/ask').json()\n"
+        "loaded = [m for m in ('anthropic',) if m in sys.modules]\n"
+        "print(json.dumps({'body': body, 'loaded': loaded}))\n"
+    )
+    env = {name: value for name, value in os.environ.items() if name.upper() != "ASK_BACKEND"}
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "cache")],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert result == {
+        "body": {"available": False, "max_chars": 300, "backend": "claude-code"},
+        "loaded": [],
+    }
+
+
+def _install_claude_on_path(folder: Path) -> tuple[Path, Path]:
+    """folder에 이 OS의 claude 설치 꼴을 만든다. (찾기가 고를 실행 파일, 실행되면 생기는 표식 파일).
+
+    Windows는 npm 꼴(claude.cmd와 그 옆 node_modules/…/bin/claude.exe 빈 파일)이고, POSIX는 실행되면
+    표식 파일을 쓰는 실행 권한 있는 claude 스크립트다."""
+    folder.mkdir()
+    marker = folder / "ran.txt"
+    if sys.platform == "win32":
+        (folder / "claude.cmd").write_text(f'@echo off\necho ran> "{marker}"\n', encoding="utf-8")
+        exe = folder.joinpath(*NPM_CLAUDE_EXE_PARTS)
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"")
+        return exe, marker
+    script = folder / "claude"
+    script.write_text(f"#!/bin/sh\necho ran > '{marker}'\n", encoding="utf-8")
+    script.chmod(0o755)
+    return script, marker
+
+
+def test_default_app_with_claude_on_path_never_runs_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    claude_runs: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """양성 대조(완료 기준): 찾기를 바꾸지 않은 앱은 PATH에서 claude를 찾아 띄우려 하고, 가드가 그것을 막는다.
+
+    진짜 claude가 PATH에 있는 PC에서도 테스트는 그것을 띄우지 않는다. 막힌 판정은 WARNING(PermissionError)이고
+    말로 묻기만 꺼진다."""
+    exe, marker = _install_claude_on_path(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    caplog.set_level(logging.INFO)
+    with _fake_market(tmp_path) as (market, _, _):
+        server = create_app(Settings(data_dir=tmp_path), market=market, today=lambda: TODAY)
+        with TestClient(server) as client:
+            status = client.get("/api/ask")
+    assert claude_runs == [f"{exe} --version"]
+    assert status.json() == {"available": False, "max_chars": 300, "backend": "claude-code"}
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "src.ask" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "PermissionError" in warnings[0]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("backend", ["claude-code", "api"], ids=["claude-code", "api"])
+def test_ask_status_backend_follows_settings(tmp_path: Path, backend: str) -> None:
+    """backend는 Settings.ask_backend 그대로다. asker를 넣어도 설정 값을 싣는다."""
+    with _fake_market(tmp_path) as (market, _, _):
+        server = create_app(
+            Settings(data_dir=tmp_path, ask_backend=backend),
+            market=market,
+            today=lambda: TODAY,
+            asker=FakeAsker(available=True),
+        )
+        with TestClient(server) as client:
+            status = client.get("/api/ask")
+    assert status.json() == {"available": True, "max_chars": 300, "backend": backend}
 
 
 # ---------- POST /api/backtest ----------

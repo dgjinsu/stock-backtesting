@@ -1,7 +1,7 @@
 """exe 빌드 스크립트(scripts/build_exe.py)와 exe 진입 파일(scripts/exe_entry.py)을 확인한다 (이슈 #83, #117).
 
 PyInstaller 없이 돈다. 빌드 인자 목록, 묶을 배포판 모으기, 고지 글, 빌드 뒤 확인의 content-type 판정과
-환경·주소 확인, 진입 파일이 종료 코드를 돌려주고 대화형 창에서만 기다리는지를 본다. 두 스크립트는 패키지가
+환경·주소 확인(묻는 방법 둘, #125), 진입 파일이 종료 코드를 돌려주고 대화형 창에서만 기다리는지를 본다. 두 스크립트는 패키지가
 아니라 파일에서 불러온다.
 """
 
@@ -312,9 +312,16 @@ GOOD_ROUTES: dict[str, tuple[int, str, bytes]] = {
     "/vendor/chart.umd.min.js": (200, "text/javascript; charset=utf-8", b""),
     "/openapi.json": (200, "application/json", '{"info": {"title": "적립식 백테스트"}}'.encode()),
     "/api/backtest": (422, "application/json", b'{"detail": []}'),
-    "/api/ask": (200, "application/json", b'{"available":false,"max_chars":300}'),
 }
 BASE = "http://127.0.0.1:8999"
+# 빌드 뒤 확인을 켜는 방법과 차례 (#125 설계 메모: ① ASK_BACKEND=api, ② 기본 방법 + 시스템 폴더만 있는 PATH)
+BACKENDS = ["api", "claude-code"]
+
+
+def _ask_answer(backend: str) -> tuple[int, str, bytes]:
+    """확인용 환경의 exe가 GET /api/ask에 주는 정상 답: 그 방법이고 꺼져 있다 (#125)."""
+    body = {"available": False, "max_chars": 300, "backend": backend}
+    return 200, "application/json", json.dumps(body, separators=(",", ":")).encode()
 
 
 class FakeExe:
@@ -333,23 +340,25 @@ class FakeExe:
 def _check_routes_with(
     build_exe: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
+    backend: str = "api",
     api_ask: tuple[int, str, bytes] | None = None,
 ) -> tuple[list[str], FakeExe]:
-    """GOOD_ROUTES로 답하는 가짜 exe에 빌드 뒤 확인을 돌린다. api_ask를 주면 GET /api/ask 답만 바꾼다."""
-    routes = dict(GOOD_ROUTES)
-    if api_ask is not None:
-        routes["/api/ask"] = api_ask
+    """GOOD_ROUTES와 그 방법의 정상 /api/ask로 답하는 가짜 exe에 빌드 뒤 확인(_check_routes(base, backend))을
+    돌린다. api_ask를 주면 GET /api/ask 답만 바꾼다."""
+    routes = {**GOOD_ROUTES, "/api/ask": _ask_answer(backend) if api_ask is None else api_ask}
     fake = FakeExe(routes)
     monkeypatch.setattr(build_exe, "_fetch", fake)
-    problems: list[str] = build_exe._check_routes(BASE)
+    problems: list[str] = build_exe._check_routes(BASE, backend)
     return problems, fake
 
 
+@pytest.mark.parametrize("backend", BACKENDS, ids=BACKENDS)
 def test_check_routes_exe_without_credentials_passes_and_asks_api_ask(
-    build_exe: ModuleType, monkeypatch: pytest.MonkeyPatch
+    build_exe: ModuleType, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
-    """이슈 #117: 확인용 환경에는 자격 증명이 없으니 exe의 GET /api/ask는 200, available false다."""
-    problems, fake = _check_routes_with(build_exe, monkeypatch)
+    """이슈 #117·#125: 확인용 환경에는 자격 증명도 claude도 없으니 exe의 GET /api/ask는 200, available false이고
+    backend는 켠 방법이다."""
+    problems, fake = _check_routes_with(build_exe, monkeypatch, backend)
     assert problems == []
     assert "/api/ask" in fake.paths
 
@@ -358,9 +367,9 @@ def test_check_routes_api_ask_reads_json_not_text(
     build_exe: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """띄어쓰기나 칸 순서가 달라도 같은 답이다 (글자 견주기를 쓰지 않는다)."""
-    body = json.dumps({"max_chars": 300, "available": False}, indent=2).encode()
+    body = json.dumps({"backend": "api", "max_chars": 300, "available": False}, indent=2).encode()
     problems, _ = _check_routes_with(
-        build_exe, monkeypatch, api_ask=(200, "application/json", body)
+        build_exe, monkeypatch, "api", api_ask=(200, "application/json", body)
     )
     assert problems == []
 
@@ -368,20 +377,51 @@ def test_check_routes_api_ask_reads_json_not_text(
 @pytest.mark.parametrize(
     "answer",
     [
-        (200, "application/json", b'{"available": true, "max_chars": 300}'),
-        (200, "application/json", b'{"available": false, "max_chars": 200}'),
-        (200, "application/json", b'{"max_chars": 300}'),
+        (200, "application/json", b'{"available": true, "max_chars": 300, "backend": "api"}'),
+        (200, "application/json", b'{"available": false, "max_chars": 200, "backend": "api"}'),
+        (200, "application/json", b'{"max_chars": 300, "backend": "api"}'),
+        (200, "application/json", b'{"available": false, "max_chars": 300}'),
+        (
+            200,
+            "application/json",
+            b'{"available": false, "max_chars": 300, "backend": "claude-code"}',
+        ),
         (200, "text/html", b"<html></html>"),
         (404, "application/json", b'{"detail": "Not Found"}'),
         (500, "text/plain", b"Internal Server Error"),
     ],
-    ids=["available-true", "other-max-chars", "no-available", "not-json", "not-found", "error-500"],
+    ids=[
+        "available-true",
+        "other-max-chars",
+        "no-available",
+        "no-backend",
+        "other-backend",
+        "not-json",
+        "not-found",
+        "error-500",
+    ],
 )
 def test_check_routes_wrong_api_ask_answer_reports_api_ask_problem(
     build_exe: ModuleType, monkeypatch: pytest.MonkeyPatch, answer: tuple[int, str, bytes]
 ) -> None:
-    problems, _ = _check_routes_with(build_exe, monkeypatch, api_ask=answer)
+    """① API 방법으로 켠 exe의 답으로 본다. 다른 방법 이름이나 backend 없음도 /api/ask 문제다."""
+    problems, _ = _check_routes_with(build_exe, monkeypatch, "api", api_ask=answer)
     assert [p for p in problems if "/api/ask" in p] != [], problems
+
+
+def test_check_routes_claude_code_exe_answering_api_backend_reports_api_ask_problem(
+    build_exe: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """② 기본 방법으로 켰는데 backend가 api면 ASK_BACKEND를 빼지 못한 것이다."""
+    problems, _ = _check_routes_with(
+        build_exe, monkeypatch, "claude-code", api_ask=_ask_answer("api")
+    )
+    assert [p for p in problems if "/api/ask" in p] != [], problems
+
+
+def test_smoke_backends_are_api_then_claude_code(build_exe: ModuleType) -> None:
+    """빌드 뒤 확인은 exe를 두 번 켠다: ① ASK_BACKEND=api, ② 기본 방법 (#125 설계 메모)."""
+    assert build_exe.SMOKE_BACKENDS == ("api", "claude-code")
 
 
 # ---------- 빌드 뒤 확인: exe에 줄 환경 (이슈 #117) ----------
@@ -442,6 +482,7 @@ def test_check_ask_log_needs_one_info_line_from_src_ask_and_no_warning(
     else:
         assert len(problems) == 1
         assert "src.ask" in problems[0]
+        assert "SDK" not in problems[0]  # 두 방법에서 같이 쓴다 (PR #128 리뷰 참고 1)
 
 
 def test_check_ask_log_reads_src_ask_lines_in_server_log_format(build_exe: ModuleType) -> None:
@@ -464,45 +505,104 @@ def test_check_ask_log_reads_src_ask_lines_in_server_log_format(build_exe: Modul
     assert len(build_exe.check_ask_log(failed)) == 1
 
 
+@pytest.mark.parametrize("backend", BACKENDS, ids=BACKENDS)
 def test_smoke_env_drops_every_anthropic_variable_ignoring_case(
-    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path, backend: str
 ) -> None:
-    env = build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+    """완료 기준(#125): 두 확인 환경 모두 ANTHROPIC_ 변수가 없다."""
+    env = build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path, backend=backend)
     assert [name for name in env if name.upper().startswith("ANTHROPIC_")] == []
 
 
+@pytest.mark.parametrize("backend", BACKENDS, ids=BACKENDS)
 def test_smoke_env_points_appdata_to_empty_folder(
-    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path, backend: str
 ) -> None:
-    """exe가 이 PC의 로그인 프로필(%APPDATA%/Anthropic)을 찾지 못하게 한다."""
-    env = build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+    """exe가 이 PC의 로그인 프로필(%APPDATA%/Anthropic)을 찾지 못하게 한다. 두 확인 환경 모두 그렇다."""
+    env = build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path, backend=backend)
     assert env["APPDATA"] == str(tmp_path)
 
 
+@pytest.mark.parametrize("backend", BACKENDS, ids=BACKENDS)
 def test_smoke_env_without_appdata_in_base_still_sets_it(
-    build_exe: ModuleType, tmp_path: Path
+    build_exe: ModuleType, tmp_path: Path, backend: str
 ) -> None:
     """APPDATA가 없으면 SDK가 USERPROFILE 아래 진짜 프로필을 보므로 늘 넣는다."""
-    env = build_exe.smoke_env({"PATH": "p"}, SMOKE_OVERRIDES, tmp_path)
+    env = build_exe.smoke_env({"PATH": "p"}, SMOKE_OVERRIDES, tmp_path, backend=backend)
     assert env["APPDATA"] == str(tmp_path)
 
 
+@pytest.mark.parametrize("backend", BACKENDS, ids=BACKENDS)
 def test_smoke_env_overrides_win_and_other_variables_stay(
-    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path, backend: str
 ) -> None:
-    env = build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+    env = build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path, backend=backend)
     assert {name: env[name] for name in SMOKE_OVERRIDES} == SMOKE_OVERRIDES
-    assert env["PATH"] == "C:/Windows/system32"
     assert env["SYSTEMROOT"] == "C:/Windows"
     assert env["NOT_ANTHROPIC_SETTING"] == "keep"
 
 
+@pytest.mark.parametrize("backend", BACKENDS, ids=BACKENDS)
 def test_smoke_env_leaves_base_unchanged(
-    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path, backend: str
 ) -> None:
     before = dict(smoke_base)
-    build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+    build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path, backend=backend)
     assert smoke_base == before
+
+
+def test_smoke_env_api_sets_ask_backend_api_and_keeps_path(
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+) -> None:
+    """완료 기준 ①: ASK_BACKEND=api가 있다. PATH는 그대로다 (SDK 길만 본다)."""
+    base = {**smoke_base, "ask_backend": "claude-code"}
+    env = build_exe.smoke_env(base, SMOKE_OVERRIDES, tmp_path, backend="api")
+    assert {name: value for name, value in env.items() if name.upper() == "ASK_BACKEND"} == {
+        "ASK_BACKEND": "api"
+    }
+    assert env["PATH"] == "C:/Windows/system32"
+
+
+@pytest.mark.parametrize(
+    ("system_root", "path"),
+    [
+        ({"SystemRoot": r"D:\Win"}, r"D:\Win\System32;D:\Win"),
+        ({}, r"C:\Windows\System32;C:\Windows"),
+    ],
+    ids=["system-root-from-base", "no-system-root"],
+)
+def test_smoke_env_claude_code_has_no_ask_backend_and_system_folders_only_path(
+    build_exe: ModuleType, tmp_path: Path, system_root: dict[str, str], path: str
+) -> None:
+    """완료 기준 ②: ASK_BACKEND가 없고(base에 소문자 ask_backend=api가 있어도) PATH가 시스템 폴더뿐이다.
+
+    base의 PATH 이름이 Path여도 PATH는 하나만 남는다 (claude가 있는 사용자 폴더를 보지 않게)."""
+    base = {
+        **system_root,
+        "ANTHROPIC_API_KEY": "sk-ant-FAKE-key",
+        "ask_backend": "api",
+        "Path": r"C:\Users\someone\AppData\Roaming\npm;C:\Windows\system32",
+    }
+    env = build_exe.smoke_env(base, SMOKE_OVERRIDES, tmp_path, backend="claude-code")
+    assert [name for name in env if name.upper() == "ASK_BACKEND"] == []
+    assert [value for name, value in env.items() if name.upper() == "PATH"] == [path]
+
+
+def test_smoke_env_without_backend_raises_type_error(
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path
+) -> None:
+    """backend는 키워드 전용이고 기본값이 없다 (설계 메모). 빠뜨리면 어느 방법을 보는지 모르게 된다."""
+    with pytest.raises(TypeError):
+        build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path)
+
+
+@pytest.mark.parametrize("backend", ["", "API", "claude", "x"])
+def test_smoke_env_with_unknown_backend_raises_value_error(
+    build_exe: ModuleType, smoke_base: dict[str, str], tmp_path: Path, backend: str
+) -> None:
+    """모르는 방법 이름이면 조용히 ② 환경으로 돌지 않고 ValueError다 (PR #128 리뷰 참고 2)."""
+    with pytest.raises(ValueError, match="backend"):
+        build_exe.smoke_env(smoke_base, SMOKE_OVERRIDES, tmp_path, backend=backend)
 
 
 def test_pyinstaller_args_excludes_both_pydantic_mypy_plugins(build_exe: ModuleType) -> None:

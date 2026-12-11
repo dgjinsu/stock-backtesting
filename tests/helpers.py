@@ -1,7 +1,13 @@
-"""테스트 공통 도우미: 기준값, fixture 읽기, 사례 id, 가짜 Yahoo, 말로 묻기의 모델 출력과 가짜 Asker."""
+"""테스트 공통 도우미: 기준값, fixture 읽기, 사례 id, 가짜 Yahoo, 말로 묻기의 모델 출력과 가짜 Asker,
+가짜 claude 실행 파일과 남은 가짜 끄기."""
 
 import asyncio
+import contextlib
+import csv
 import json
+import os
+import signal
+import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
@@ -240,3 +246,149 @@ class FakeAsker:
 
     def __init__(self, *, available: bool = True) -> None:
         self.available = available
+
+
+# ---------- 가짜 claude (Claude Code로 묻기·판정, 이슈 #124·#125) ----------
+
+# npm 설치의 claude.cmd가 있는 폴더에서 진짜 실행 파일까지 (이슈 #124·#125 설계 메모). find_claude 사례와
+# "PATH에 claude가 있어도 띄우지 않음" 사례가 이 꼴로 설치를 흉내 낸다. ask.NPM_CLAUDE_EXE와 같은지는
+# test_ask.py가 본다 (helpers는 src.ask를 import하지 않는다)
+NPM_CLAUDE_EXE_PARTS = ("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+# `claude --version`의 표준 출력 (#125 설계 메모 "확인한 것", 2.1.333). 판정 사례의 가짜 계획에 쓴다
+CLAUDE_VERSION_STDOUT = "2.1.333 (Claude Code)\n"
+
+# 가짜 claude. fake_claude_command가 폴더에 fake_claude.py로 쓰고 (sys.executable, "-I", 스크립트, 계획 파일)로
+# 부른다. 받은 것을 작업 폴더 밖(계획 파일 옆 records/<pid>.json)에 먼저 적고, 계획대로 손자를 띄우고 잔 뒤
+# 표준 출력·오류를 쓰고 끝난다. 여럿이 동시에 돌 수 있어 기록 이름에 pid를 넣는다. running이 참이면 자는
+# 동안 running/<pid>를 두고, 그때 돌고 있던 가짜 수를 counts/<pid>.txt에 적는다
+FAKE_CLAUDE = '''\
+"""가짜 claude (tests/helpers.py). 인자: 계획 파일, 그 뒤는 ask가 넘긴 옵션."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+plan_path = Path(sys.argv[1])
+plan = json.loads(plan_path.read_text(encoding="utf-8"))
+home = plan_path.parent
+raw = sys.stdin.buffer.read()
+try:
+    stdin, stdin_is_utf8 = raw.decode("utf-8"), True
+except UnicodeDecodeError:
+    stdin, stdin_is_utf8 = raw.decode("utf-8", "backslashreplace"), False
+grandchild = None
+if plan["grandchild"]:
+    grandchild = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=None if plan["grandchild_stdout"] else subprocess.DEVNULL,  # None: 표준 출력을 물려받는다
+        stderr=subprocess.DEVNULL,
+    ).pid
+shown = set(plan["env_values"])  # 값을 적는 이름. 개발 PC의 환경 값이 임시 폴더에 남지 않게 고른다
+record = {
+    "argv": sys.argv[2:],
+    "stdin": stdin,
+    "stdin_is_utf8": stdin_is_utf8,
+    "cwd": os.getcwd(),
+    "env_names": sorted(os.environ),
+    "env": {name: value for name, value in os.environ.items() if name.upper() in shown},
+    "pid": os.getpid(),
+    "grandchild": grandchild,
+}
+records = home / "records"
+records.mkdir(exist_ok=True)
+temp = records / f"{os.getpid()}.tmp"
+temp.write_text(json.dumps(record), encoding="utf-8")
+os.replace(temp, records / f"{os.getpid()}.json")
+running = home / "running" / str(os.getpid())
+if plan["running"]:
+    running.parent.mkdir(exist_ok=True)
+    running.touch()
+    seen = len(os.listdir(running.parent))
+    (home / "counts").mkdir(exist_ok=True)
+    (home / "counts" / f"{os.getpid()}.txt").write_text(str(seen), encoding="utf-8")
+time.sleep(plan["sleep"])
+if plan["running"]:
+    running.unlink()
+sys.stdout.buffer.write(plan["stdout"].encode("utf-8"))
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(plan["stderr"].encode("utf-8"))
+sys.stderr.buffer.flush()
+sys.exit(plan["exit"])
+'''
+ZERO_ID = "00000000-0000-0000-0000-000000000000"  # 가짜 출력의 session_id·uuid
+# result 한 줄의 성공 꼴 칸 (#124 설계 메모 4번)
+SUCCESS_FIELDS: dict[str, Any] = {
+    "subtype": "success",
+    "is_error": False,
+    "api_error_status": None,
+    "stop_reason": "end_turn",
+    "num_turns": 1,
+    "result": "",
+}
+# 완료 기준의 구조화 출력: QQQ·QLD, 최근 2년, 나머지 null
+COMPARE_OUTPUT = ask_output(
+    symbols=ask_symbols("QQQ", "QLD"),
+    period={"kind": "years", "years": 2, "start": None, "end": None},
+)
+
+
+def claude_result(**fields: Any) -> str:
+    """`claude -p --output-format json`이 끝날 때 쓰는 result 한 줄 (줄바꿈으로 끝난다)."""
+    line = {"type": "result", **fields, "session_id": ZERO_ID, "uuid": ZERO_ID}
+    return json.dumps(line, ensure_ascii=False) + "\n"
+
+
+# 계획 파일의 기본값: 바로 COMPARE_OUTPUT 성공 한 줄을 내고 종료 코드 0
+FAKE_PLAN: dict[str, Any] = {
+    "stdout": claude_result(**SUCCESS_FIELDS, structured_output=COMPARE_OUTPUT),
+    "stderr": "",
+    "exit": 0,
+    "sleep": 0,
+    "grandchild": False,
+    "grandchild_stdout": False,  # 손자가 가짜의 표준 출력을 물려받는다
+    "running": False,
+    "env_values": [],  # 기록에 값을 적는 환경 이름 (대문자)
+}
+
+
+def fake_claude_command(folder: Path, plan: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """folder에 가짜 claude(FAKE_CLAUDE)와 계획 파일을 쓰고, 그것을 띄울 명령의 앞부분을 돌려준다.
+
+    plan은 FAKE_PLAN을 덮어쓴다. 가짜의 기록은 folder/"records"에 쌓인다. conftest의 reap_fakes는
+    tmp_path/"fake"를 보므로 테스트는 folder를 그 자리로 준다."""
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / "fake_claude.py"
+    script.write_text(FAKE_CLAUDE, encoding="utf-8")
+    plan_path = folder / "plan.json"
+    plan_text = json.dumps({**FAKE_PLAN, **(plan or {})}, ensure_ascii=False)
+    plan_path.write_text(plan_text, encoding="utf-8")
+    return (sys.executable, "-I", str(script), str(plan_path))
+
+
+def windows_image(pid: int) -> str | None:
+    """Windows tasklist에서 pid의 실행 파일 이름. 돌고 있지 않으면 None."""
+    done = subprocess.run(
+        ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+        capture_output=True,
+        check=False,
+    )
+    for row in csv.reader(done.stdout.decode("ascii", "replace").splitlines()):
+        if len(row) > 1 and row[1] == str(pid):
+            return row[0]
+    return None
+
+
+def kill_leftover(pid: int) -> None:
+    """남은 가짜·손자 하나를 끈다. Windows는 pid가 다른 프로그램에 다시 쓰였을 수 있어 python만 끈다."""
+    if sys.platform == "win32":
+        image = windows_image(pid)
+        if image is not None and image.lower().startswith("python"):
+            command = ["taskkill", "/PID", str(pid), "/T", "/F"]
+            subprocess.run(command, capture_output=True, check=False)
+        return
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGKILL)

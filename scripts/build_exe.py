@@ -36,6 +36,8 @@ EXE_NAME = "stock-backtesting"
 NOTICES_NAME = "THIRD-PARTY-NOTICES.txt"
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE")
 SMOKE_TIMEOUT_S = 90.0  # onefile은 켤 때 임시 폴더에 풀어서 처음 뜨는 데 몇 초 걸린다
+# 빌드 뒤 확인에서 exe를 켜는 말로 묻기 방법과 차례 (① API 방법, ② 기본인 Claude Code 방법)
+SMOKE_BACKENDS = ("api", "claude-code")
 
 # 빌드 venv에 있으면 안 되는 개발 도구. httpx가 try 안에서 pygments를 불러서, 깔려 있으면 exe에 묶인다
 DEV_TOOLS = ("pytest", "pygments", "mypy", "ruff")
@@ -331,7 +333,7 @@ def _wait_ready(base: str, process: subprocess.Popen[bytes], timeout_s: float) -
     return False
 
 
-def _check_routes(base: str) -> list[str]:
+def _check_routes(base: str, backend: str) -> list[str]:
     problems: list[str] = []
 
     def expect(path: str, status: int, *, body: bytes | None = None) -> tuple[str, bytes]:
@@ -364,48 +366,81 @@ def _check_routes(base: str) -> list[str]:
         ask = json.loads(ask_body)
     except ValueError:
         ask = None
-    # 확인용 환경에는 자격 증명이 없다 (smoke_env). 클라이언트를 만들었는지는 check_ask_log가 본다
+    # 확인용 환경에는 자격 증명도 claude도 없다 (smoke_env). 판정까지 갔는지는 check_ask_log가 본다
     if (
         not isinstance(ask, dict)
         or ask.get("available") is not False
         or ask.get("max_chars") != 300
+        or ask.get("backend") != backend
     ):
-        problems.append(f"/api/ask: {ask!r} (기대 available false, max_chars 300)")
+        problems.append(
+            f"/api/ask: {ask!r} (기대 available false, max_chars 300, backend {backend})"
+        )
     return problems
 
 
 def smoke_env(
-    base: Mapping[str, str], overrides: Mapping[str, str], empty_appdata: Path
+    base: Mapping[str, str],
+    overrides: Mapping[str, str],
+    empty_appdata: Path,
+    *,
+    backend: str,
 ) -> dict[str, str]:
-    """빌드 뒤 확인에서 exe에 줄 환경. base는 바꾸지 않는다.
+    """빌드 뒤 확인에서 exe에 줄 환경. base는 바꾸지 않는다. backend는 SMOKE_BACKENDS의 하나다.
 
-    빌드하는 PC의 Claude API 자격 증명을 보지 않게, 이름이 ANTHROPIC_로 시작하는 것(대소문자 무시)을
-    모두 빼고 APPDATA(로그인 프로필을 찾는 곳)를 empty_appdata로 돌린 뒤 overrides를 덮는다.
+    빌드하는 PC의 Claude API 자격 증명을 보지 않게, 이름이 ANTHROPIC_로 시작하는 것과 ASK_BACKEND를
+    (대소문자 무시) 모두 빼고 APPDATA(로그인 프로필을 찾는 곳)를 empty_appdata로 돌린다.
+    api는 ASK_BACKEND=api를 넣는다. claude-code는 ASK_BACKEND 없이(기본 방법) 켜고, 빌드하는 PC의
+    claude를 찾지 않게 PATH를 Windows 시스템 폴더 둘로만 둔다. 그 뒤 overrides를 덮는다.
+    모르는 방법 이름이면 ValueError다 (조용히 기본 방법으로 돌지 않게).
     """
+    if backend not in SMOKE_BACKENDS:
+        raise ValueError(
+            f"backend는 {', '.join(SMOKE_BACKENDS)} 가운데 하나여야 합니다: {backend!r}"
+        )
     env = {
         name: value
         for name, value in base.items()
-        if not name.upper().startswith("ANTHROPIC_") and name.upper() != "APPDATA"
+        if not name.upper().startswith("ANTHROPIC_")
+        and name.upper() not in {"APPDATA", "ASK_BACKEND"}
     }
     env["APPDATA"] = str(empty_appdata)
+    if backend == "api":
+        env["ASK_BACKEND"] = "api"
+    else:
+        root = next((v for k, v in base.items() if k.upper() == "SYSTEMROOT"), "") or "C:\\Windows"
+        env = {name: value for name, value in env.items() if name.upper() != "PATH"}
+        env["PATH"] = f"{root}\\System32;{root}"  # 글로 잇는다 (CI의 Linux에서도 같은 값)
     env.update(overrides)
     return env
 
 
 def check_ask_log(output: str) -> list[str]:
-    """exe 출력에 말로 묻기 SDK 클라이언트를 만든 줄이 있는지 본다. 문제 목록을 돌려준다.
+    """exe 출력에 말로 묻기 판정 줄이 INFO로 있는지 본다. 문제 목록을 돌려준다.
 
-    connect는 클라이언트를 만들지 못해도 서버를 켜고 WARNING 한 줄만 남긴다 (F-25). 그래서 /api/ask의
-    available false만으로는 exe 안에서 SDK가 도는지 모른다. 만들었으면 src.ask가 INFO 한 줄을 남긴다.
-    수준과 로거 이름은 ASCII라 콘솔 인코딩이 달라도 찾을 수 있다.
+    API 방법의 connect는 클라이언트를 만들지 못해도 서버를 켜고 WARNING 한 줄만 남긴다 (F-25). 그래서
+    /api/ask의 available false만으로는 exe 안에서 SDK가 도는지 모른다. 만들었으면 src.ask가 INFO 한 줄을
+    남긴다. Claude Code 방법은 PATH에 claude가 없어 "찾지 못했습니다" INFO 한 줄이다 (띄우기 실패면
+    WARNING). 수준과 로거 이름은 ASCII라 콘솔 인코딩이 달라도 찾을 수 있다.
     """
     if "INFO src.ask: " in output and "WARNING src.ask: " not in output:
         return []
-    return ["exe 출력: 말로 묻기 SDK 클라이언트를 만든 src.ask INFO 줄이 없거나 WARNING이 있음"]
+    return ["exe 출력: 말로 묻기 판정 src.ask INFO 줄이 없거나 WARNING이 있음"]
 
 
 def smoke_check(exe: Path, timeout_s: float = SMOKE_TIMEOUT_S) -> list[str]:
-    """exe를 --no-open, 빈 포트, 임시 캐시 폴더로 켜서 주소들을 확인한다. 문제 목록을 돌려준다.
+    """exe를 SMOKE_BACKENDS의 방법마다 한 번씩 켜서 주소들을 확인한다. 문제 목록을 돌려준다.
+
+    문제 앞에는 "[방법] "을 붙인다. 한 번 켜는 일은 _smoke_once가 한다.
+    """
+    problems: list[str] = []
+    for backend in SMOKE_BACKENDS:
+        problems += [f"[{backend}] {problem}" for problem in _smoke_once(exe, timeout_s, backend)]
+    return problems
+
+
+def _smoke_once(exe: Path, timeout_s: float, backend: str) -> list[str]:
+    """exe를 --no-open, 빈 포트, 임시 캐시 폴더, 그 방법의 환경(smoke_env)으로 켜서 주소들을 확인한다.
 
     강제로 끄면 onefile이 푼 _MEI 폴더가 남으니, TEMP·TMP도 임시 폴더로 줘서 끝나고 같이 지운다.
     """
@@ -426,7 +461,7 @@ def smoke_check(exe: Path, timeout_s: float = SMOKE_TIMEOUT_S) -> list[str]:
             "TEMP": str(unpack_dir),
             "TMP": str(unpack_dir),
         }
-        env = smoke_env(os.environ, overrides, appdata_dir)
+        env = smoke_env(os.environ, overrides, appdata_dir, backend=backend)
         process = subprocess.Popen(
             [str(exe), "--no-open"],
             env=env,
@@ -437,7 +472,7 @@ def smoke_check(exe: Path, timeout_s: float = SMOKE_TIMEOUT_S) -> list[str]:
         try:
             ready = _wait_ready(base, process, timeout_s)
             if ready:
-                problems = _check_routes(base)
+                problems = _check_routes(base, backend)
             else:
                 problems = [
                     f"{timeout_s:.0f}초 안에 /healthz가 답하지 않음 (종료 코드 {process.poll()})"
@@ -455,7 +490,7 @@ def smoke_check(exe: Path, timeout_s: float = SMOKE_TIMEOUT_S) -> list[str]:
         if ready:
             problems += check_ask_log(output)
         if problems:
-            print("---- exe 출력 ----", output, "------------------", sep="\n")
+            print(f"---- exe 출력 ({backend}) ----", output, "------------------", sep="\n")
     return problems
 
 

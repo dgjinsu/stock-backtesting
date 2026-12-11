@@ -440,11 +440,16 @@ class StrategyResponse(BaseModel):
     errors: list[SymbolError]
 
 
+# 말로 묻기 방법 (ASK_BACKEND). ask.Backend와 같은 값이다 (schemas는 ask를 import하지 않는다)
+AskBackend = Literal["claude-code", "api"]
+
+
 class AskStatusResponse(BaseModel):
     """GET /api/ask: 말로 묻기(F-25)를 쓸 수 있나. 상세 설계 4절."""
 
-    available: bool  # 서버를 켤 때 Claude API 자격 증명을 찾았나 (맞는 키인지는 아직 모른다)
+    available: bool  # 고른 방법을 쓸 수 있나. 서버를 켤 때 한 번 판정한다. 뜻은 방법마다 다르다
     max_chars: int  # 질문 길이 한도(글자)
+    backend: AskBackend  # ASK_BACKEND 그대로
 
 
 class SearchHitOut(BaseModel):
