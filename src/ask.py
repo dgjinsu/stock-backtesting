@@ -3,7 +3,8 @@
 AI는 질문을 조건으로 바꾸기만 하고 숫자는 엔진이 계산한다. 묻는 방법은 둘(Claude Code `claude -p`,
 Claude API)이고, 이 모듈에는 두 방법이 같이 쓰는 것(부르는 모양, 시스템 글, 넘기는 글, 출력 스키마,
 모델 출력 → 조건 변환, 실패 종류, 시간 한도, 로그)과 하루 한도, Claude API SDK 클라이언트(connect)가
-있고, Claude Code를 `claude -p`로 부르는 ClaudeCodeAsker가 있다. 다른 src 모듈을 import하지 않고, 맨
+있고, Claude Code를 `claude -p`로 부르는 ClaudeCodeAsker와 켤 때 판정(connect_claude_code)이 있다.
+claude 실행 파일 찾기는 main이 한다. 다른 src 모듈을 import하지 않고, 맨
 위에서는 표준 라이브러리만 불러온다. SDK(anthropic)는 connect 안에서만 불러온다. 파일·환경변수와 오늘
 날짜·현재 시각도 읽지 않는다 (자격 증명은 SDK와 claude가 읽고, 자식 환경은 부르는 쪽이 넘긴 것을
 거르고, 오늘 날짜는 부르는 쪽이 넘긴다. 시간 한도와 걸린 시간에는 단조 시계만 쓴다).
@@ -771,6 +772,50 @@ def _read_result(exit_code: int, stdout: bytes, *, question: str) -> AskResult:
     return parse_output(output, question=question)
 
 
+def _checked_command(command: Sequence[str] | None) -> tuple[str, ...] | None:
+    """띄울 명령을 튜플로. 빈 명령과 .cmd·.bat는 ValueError다 (띄우기 전에 본다).
+
+    cmd.exe가 여러 줄 시스템 글에서 명령을 잘라 그 뒤 안전 옵션이 사라진 채 실행되기 때문이다
+    (.cmd를 exe로 바꾸는 것은 찾는 쪽 main.find_claude가 한다). ClaudeCodeAsker와 connect_claude_code가 쓴다.
+    """
+    if command is None:
+        return None
+    if not command:
+        raise ValueError("command가 비어 있습니다")
+    if Path(command[0]).suffix.lower() in _BATCH_SUFFIXES:
+        raise ValueError(".cmd·.bat는 받지 않습니다. claude.exe를 바로 넘겨 주세요")
+    return tuple(command)
+
+
+async def _spawn(
+    argv: Sequence[str], *, stdin: bytes | None, cwd: Path, env: Mapping[str, str]
+) -> tuple[int, bytes]:
+    """하나를 띄워 (종료 코드, 표준 출력)을 받는다. 표준 오류는 버리고, stdin이 None이면 DEVNULL이다.
+
+    띄우기 실패(OSError, Selector 루프의 NotImplementedError)는 그대로 올린다. 셸을 거치지 않는다.
+    출력을 다 받기 전에 끝나면(시간 한도, 취소) 트리를 끈다. claude가 이미 끝났어도 표준 출력을
+    물려받은 자손이 남아 있을 수 있다 (POSIX는 그 자손도 끄고, Windows는 끄지 못한다. _kill_tree).
+    부르는 쪽이 자리를 쥐고 있으면 끄는 동안에도 쥐고 있다. 다만 끄는 동안 취소가 한 번 더 오면 끄기는
+    뒤에서 이어지고 자리는 먼저 풀린다 (끄기가 멈춰도 취소는 막히지 않게).
+    """
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=cwd,
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=sys.platform != "win32",
+    )
+    try:
+        stdout, _ = await process.communicate(stdin)
+        exit_code = await process.wait()  # communicate 뒤라 바로 끝난다
+    except BaseException:
+        await asyncio.shield(_kill_tree(process))
+        raise
+    return exit_code, stdout
+
+
 async def _kill_tree(process: asyncio.subprocess.Process) -> None:
     """claude와 그 아래 프로세스를 모두 끄고 claude가 끝나기를 기다린다.
 
@@ -834,13 +879,7 @@ class ClaudeCodeAsker:
         command[0]이 .cmd·.bat면 ValueError다. cmd.exe가 여러 줄 시스템 글에서 명령을 잘라 그 뒤
         안전 옵션이 사라진 채 실행되기 때문이다 (.cmd를 exe로 바꾸는 것은 찾는 쪽이 한다).
         """
-        if command is not None:
-            if not command:
-                raise ValueError("command가 비어 있습니다")
-            if Path(command[0]).suffix.lower() in _BATCH_SUFFIXES:
-                raise ValueError(".cmd·.bat는 받지 않습니다. claude.exe를 바로 넘겨 주세요")
-            command = tuple(command)
-        self._command = command
+        self._command = _checked_command(command)
         self._args = _claude_code_args(model)
         self._workdir = workdir
         self._env = _child_env(env)
@@ -849,7 +888,7 @@ class ClaudeCodeAsker:
 
     @property
     def available(self) -> bool:
-        """claude 명령이 있나. 로그인 판정은 만드는 쪽이 먼저 한다 (#125)."""
+        """claude 명령이 있나. 켤 때의 판정은 connect_claude_code가 한다 (로그인은 보지 않는다)."""
         return self._command is not None
 
     async def ask(self, question: str, current: PanelConditions, today: date) -> AskResult:
@@ -897,29 +936,79 @@ class ClaudeCodeAsker:
     async def _run(self, command: Sequence[str], stdin: bytes, call: _Call) -> tuple[int, bytes]:
         """claude 하나를 띄워 표준 입력을 넘기고 (종료 코드, 표준 출력)을 받는다. 자리를 쥔 채로 부른다.
 
-        출력을 다 받기 전에 끝나면(시간 한도, 취소) 트리를 끈다. claude가 이미 끝났어도 표준 출력을
-        물려받은 자손이 남아 있을 수 있다 (POSIX는 그 자손도 끄고, Windows는 끄지 못한다. _kill_tree).
-        끄는 동안 자리를 쥐고 있어 동시에 2개를 넘지 않는다. 다만 끄는 동안 취소가 한 번 더 오면 끄기는
-        뒤에서 이어지고 자리는 먼저 풀린다 (끄기가 멈춰도 취소는 막히지 않게).
+        띄우기·받기·트리 끄기는 _spawn이 한다. 끄는 동안 자리를 쥐고 있어 동시에 2개를 넘지 않는다.
         """
         try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                *self._args,
-                cwd=self._workdir,
-                env=self._env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=sys.platform != "win32",
+            return await _spawn(
+                (*command, *self._args), stdin=stdin, cwd=self._workdir, env=self._env
             )
         except (OSError, NotImplementedError) as error:  # 없는 실행 파일, Selector 루프
             call.cause = type(error)
             raise AskError("upstream") from None
-        try:
-            stdout, _ = await process.communicate(stdin)
-            exit_code = await process.wait()  # communicate 뒤라 바로 끝난다
-        except BaseException:
-            await asyncio.shield(_kill_tree(process))
-            raise
-        return exit_code, stdout
+
+
+# ---------- Claude Code 판정 ----------
+
+# 켤 때 판정 한 번의 시간 한도(초). 처음 실행은 백신 검사로 몇 초 걸릴 수 있다
+PROBE_TIMEOUT_S: Final = 10
+# npm 설치의 claude.cmd가 있는 폴더에서 진짜 실행 파일까지 (#124). main의 find_claude가 쓴다
+NPM_CLAUDE_EXE: Final = ("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+# --version 첫 줄 맨 앞의 판 번호 (숫자와 점만, 뒤에 숫자·점이 더 붙지 않음)
+_VERSION: Final = re.compile(r"(\d+\.\d+\.\d+)(?![\d.])", re.ASCII)
+
+
+def _read_version(stdout: bytes) -> str | None:
+    """`claude --version` 표준 출력 첫 줄 맨 앞의 판 번호(숫자와 점). 없거나 UTF-8이 아니면 None."""
+    try:
+        text = stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    first = text.split("\n", 1)[0]
+    match = _VERSION.match(first)
+    return match.group(1) if match else None
+
+
+async def connect_claude_code(
+    command: Sequence[str] | None,
+    model: str,
+    workdir: Path,
+    *,
+    env: Mapping[str, str],
+    timeout_s: float = PROBE_TIMEOUT_S,
+) -> ClaudeCodeAsker:
+    """이 PC의 Claude Code를 쓸 수 있는지 켤 때 한 번 판정해 ClaudeCodeAsker를 만든다. 상세 설계 7절.
+
+    command가 None(찾지 못함)이면 띄우지 않고 INFO 한 줄과 꺼진 asker다. 있으면 `claude --version`만
+    띄운다 (거른 환경, workdir, 표준 입력·오류 없음. 모델은 부르지 않고 로그인도 보지 않는다, 결정 d108).
+    timeout_s 안에 0으로 끝나고 첫 줄이 판 번호로 시작하면 켜진 asker와 INFO 한 줄(판, 모델, 걸린 시간)이다.
+    그 밖(띄우지 못함, 0이 아님, 판을 읽지 못함, 시간 넘음)은 트리를 끄고 WARNING 한 줄과 꺼진 asker다.
+    예외는 command가 비었거나 .cmd·.bat일 때의 ValueError(코드 버그)와 CancelledError뿐이다.
+    표준 출력 글은 판 번호 말고 로그에 넣지 않는다.
+    """
+    checked = _checked_command(command)
+    if checked is None:
+        logger.info("말로 묻기를 끕니다: Claude Code를 찾지 못했습니다")
+        return ClaudeCodeAsker(None, model, workdir, env=env)
+    started = time.monotonic()
+    try:
+        async with asyncio.timeout(timeout_s):
+            exit_code, stdout = await _spawn(
+                (*checked, "--version"), stdin=None, cwd=workdir, env=_child_env(env)
+            )
+    except TimeoutError:
+        reason = f"{timeout_s:g}초 넘음"
+    except (OSError, NotImplementedError) as error:  # 없는 실행 파일, 권한, Selector 루프
+        reason = type(error).__name__
+    else:
+        version = _read_version(stdout) if exit_code == 0 else None
+        if version is not None:
+            logger.info(
+                "말로 묻기: Claude Code(판 %s)를 찾았습니다 (모델 %s, %.2fs)",
+                version,
+                model,
+                time.monotonic() - started,
+            )
+            return ClaudeCodeAsker(checked, model, workdir, env=env)
+        reason = f"종료 코드 {exit_code}" if exit_code != 0 else "판을 읽지 못함"
+    logger.warning("말로 묻기를 끕니다: Claude Code를 확인하지 못했습니다 (%s)", reason)
+    return ClaudeCodeAsker(None, model, workdir, env=env)
