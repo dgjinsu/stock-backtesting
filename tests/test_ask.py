@@ -1,22 +1,30 @@
 """말로 묻기(src/ask.py)를 확인한다: 모델 출력 → 조건, 출력 스키마, 하루 한도, Claude API 연결 준비,
-두 방법(Claude Code·Claude API)이 같이 쓰는 부분(시스템 글, 넘기는 글, 실패 종류, 시간 한도).
+두 방법(Claude Code·Claude API)이 같이 쓰는 부분(시스템 글, 넘기는 글, 실패 종류, 시간 한도),
+Claude Code(`claude -p`)로 묻기.
 
-기댓값은 상세 설계 7절과 이슈 #116·#117·#123 설계 메모의 표에서 옮겼다. 모델 출력은 손으로 만든 dict이고,
+기댓값은 상세 설계 7절과 이슈 #116·#117·#123·#124 설계 메모의 표에서 옮겼다. 모델 출력은 손으로 만든 dict이고,
 현재 시각을 쓰지 않는다. Claude API 연결(connect)은 진짜 SDK로 만들되 conftest가 이 PC의 자격 증명을
-가리고, outbound fixture로 바깥 요청이 없음을 본다. 실제 Claude 호출과 `claude` 실행은 하지 않는다.
+가리고, outbound fixture로 바깥 요청이 없음을 본다. Claude Code는 tmp_path에 쓴 파이썬 가짜 실행 파일로
+흉내 낸다. 실제 Claude 호출과 진짜 `claude` 실행은 live 표시 테스트에서만 한다.
 """
 
 import ast
 import asyncio
+import contextlib
+import csv
 import inspect
 import json
 import logging
 import os
 import re
+import secrets
+import shutil
+import signal
 import socket
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator
+import time
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import MISSING, FrozenInstanceError, fields
 from datetime import date
 from pathlib import Path
@@ -1539,11 +1547,15 @@ def test_backend_values_are_claude_code_and_api() -> None:
 
 
 @pytest.mark.parametrize(
-    "owner", [ask.Asker, ask.ClaudeAsker], ids=["asker-protocol", "claude-asker"]
+    "owner",
+    ["Asker", "ClaudeAsker", "ClaudeCodeAsker"],
+    ids=["asker-protocol", "claude-asker", "claude-code-asker"],
 )
-def test_asker_ask_signature_is_question_current_today(owner: Any) -> None:
-    """#119·#124·#118이 이 모양에 기댄다: async def ask(self, question, current, today)."""
-    method = owner.ask
+def test_asker_ask_signature_is_question_current_today(owner: str) -> None:
+    """#119·#124·#118이 이 모양에 기댄다: async def ask(self, question, current, today).
+
+    이름으로 받아 테스트 안에서 찾는다. 아직 없는 이름 때문에 파일 전체의 수집이 깨지지 않게 한다."""
+    method = getattr(ask, owner).ask
     assert list(inspect.signature(method).parameters) == ASK_PARAMETERS
     assert inspect.iscoroutinefunction(method)
 
@@ -1587,6 +1599,809 @@ def test_claude_asker_ask_before_118_logs_one_warning_without_question_text(
     assert "\n" not in message
     assert records[0].exc_info is None
     assert SECRET_MARK not in caplog.text
+
+
+# ---------- Claude Code로 묻기: ClaudeCodeAsker (이슈 #124 설계 메모 "테스트를 둘 곳") ----------
+
+# 가짜 claude. 테스트마다 tmp_path/fake/fake_claude.py로 쓰고 (sys.executable, "-I", 스크립트, 계획 파일)로
+# 부른다. 받은 것을 작업 폴더 밖(계획 파일 옆 records/<pid>.json)에 먼저 적고, 계획대로 손자를 띄우고 잔 뒤
+# 표준 출력·오류를 쓰고 끝난다. 여럿이 동시에 돌 수 있어 기록 이름에 pid를 넣는다. running이 참이면 자는
+# 동안 running/<pid>를 두고, 그때 돌고 있던 가짜 수를 counts/<pid>.txt에 적는다
+FAKE_CLAUDE = '''\
+"""가짜 claude (tests/test_ask.py). 인자: 계획 파일, 그 뒤는 ask가 넘긴 옵션."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+plan_path = Path(sys.argv[1])
+plan = json.loads(plan_path.read_text(encoding="utf-8"))
+home = plan_path.parent
+raw = sys.stdin.buffer.read()
+try:
+    stdin, stdin_is_utf8 = raw.decode("utf-8"), True
+except UnicodeDecodeError:
+    stdin, stdin_is_utf8 = raw.decode("utf-8", "backslashreplace"), False
+grandchild = None
+if plan["grandchild"]:
+    grandchild = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).pid
+record = {
+    "argv": sys.argv[2:],
+    "stdin": stdin,
+    "stdin_is_utf8": stdin_is_utf8,
+    "cwd": os.getcwd(),
+    "env": dict(os.environ),
+    "pid": os.getpid(),
+    "grandchild": grandchild,
+}
+records = home / "records"
+records.mkdir(exist_ok=True)
+temp = records / f"{os.getpid()}.tmp"
+temp.write_text(json.dumps(record), encoding="utf-8")
+os.replace(temp, records / f"{os.getpid()}.json")
+running = home / "running" / str(os.getpid())
+if plan["running"]:
+    running.parent.mkdir(exist_ok=True)
+    running.touch()
+    seen = len(os.listdir(running.parent))
+    (home / "counts").mkdir(exist_ok=True)
+    (home / "counts" / f"{os.getpid()}.txt").write_text(str(seen), encoding="utf-8")
+time.sleep(plan["sleep"])
+if plan["running"]:
+    running.unlink()
+sys.stdout.buffer.write(plan["stdout"].encode("utf-8"))
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(plan["stderr"].encode("utf-8"))
+sys.stderr.buffer.flush()
+sys.exit(plan["exit"])
+'''
+ZERO_ID = "00000000-0000-0000-0000-000000000000"  # 가짜 출력의 session_id·uuid
+# result 한 줄의 칸 (설계 메모 4번). 성공 꼴과, API 오류 꼴(확인한 로그인 안 됨과 같이 subtype은 success)
+SUCCESS_FIELDS: dict[str, Any] = {
+    "subtype": "success",
+    "is_error": False,
+    "api_error_status": None,
+    "stop_reason": "end_turn",
+    "num_turns": 1,
+    "result": "",
+}
+API_ERROR_FIELDS: dict[str, Any] = {
+    **SUCCESS_FIELDS,
+    "is_error": True,
+    "stop_reason": "stop_sequence",
+    "terminal_reason": "api_error",
+}
+
+
+def _result_json(**fields: Any) -> str:
+    """`--output-format json`이 끝날 때 쓰는 result 한 줄 (줄바꿈으로 끝난다)."""
+    line = {"type": "result", **fields, "session_id": ZERO_ID, "uuid": ZERO_ID}
+    return json.dumps(line, ensure_ascii=False) + "\n"
+
+
+def _success(**over: Any) -> str:
+    """성공 꼴의 result 한 줄. structured_output은 주지 않으면 없다."""
+    return _result_json(**{**SUCCESS_FIELDS, **over})
+
+
+def _api_error(status: int | None, **over: Any) -> str:
+    """API 오류 꼴의 result 한 줄 (is_error true, api_error_status)."""
+    return _result_json(**{**API_ERROR_FIELDS, "api_error_status": status, **over})
+
+
+# 완료 기준의 구조화 출력: QQQ·QLD, 최근 2년, 나머지 null
+COMPARE_OUTPUT = ask_output(symbols=ask_symbols("QQQ", "QLD"), period=_years(2))
+COMPARE_CANDIDATES = [("QQQ", "QQQ"), ("QLD", "QLD")]
+# 계획 파일의 기본값: 바로 COMPARE_OUTPUT 성공 한 줄을 내고 종료 코드 0
+FAKE_PLAN: dict[str, Any] = {
+    "stdout": _success(structured_output=COMPARE_OUTPUT),
+    "stderr": "",
+    "exit": 0,
+    "sleep": 0,
+    "grandchild": False,
+    "running": False,
+}
+SLEEP_S = (
+    10  # 자는 가짜의 잠(초). 시간 한도보다 훨씬 길고, 끄지 못하는 구현에서도 이만큼만 기다린다
+)
+# 구현이 멈춰도 테스트가 끝나는 바깥 한도(초). ASK_TIMEOUT_S(30)를 쓰는 live보다 길다
+GUARD_S = 40.0
+SLOW_START = "가짜가 0.5초 안에 기록을 쓰지 못했다. 느린 PC에서 흔들리면 시간 한도를 1.0초로 올린다"
+
+CODE_MODEL = "claude-opus-5-5"
+SCHEMA_SLOT = "<--json-schema 값: json.loads로 따로 견준다>"
+# 넘기는 옵션 (설계 메모 2번 표 순서 그대로). 질문은 표준 입력이라 위치 인자가 없다
+DESIGNED_ARGS = [
+    "-p",
+    "--output-format",
+    "json",
+    "--model",
+    CODE_MODEL,
+    "--effort",
+    "low",
+    "--system-prompt",
+    ask.SYSTEM_PROMPT,
+    "--json-schema",
+    SCHEMA_SLOT,
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--setting-sources",
+    "",
+    "--safe-mode",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+    "--permission-prompts",
+    "none",
+]
+
+# 자식 환경 (설계 메모 11번). 값은 모두 가짜다. 빼는 것: ANTHROPIC_(대소문자 무시)과 호스트 세션 변수
+HOST_SESSION_ENV = {
+    "CLAUDECODE": "1",
+    "CLAUDE_CODE_SIMPLE": "1",
+    "CLAUDE_CODE_SESSION_ID": "test",
+    "CLAUDE_EFFORT": "test",
+}
+DROPPED_ENV = {
+    "ANTHROPIC_API_KEY": "test",
+    "ANTHROPIC_AUTH_TOKEN": "test",
+    "ANTHROPIC_BASE_URL": "test",
+    "anthropic_lower": "test",
+    **HOST_SESSION_ENV,
+}
+KEPT_CLAUDE_ENV = {  # CLAUDE로 시작하지만 값 그대로 남기는 셋
+    "CLAUDE_CONFIG_DIR": "test-config-dir",
+    "CLAUDE_CODE_GIT_BASH_PATH": "test-bash",
+    "CLAUDE_CODE_OAUTH_TOKEN": "test",
+}
+ADDED_CLAUDE_ENV = {  # 우리가 더하는 셋
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "CLAUDE_CODE_MAX_RETRIES": "2",
+}
+PLAIN_ENV = {"NODE_EXTRA_CA_CERTS": "test"}  # 그 밖의 이름(회사 인증서 등)은 그대로 간다
+
+# 셸이 있었다면 뜻이 바뀌었을 글자를 모두 담은 질문 (완료 기준, 설계 메모 테스트 4)
+SHELL_QUESTION = '& echo pwned > pwned.txt " | < > ^ % ! 줄\n바꿈 한글'
+
+# 확인한 로그인 안 됨 출력 (설계 메모 4번 표, 2.1.333, 종료 코드 1). 메모가 "…"로 줄인 칸(걸린 시간·사용량
+# 등)은 kind를 가르는 데 쓰지 않아 뺐고, session_id·uuid는 0으로 바꿨다
+NOT_LOGGED_IN = (
+    '{"type":"result","subtype":"success","is_error":true,"api_error_status":null,'
+    '"terminal_reason":"api_error","stop_reason":"stop_sequence","num_turns":1,'
+    '"result":"Not logged in · Please run /login",'
+    '"session_id":"00000000-0000-0000-0000-000000000000",'
+    '"uuid":"00000000-0000-0000-0000-000000000000"}\n'
+)
+# 가짜 출력 → kind (설계 메모 테스트 11의 표): id → (표준 출력, 표준 오류, 종료 코드, kind).
+# 확인한 모양은 not-logged-in·argument-error뿐이고 나머지는 실행 파일 글로 만든 모양이다
+KIND_CASES: dict[str, tuple[str, str, int, str]] = {
+    "not-logged-in": (NOT_LOGGED_IN, "", 1, "auth"),
+    "http-401": (_api_error(401, result="API Error: 401 authentication_error"), "", 1, "auth"),
+    "rate-limit": (
+        _api_error(429, api_error_type="rate_limit_error", result="API Error: 429"),
+        "",
+        1,
+        "busy",
+    ),
+    "overloaded": (
+        _api_error(529, api_error_type="overloaded_error", result="API Error: 529"),
+        "",
+        1,
+        "busy",
+    ),
+    "refused": (_success(stop_reason="refusal", structured_output=None), "", 0, "refused"),
+    "refused-as-error": (
+        _success(is_error=True, stop_reason="refusal", structured_output=None),
+        "",
+        1,
+        "refused",
+    ),
+    "other-error": (
+        _result_json(
+            subtype="error_during_execution", is_error=True, num_turns=1, errors=["test error"]
+        ),
+        "",
+        1,
+        "upstream",
+    ),
+    "api-500": (_api_error(500, result="API Error: 500 api_error"), "", 1, "upstream"),
+    "not-json": ("hello\n", "", 0, "not_understood"),
+    "not-json-exit-1": ("hello\n", "", 1, "upstream"),
+    "no-structured-output": (
+        _success(result="QQQ와 QLD를 최근 2년 비교합니다."),
+        "",
+        0,
+        "not_understood",
+    ),
+    "structured-retries": (
+        _result_json(subtype="error_max_structured_output_retries", is_error=True, num_turns=3),
+        "",
+        1,
+        "not_understood",
+    ),
+    "empty-exit-1": ("", "", 1, "upstream"),
+    "argument-error": ("", "error: unknown option '--safe-mode'\n", 1, "upstream"),
+    "success-but-exit-1": (_success(structured_output=COMPARE_OUTPUT), "", 1, "upstream"),
+}
+
+# 로그 사례 (설계 메모 테스트 14, PR #126 리뷰 권장 3): 질문에 SECRET_MARK, result 글에 STDOUT_MARK,
+# 표준 오류에 STDERR_MARK가 있다. id → (표준 출력, 종료 코드, 결과, 로그 수준)
+STDOUT_MARK = "STDOUT-MARK"
+STDERR_MARK = "STDERR-MARK"
+Q_LOG = f"QQQ와 QLD를 {SECRET_MARK} 최근 2년 비교해 줘"
+LOG_CASES: dict[str, tuple[str, int, str, int]] = {
+    "ok": (
+        _success(result=STDOUT_MARK, structured_output=COMPARE_OUTPUT),
+        0,
+        "ok",
+        logging.INFO,
+    ),
+    "not-understood": (_success(result=STDOUT_MARK), 0, "not_understood", logging.INFO),
+    "refused": (
+        _success(result=STDOUT_MARK, stop_reason="refusal", structured_output=None),
+        0,
+        "refused",
+        logging.INFO,
+    ),
+    "auth": (
+        _api_error(None, result=f"Not logged in · Please run /login {STDOUT_MARK}"),
+        1,
+        "auth",
+        logging.WARNING,
+    ),
+}
+
+
+def _fake_asker(
+    tmp_path: Path,
+    plan: Mapping[str, Any] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    model: str = MODEL,
+    timeout_s: float = 10.0,
+) -> tuple["ask.ClaudeCodeAsker", Path]:
+    """가짜 실행 파일을 tmp_path/fake에 쓰고 그것을 부르는 ClaudeCodeAsker를 만든다.
+
+    plan은 FAKE_PLAN을 덮어쓴다. env를 주지 않으면 os.environ이다 (main이 넘기는 것과 같다).
+    작업 폴더는 빈 tmp_path/work다. 돌려주는 것은 (asker, 기록 폴더)이다."""
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    script = fake / "fake_claude.py"
+    script.write_text(FAKE_CLAUDE, encoding="utf-8")
+    plan_path = fake / "plan.json"
+    plan_text = json.dumps({**FAKE_PLAN, **(plan or {})}, ensure_ascii=False)
+    plan_path.write_text(plan_text, encoding="utf-8")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    asker = ask.ClaudeCodeAsker(
+        (sys.executable, "-I", str(script), str(plan_path)),
+        model,
+        workdir,
+        env=os.environ if env is None else env,
+        timeout_s=timeout_s,
+    )
+    return asker, fake / "records"
+
+
+def _record(records: Path, missing: str = "") -> dict[str, Any]:
+    """가짜가 남긴 기록 하나. 없으면 띄우지 않았거나 기록을 쓰기 전에 꺼진 것이다."""
+    found = sorted(records.glob("*.json"))
+    if not found:
+        pytest.fail(
+            missing or "가짜 실행 파일이 기록을 남기지 않았다 (띄우지 않았거나 쓰기 전에 꺼졌다)"
+        )
+    assert len(found) == 1, [path.name for path in found]
+    data: dict[str, Any] = json.loads(found[0].read_text(encoding="utf-8"))
+    return data
+
+
+def _run(
+    coro: Coroutine[Any, Any, Any],
+    *,
+    loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None,
+) -> Any:
+    """coro를 새 이벤트 루프에서 끝까지 돌린다. 구현이 멈춰도 GUARD_S 뒤에는 TimeoutError로 끝난다."""
+    return asyncio.run(asyncio.wait_for(coro, GUARD_S), loop_factory=loop_factory)
+
+
+def _ask(asker: "ask.ClaudeCodeAsker", question: str = Q_COMPARE) -> AskResult:
+    """asker.ask(question, _panel(), TODAY)."""
+    result: AskResult = _run(asker.ask(question, _panel(), TODAY))
+    return result
+
+
+def _call_log(question: str, outcome: str, *tail: str) -> str:
+    """묻기 로그 한 줄의 꼴 (상세 설계 7절 "로그"): `ask claude-code: N자, 결과, 0.00s[, 종료 코드 N][, 예외형]`."""
+    return ", ".join([f"ask claude-code: {len(question)}자", outcome, r"\d+\.\d{2}s", *tail])
+
+
+def _assert_log(record: logging.LogRecord, pattern: str) -> None:
+    message = record.getMessage()
+    assert re.fullmatch(pattern, message) is not None, message
+    assert record.exc_info is None
+
+
+def _windows_image(pid: int) -> str | None:
+    """Windows tasklist에서 pid의 실행 파일 이름. 돌고 있지 않으면 None."""
+    done = subprocess.run(
+        ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+        capture_output=True,
+        check=False,
+    )
+    for row in csv.reader(done.stdout.decode("ascii", "replace").splitlines()):
+        if len(row) > 1 and row[1] == str(pid):
+            return row[0]
+    return None
+
+
+def _running(pid: int) -> bool:
+    if sys.platform == "win32":
+        return _windows_image(pid) is not None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # Linux: 아직 거두지 않은 좀비는 끝난 것으로 본다
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return True
+    return state != "Z"
+
+
+def _pid_alive(pid: int, wait_s: float = 3.0) -> bool:
+    """wait_s초까지 되풀이해 봐도 pid가 아직 돈다. 끄는 데 걸리는 시간을 기다려 준다."""
+    deadline = time.monotonic() + wait_s
+    while _running(pid):
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _kill_leftover(pid: int) -> None:
+    """남은 가짜·손자 하나를 끈다. Windows는 pid가 다른 프로그램에 다시 쓰였을 수 있어 python만 끈다."""
+    if sys.platform == "win32":
+        image = _windows_image(pid)
+        if image is not None and image.lower().startswith("python"):
+            command = ["taskkill", "/PID", str(pid), "/T", "/F"]
+            subprocess.run(command, capture_output=True, check=False)
+        return
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGKILL)
+
+
+@pytest.fixture
+def reap_fakes(tmp_path: Path) -> Iterator[None]:
+    """테스트가 끝나면(실패해도) 가짜가 기록한 자식·손자 가운데 남은 것을 끈다.
+
+    트리를 끄지 못하는 구현에서도 잠자는 가짜가 다음 테스트까지 남지 않게 한다."""
+    yield
+    for path in tmp_path.glob("fake/records/*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for pid in (record.get("grandchild"), record.get("pid")):
+            if isinstance(pid, int):
+                _kill_leftover(pid)
+
+
+@pytest.fixture
+def spawns(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """하위 프로세스를 띄우려던 길을 적고 막는다. 돌려준 목록이 비어 있어야 아무것도 띄우지 않은 것이다."""
+    seen: list[str] = []
+
+    def refuse(name: str) -> NoReturn:
+        seen.append(name)
+        raise AssertionError(f"띄우지 않아야 한다: {name}")
+
+    def refuser(name: str) -> Callable[..., Any]:
+        async def call(*args: object, **kwargs: object) -> NoReturn:
+            refuse(name)
+
+        return call
+
+    owners: list[Any] = [asyncio, asyncio.subprocess]
+    for owner in owners:
+        for name in ("create_subprocess_exec", "create_subprocess_shell"):
+            monkeypatch.setattr(owner, name, refuser(name))
+    for name in ("subprocess_exec", "subprocess_shell"):
+        monkeypatch.setattr(asyncio.base_events.BaseEventLoop, name, refuser(f"loop.{name}"))
+
+    def popen(*args: object, **kwargs: object) -> NoReturn:
+        refuse("subprocess.Popen")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    return seen
+
+
+async def _first_record(records: Path, task: "asyncio.Task[Any]") -> dict[str, Any]:
+    """가짜가 기록을 쓸 때까지 기다린다 (5초까지). 그 전에 ask가 끝나면 그 결과나 예외를 보인다."""
+    deadline = time.monotonic() + 5.0
+    while not any(records.glob("*.json")):
+        if task.done():
+            pytest.fail(f"가짜가 기록을 쓰기 전에 ask가 끝났다: {task.result()!r}")
+        if time.monotonic() >= deadline:
+            pytest.fail("가짜가 5초 안에 기록을 쓰지 않았다")
+        await asyncio.sleep(0.05)
+    return _record(records)
+
+
+# 완료 기준 첫째 줄
+def test_claude_code_ask_compare_question_goes_only_to_stdin(tmp_path: Path) -> None:
+    """표준 입력은 build_prompt 글(UTF-8) 그대로이고, 명령줄 인자에는 질문 글과 그 조각이 없다."""
+    asker, records = _fake_asker(tmp_path)
+    _ask(asker)
+    record = _record(records)
+    stdin = record["stdin"]
+    assert record["stdin_is_utf8"] is True
+    assert Q_COMPARE in stdin
+    assert "2026-12-10" in stdin
+    assert "2000000" in stdin
+    assert stdin == ask.build_prompt(Q_COMPARE, _panel(), TODAY)
+    assert [arg for arg in record["argv"] if Q_COMPARE in arg or "QQQ와" in arg] == []
+
+
+def test_claude_code_ask_passes_designed_options_in_order(tmp_path: Path) -> None:
+    """설계 메모 2번의 13개 옵션이 표 순서로 간다 (`--tools` 다음 빈 글, `--system-prompt` 다음 SYSTEM_PROMPT).
+
+    목록 전체를 견주므로 `--bare`·`--dangerously-skip-permissions`·`--resume`·`--debug`가 없는 것도 같이 본다."""
+    asker, records = _fake_asker(tmp_path, model=CODE_MODEL)
+    _ask(asker)
+    argv = _record(records)["argv"]
+    at = DESIGNED_ARGS.index(SCHEMA_SLOT)
+    assert [SCHEMA_SLOT if i == at else arg for i, arg in enumerate(argv)] == DESIGNED_ARGS
+    schema = argv[at]
+    assert json.loads(schema) == OUTPUT_SCHEMA
+    assert "\n" not in schema  # 압축한 한 줄
+
+
+def test_claude_code_ask_child_env_drops_anthropic_and_host_session_vars(tmp_path: Path) -> None:
+    """서버 환경에 API 키·호스트 세션 변수가 있어도 자식에는 가지 않는다. 남길 셋·더할 셋·그 밖은 간다."""
+    env = {**os.environ, **DROPPED_ENV, **KEPT_CLAUDE_ENV, **PLAIN_ENV}
+    asker, records = _fake_asker(tmp_path, env=env)
+    _ask(asker)
+    received = {name.upper(): value for name, value in _record(records)["env"].items()}
+    assert [name for name in received if name.startswith("ANTHROPIC_")] == []
+    assert [name for name in HOST_SESSION_ENV if name in received] == []
+    claude_names = sorted(name for name in received if name.startswith("CLAUDE"))
+    assert claude_names == sorted([*KEPT_CLAUDE_ENV, *ADDED_CLAUDE_ENV])
+    assert {name: received.get(name) for name in KEPT_CLAUDE_ENV} == KEPT_CLAUDE_ENV
+    assert {name: received.get(name) for name in ADDED_CLAUDE_ENV} == ADDED_CLAUDE_ENV
+    assert {name: received.get(name) for name in PLAIN_ENV} == PLAIN_ENV
+    assert received.get("PATH") == env["PATH"]
+
+
+def test_claude_code_ask_question_with_shell_metachars_reaches_child_unchanged(
+    tmp_path: Path,
+) -> None:
+    """셸을 거치지 않으니 모든 OS에서 돈다. 질문은 표준 입력 JSON의 question으로 글자 그대로 닿는다."""
+    asker, records = _fake_asker(tmp_path)
+    _ask(asker, SHELL_QUESTION)
+    record = _record(records)
+    assert json.loads(record["stdin"])["question"] == SHELL_QUESTION
+    assert [arg for arg in record["argv"] if "pwned" in arg] == []
+    places = [tmp_path / "work", tmp_path / "fake", tmp_path, Path.cwd()]
+    assert [str(place) for place in places if (place / "pwned.txt").exists()] == []
+
+
+@pytest.mark.parametrize(
+    "name", ["claude.cmd", "CLAUDE.CMD", "claude.bat"], ids=["cmd", "cmd-upper", "bat"]
+)
+def test_claude_code_asker_batch_file_command_raises_value_error(
+    tmp_path: Path, spawns: list[str], name: str
+) -> None:
+    """`.cmd`를 거치면 cmd.exe가 여러 줄 시스템 글에서 명령을 자르고 그 뒤 안전 옵션이 사라진다 (설계 메모 5번)."""
+    wrapper = tmp_path / name
+    wrapper.write_text("@echo off\n", encoding="utf-8")
+    with pytest.raises(ValueError):  # noqa: PT011 - 메시지는 설계에 없다
+        ask.ClaudeCodeAsker((str(wrapper),), MODEL, tmp_path, env=os.environ)
+    assert spawns == []
+
+
+def test_claude_code_asker_empty_command_raises_value_error(
+    tmp_path: Path, spawns: list[str]
+) -> None:
+    """설계 메모 "공개 함수와 타입": command는 띄울 argv의 앞부분이고, 비어 있으면 ValueError다."""
+    with pytest.raises(ValueError):  # noqa: PT011 - 메시지는 설계에 없다
+        ask.ClaudeCodeAsker((), MODEL, tmp_path, env=os.environ)
+    assert spawns == []
+
+
+def test_claude_code_ask_runs_in_workdir_and_leaves_it_empty(tmp_path: Path) -> None:
+    asker, records = _fake_asker(tmp_path)
+    _ask(asker)
+    workdir = tmp_path / "work"
+    assert os.path.samefile(_record(records)["cwd"], workdir)
+    assert list(workdir.iterdir()) == []
+
+
+def test_claude_code_ask_structured_compare_output_maps_to_candidates_and_years(
+    tmp_path: Path,
+) -> None:
+    stdout = _result_json(subtype="success", is_error=False, structured_output=COMPARE_OUTPUT)
+    asker, _ = _fake_asker(tmp_path, {"stdout": stdout, "exit": 0})
+    result = _ask(asker)
+    assert _candidates(result) == COMPARE_CANDIDATES
+    assert result.conditions.period == AskPeriod(kind="years", years=2)
+    assert result.conditions.freq is None
+    assert result.conditions.amount is None
+    assert result == AskResult(
+        AskConditions(
+            symbols=(AskSymbol(code="QQQ", asked="QQQ"), AskSymbol(code="QLD", asked="QLD")),
+            period=AskPeriod(kind="years", years=2),
+        )
+    )
+
+
+@pytest.mark.usefixtures("reap_fakes")
+def test_claude_code_ask_sleeping_child_with_half_second_limit_times_out_and_kills_grandchild(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """설계 메모 6번: 한도를 넘으면 트리(자식과 손자)를 끄고 timeout이다. 로그에 종료 코드는 없다."""
+    asker, records = _fake_asker(tmp_path, {"sleep": SLEEP_S, "grandchild": True}, timeout_s=0.5)
+    caplog.set_level(logging.DEBUG)
+    started = time.monotonic()
+    with pytest.raises(AskError) as caught:
+        _ask(asker)
+    elapsed = time.monotonic() - started
+    assert caught.value.kind == "timeout"
+    assert elapsed < 5.0, f"{elapsed:.2f}초 걸림"
+    record = _record(records, SLOW_START)
+    assert record["grandchild"] is not None
+    assert _pid_alive(record["pid"]) is False, "자식이 아직 돈다"
+    assert _pid_alive(record["grandchild"]) is False, "손자가 아직 돈다"
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [logging.WARNING]
+    assert _mentions(logged[0].getMessage(), "timeout")
+    assert "종료 코드" not in logged[0].getMessage()
+
+
+def test_claude_code_asker_constructor_shape_and_default_timeout(tmp_path: Path) -> None:
+    """설계 메모: ClaudeCodeAsker(command, model, workdir, *, env, timeout_s=ASK_TIMEOUT_S).
+
+    env는 기본값이 없어 main이 빠뜨리면 TypeError다 (설계 메모 다른 점 2)."""
+    param = inspect.Parameter
+    parameters = inspect.signature(ask.ClaudeCodeAsker).parameters
+    assert [(p.name, p.kind) for p in parameters.values()] == [
+        ("command", param.POSITIONAL_OR_KEYWORD),
+        ("model", param.POSITIONAL_OR_KEYWORD),
+        ("workdir", param.POSITIONAL_OR_KEYWORD),
+        ("env", param.KEYWORD_ONLY),
+        ("timeout_s", param.KEYWORD_ONLY),
+    ]
+    assert [name for name, p in parameters.items() if p.default is not param.empty] == ["timeout_s"]
+    assert parameters["timeout_s"].default == ask.ASK_TIMEOUT_S
+    with pytest.raises(TypeError):
+        ask.ClaudeCodeAsker(None, MODEL, tmp_path)  # type: ignore[call-arg]
+
+
+@pytest.mark.usefixtures("reap_fakes")
+def test_claude_code_ask_cancelled_kills_child_and_reraises(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """취소되면 띄운 트리를 끄고 CancelledError를 그대로 올린다. 끝난 것이 아니라 버려진 것이라 로그가 없다."""
+    asker, records = _fake_asker(tmp_path, {"sleep": SLEEP_S, "grandchild": True})
+    caplog.set_level(logging.DEBUG)
+
+    async def ask_then_cancel() -> dict[str, Any]:
+        task = asyncio.create_task(asker.ask(Q_COMPARE, _panel(), TODAY))
+        record = await _first_record(records, task)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return record
+
+    started = time.monotonic()
+    record = _run(ask_then_cancel())
+    assert time.monotonic() - started < 5.0
+    assert _pid_alive(record["pid"]) is False, "자식이 아직 돈다"
+    assert _pid_alive(record["grandchild"]) is False, "손자가 아직 돈다"
+    assert _ask_records(caplog) == []
+
+
+@pytest.mark.parametrize("case", list(KIND_CASES), ids=list(KIND_CASES))
+def test_claude_code_ask_output_kind_follows_design_table(tmp_path: Path, case: str) -> None:
+    stdout, stderr, exit_code, kind = KIND_CASES[case]
+    asker, _ = _fake_asker(tmp_path, {"stdout": stdout, "stderr": stderr, "exit": exit_code})
+    with pytest.raises(AskError) as caught:
+        _ask(asker)
+    assert caught.value.kind == kind
+
+
+def test_claude_code_ask_missing_executable_raises_upstream(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """띄우지 못함(OSError)은 upstream이고 다른 예외가 새지 않는다. 로그는 `, 예외형` 꼴로 끝난다."""
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    asker = ask.ClaudeCodeAsker((str(tmp_path / "nope.exe"),), MODEL, workdir, env=os.environ)
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(AskError) as caught:
+        _ask(asker)
+    assert caught.value.kind == "upstream"
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [logging.WARNING]
+    _assert_log(logged[0], _call_log(Q_COMPARE, "upstream", "FileNotFoundError"))
+
+
+def test_claude_code_asker_without_command_is_unavailable_and_spawns_nothing(
+    tmp_path: Path, spawns: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    asker = ask.ClaudeCodeAsker(None, MODEL, tmp_path, env={})
+    assert asker.available is False
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(AskError) as caught:
+        _ask(asker)
+    assert caught.value.kind == "upstream"
+    assert spawns == []
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [logging.WARNING]
+    _assert_log(logged[0], _call_log(Q_COMPARE, "upstream"))
+
+
+def test_claude_code_asker_with_command_is_available_without_spawning(
+    tmp_path: Path, spawns: list[str]
+) -> None:
+    """available은 command가 있나만 본다. 로그인 판정은 #125가 만들기 전에 한다."""
+    asker = ask.ClaudeCodeAsker((sys.executable,), MODEL, tmp_path, env={})
+    assert asker.available is True
+    assert spawns == []
+
+
+@pytest.mark.parametrize("case", list(LOG_CASES), ids=list(LOG_CASES))
+def test_claude_code_ask_logs_one_line_without_question_or_child_output(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """한 줄: `ask claude-code: N자, 결과, 0.00s, 종료 코드 N`. ok·not_understood·refused는 INFO, auth는 WARNING.
+
+    질문 글, 가짜의 표준 출력(result 글)·표준 오류는 어느 로그에도 없다."""
+    stdout, exit_code, outcome, level = LOG_CASES[case]
+    plan = {"stdout": stdout, "stderr": STDERR_MARK, "exit": exit_code}
+    asker, _ = _fake_asker(tmp_path, plan)
+    caplog.set_level(logging.DEBUG)
+    if outcome == "ok":
+        assert _candidates(_ask(asker, Q_LOG)) == COMPARE_CANDIDATES
+    else:
+        with pytest.raises(AskError) as caught:
+            _ask(asker, Q_LOG)
+        assert caught.value.kind == outcome
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [level]
+    _assert_log(logged[0], _call_log(Q_LOG, outcome, f"종료 코드 {exit_code}"))
+    assert [mark for mark in (SECRET_MARK, STDOUT_MARK, STDERR_MARK) if mark in caplog.text] == []
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Selector 루프에서 하위 프로세스가 안 되는 것은 Windows다"
+)
+def test_claude_code_ask_on_selector_loop_raises_upstream(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """설계 메모 7번: `uvicorn --reload` 같은 Selector 루프의 NotImplementedError를 500이 아닌 upstream으로."""
+    asker, records = _fake_asker(tmp_path)
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(AskError) as caught:
+        _run(asker.ask(Q_COMPARE, _panel(), TODAY), loop_factory=asyncio.SelectorEventLoop)
+    assert caught.value.kind == "upstream"
+    assert list(records.glob("*.json")) == []
+    logged = _ask_records(caplog)
+    assert [r.levelno for r in logged] == [logging.WARNING]
+    _assert_log(logged[0], _call_log(Q_COMPARE, "upstream", "NotImplementedError"))
+
+
+@pytest.mark.usefixtures("reap_fakes")
+def test_claude_code_ask_runs_at_most_two_children_at_once(tmp_path: Path) -> None:
+    """설계 메모 10번: 한 asker가 동시에 띄우는 claude는 2개까지다. 셋째는 자리를 기다렸다가 돈다."""
+    asker, _ = _fake_asker(tmp_path, {"sleep": 0.5, "running": True})
+
+    async def ask_three() -> list[AskResult]:
+        return list(
+            await asyncio.gather(*(asker.ask(Q_COMPARE, _panel(), TODAY) for _ in range(3)))
+        )
+
+    results = _run(ask_three())
+    assert [_candidates(result) for result in results] == [COMPARE_CANDIDATES] * 3
+    counts = [int(p.read_text(encoding="utf-8")) for p in tmp_path.glob("fake/counts/*.txt")]
+    assert len(counts) == 3
+    assert max(counts) == 2
+
+
+# ---------- Claude Code 실제 호출 (live, 사용자 터미널에서만) ----------
+
+
+def _installed_claude() -> str | None:
+    """이 PC의 claude 실행 파일. 찾기(#125) 전이라 테스트가 찾는다 (설계 메모 테스트 17).
+
+    which가 .cmd·.bat를 주면 그 옆 node_modules의 bin/claude.exe를 쓴다 (`.cmd`는 받지 않는다). 없으면 None."""
+    found = shutil.which("claude")
+    if found is None:
+        return None
+    if Path(found).suffix.lower() not in {".cmd", ".bat"}:
+        return found
+    exe = (
+        Path(found).parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+    )
+    return str(exe) if exe.is_file() else None
+
+
+def _live_asker(tmp_path: Path) -> tuple["ask.ClaudeCodeAsker", Path]:
+    """진짜 claude를 부르는 asker와 빈 작업 폴더. claude를 찾지 못하면 건너뛴다. 모델은 서버와 같은 ASK_MODEL."""
+    from src import main
+
+    claude = _installed_claude()
+    if claude is None:
+        pytest.skip("claude를 찾지 못했다 (PATH의 claude, npm 설치면 그 옆 bin/claude.exe)")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    model = main.Settings.from_env(os.environ).ask_model
+    return ask.ClaudeCodeAsker((claude,), model, workdir, env=os.environ), workdir
+
+
+def _changed_claude_files(since: float) -> list[Path]:
+    """since 뒤에 바뀐 Claude Code 설정 폴더(CLAUDE_CONFIG_DIR 또는 ~/.claude)의 파일과 .claude.json."""
+    configured = os.environ.get("CLAUDE_CONFIG_DIR")
+    folder = Path(configured) if configured else Path.home() / ".claude"
+    places = [*folder.rglob("*"), Path.home() / ".claude.json", folder / ".claude.json"]
+    changed: list[Path] = []
+    for path in dict.fromkeys(places):
+        with contextlib.suppress(OSError):
+            if path.is_file() and path.stat().st_mtime >= since:
+                changed.append(path)
+    return changed
+
+
+def _files_with(marker: str, paths: Iterable[Path]) -> list[str]:
+    found: list[str] = []
+    for path in paths:
+        with contextlib.suppress(OSError):
+            if marker.encode("utf-8") in path.read_bytes():
+                found.append(str(path))
+    return found
+
+
+@pytest.mark.live
+def test_claude_code_live_compare_question_fills_qqq_qld_two_years(tmp_path: Path) -> None:
+    """사용자 터미널에서 `pytest -m live -s -k claude_code_live`로 돌린다. 로그인 계정의 사용량을 1회 쓴다.
+
+    고유 표식은 질문이 아니라 지금 조건의 종목 칸에 넣는다 (설계 메모 다른 점 3). 같은 표준 입력 줄로 가서
+    대화 기록·설정 폴더에 질문 글이 남는지 같이 본다. 걸린 시간은 PR에 적는다."""
+    asker, workdir = _live_asker(tmp_path)
+    marker = f"MARK{secrets.token_hex(6).upper()}"
+    since = time.time() - 1  # 파일 시각의 거칠기를 넉넉히 본다
+    started = time.monotonic()
+    result: AskResult = _run(asker.ask(Q_COMPARE, _panel(symbols=("QQQ", marker)), TODAY))
+    print(f"\nclaude -p 걸린 시간(비교 질문): {time.monotonic() - started:.2f}s")
+    conditions = result.conditions
+    assert conditions.symbols is not None
+    assert [symbol.code for symbol in conditions.symbols] == ["QQQ", "QLD"]
+    assert conditions.period == AskPeriod(kind="years", years=2)
+    assert conditions.freq is None
+    assert conditions.amount is None
+    assert list(workdir.iterdir()) == []
+    assert _files_with(marker, _changed_claude_files(since)) == []
+
+
+@pytest.mark.live
+def test_claude_code_live_friday_question_sets_weekly_anchor_four(tmp_path: Path) -> None:
+    """PR #126 리뷰 권장 1: 요일을 말하면 weekly다 (패널은 매월 1일). 사용량을 1회 더 쓴다."""
+    asker, workdir = _live_asker(tmp_path)
+    started = time.monotonic()
+    result: AskResult = _run(asker.ask("금요일로 바꿔 줘", _panel(), TODAY))
+    print(f"\nclaude -p 걸린 시간(금요일 질문): {time.monotonic() - started:.2f}s")
+    assert (result.conditions.freq, result.conditions.anchor) == ("weekly", 4)
+    assert list(workdir.iterdir()) == []
 
 
 # ---------- 테스트 격리 (tests/conftest.py, 이슈 #117 설계 메모 5절) ----------
